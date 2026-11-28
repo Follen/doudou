@@ -167,6 +167,19 @@ pub async fn resolve_user_identities(
         }
     }
 
+    // Prefer complete disk-cached identities before issuing serial network user-info batches.
+    for sec_uid in &unique {
+        if !identities.contains_key(sec_uid.as_str())
+            && let Some(cached) = cache.get_by_sec_uid(sec_uid)
+            && cached
+                .get("nickname")
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.is_empty())
+        {
+            identities.insert(sec_uid.clone(), cached.clone());
+        }
+    }
+
     let missing: Vec<String> = unique
         .iter()
         .filter(|sec_uid| !identities.contains_key(sec_uid.as_str()))

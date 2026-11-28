@@ -1,6 +1,6 @@
 //! User identity normalization, merging, caching, and recursive enrichment.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -204,6 +204,10 @@ pub fn identity_matches(left: &Value, right: &Value) -> bool {
 pub struct IdentityCache {
     filename: PathBuf,
     pub records: Vec<Value>,
+    by_uid: HashMap<String, usize>,
+    by_sec_uid: HashMap<String, usize>,
+    by_unique_id: HashMap<String, usize>,
+    dirty: bool,
 }
 
 impl IdentityCache {
@@ -217,29 +221,94 @@ impl IdentityCache {
             .and_then(|v| v.get("identities").cloned())
             .and_then(|v| v.as_array().cloned())
             .unwrap_or_default();
-        Ok(Self { filename, records })
+        let mut cache = Self {
+            filename,
+            by_uid: HashMap::with_capacity(records.len()),
+            by_sec_uid: HashMap::with_capacity(records.len()),
+            by_unique_id: HashMap::with_capacity(records.len()),
+            records,
+            dirty: false,
+        };
+        for idx in 0..cache.records.len() {
+            cache.index_record(idx);
+        }
+        Ok(cache)
+    }
+
+    fn index_record(&mut self, idx: usize) {
+        let record = &self.records[idx];
+        if let Some(uid) = opt_text(record.get("uid")) {
+            self.by_uid
+                .entry(uid)
+                .and_modify(|existing| *existing = (*existing).min(idx))
+                .or_insert(idx);
+        }
+        if let Some(sec_uid) = opt_text(record.get("sec_uid")) {
+            self.by_sec_uid
+                .entry(sec_uid)
+                .and_modify(|existing| *existing = (*existing).min(idx))
+                .or_insert(idx);
+        }
+        if let Some(unique_id) = opt_text(record.get("unique_id")) {
+            self.by_unique_id
+                .entry(unique_id)
+                .and_modify(|existing| *existing = (*existing).min(idx))
+                .or_insert(idx);
+        }
+    }
+
+    /// Find the first record index matching any of `uid`, `sec_uid`, or `unique_id`,
+    /// preserving the exact first-match order of a linear scan in O(1) average time.
+    fn find_matching_index(&self, candidate: &Value) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        if let Some(uid) = opt_text(candidate.get("uid"))
+            && let Some(&idx) = self.by_uid.get(&uid)
+        {
+            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+        }
+        if let Some(sec_uid) = opt_text(candidate.get("sec_uid"))
+            && let Some(&idx) = self.by_sec_uid.get(&sec_uid)
+        {
+            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+        }
+        if let Some(unique_id) = opt_text(candidate.get("unique_id"))
+            && let Some(&idx) = self.by_unique_id.get(&unique_id)
+        {
+            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+        }
+        best
+    }
+
+    /// Look up a cached identity by exact `sec_uid` in O(1) time.
+    pub fn get_by_sec_uid(&self, sec_uid: &str) -> Option<&Value> {
+        let idx = *self.by_sec_uid.get(sec_uid)?;
+        self.records.get(idx)
     }
 
     /// Merge `value` into the cache and return the updated normalized record.
     pub fn merge(&mut self, value: &Value, source: &str) -> Value {
         let candidate = normalize_identity(Some(value), source);
-        for record in &mut self.records {
-            if identity_matches(record, &candidate) {
-                *record = merge_identity(Some(record), Some(&candidate));
-                return record.clone();
+        if let Some(idx) = self.find_matching_index(&candidate) {
+            let updated = merge_identity(Some(&self.records[idx]), Some(&candidate));
+            if self.records[idx] != updated {
+                self.records[idx] = updated;
+                self.index_record(idx);
+                self.dirty = true;
             }
+            return self.records[idx].clone();
         }
+        let idx = self.records.len();
         self.records.push(candidate.clone());
+        self.index_record(idx);
+        self.dirty = true;
         candidate
     }
 
     /// Enrich `value` from matching cached records without mutating the cache.
     pub fn enrich(&self, value: &Value, source: &str) -> Value {
         let candidate = normalize_identity(Some(value), source);
-        for record in &self.records {
-            if identity_matches(record, &candidate) {
-                return merge_identity(Some(&candidate), Some(record));
-            }
+        if let Some(idx) = self.find_matching_index(&candidate) {
+            return merge_identity(Some(&candidate), Some(&self.records[idx]));
         }
         candidate
     }
@@ -262,18 +331,18 @@ impl IdentityCache {
         }
     }
 
-    /// Atomically persist the sorted cache to disk.
+    /// Atomically persist the sorted cache to disk when modified (or not yet created).
     pub fn save(&self) -> Result<()> {
+        if !self.dirty && self.filename.is_file() {
+            return Ok(());
+        }
         let mut sorted = self.records.clone();
-        sorted.sort_by(|a, b| {
-            let key = |v: &Value| {
-                (
-                    opt_text(v.get("sec_uid")).unwrap_or_default(),
-                    opt_text(v.get("uid")).unwrap_or_default(),
-                    opt_text(v.get("unique_id")).unwrap_or_default(),
-                )
-            };
-            key(a).cmp(&key(b))
+        sorted.sort_by_cached_key(|v| {
+            (
+                opt_text(v.get("sec_uid")).unwrap_or_default(),
+                opt_text(v.get("uid")).unwrap_or_default(),
+                opt_text(v.get("unique_id")).unwrap_or_default(),
+            )
         });
         let doc = json!({
             "schema": "doudou.identity-cache.v1",

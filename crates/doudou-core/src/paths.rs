@@ -270,33 +270,83 @@ fn has_legacy_identity(value: &Value, identity_context: bool) -> bool {
     }
 }
 
+const IDENTITY_SCAN_CACHE_FILENAME: &str = ".identity-schema-ok.json";
+
+fn text_may_contain_identity_key(text: &str) -> bool {
+    text.contains("\"uid\"")
+        || text.contains("\"sec_uid\"")
+        || text.contains("\"unique_id\"")
+        || text.contains("\"secUid\"")
+}
+
 fn file_has_legacy_identity(path: &Path) -> bool {
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
+    use std::io::{BufRead as _, BufReader};
+
     if path.extension().and_then(|e| e.to_str()) == Some("json") {
+        let Ok(content) = fs::read_to_string(path) else {
+            return false;
+        };
+        if !text_may_contain_identity_key(&content) {
+            return false;
+        }
         return serde_json::from_str::<Value>(&content)
             .is_ok_and(|v| has_legacy_identity(&v, false));
     }
-    content
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .any(|line| {
-            serde_json::from_str::<Value>(line).is_ok_and(|v| has_legacy_identity(&v, false))
-        })
+
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let reader = BufReader::new(file);
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !text_may_contain_identity_key(trimmed) {
+            continue;
+        }
+        if serde_json::from_str::<Value>(trimmed).is_ok_and(|v| has_legacy_identity(&v, false)) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Scan stored message records for legacy unversioned identity objects.
+fn file_fingerprint(meta: &fs::Metadata) -> Option<[u64; 3]> {
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some([
+        meta.len(),
+        modified.as_secs(),
+        u64::from(modified.subsec_nanos()),
+    ])
+}
+
+/// Scan stored message records for legacy unversioned identity objects, caching validated
+/// file fingerprints `(size, mtime)` under `identities/.identity-schema-ok.json` so warm
+/// runs skip re-parsing unchanged files while catching any newly added or edited legacy file.
 pub fn assert_supported_identity_records(
     home: &Path,
     data_root: &Path,
     profile_name: &str,
 ) -> Result<()> {
-    let message_root = profile_paths(home, data_root, profile_name)?.message;
+    let paths = profile_paths(home, data_root, profile_name)?;
+    let message_root = paths.message;
     if !message_root.is_dir() {
         return Ok(());
     }
-    let mut stack = vec![message_root];
+
+    let cache_path = paths.identities.join(IDENTITY_SCAN_CACHE_FILENAME);
+    let mut validated: std::collections::HashMap<String, [u64; 3]> = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut cache_dirty = false;
+
+    let mut stack = vec![message_root.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
@@ -305,18 +355,46 @@ pub fn assert_supported_identity_records(
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else if matches!(
+                continue;
+            }
+            if !matches!(
                 path.extension().and_then(|e| e.to_str()),
                 Some("json" | "jsonl")
-            ) && file_has_legacy_identity(&path)
+            ) {
+                continue;
+            }
+            if path.file_name().and_then(|n| n.to_str()) == Some(IDENTITY_SCAN_CACHE_FILENAME) {
+                continue;
+            }
+
+            let rel_key = path
+                .strip_prefix(&message_root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            let fingerprint = entry.metadata().ok().and_then(|m| file_fingerprint(&m));
+            if let Some(fp) = fingerprint
+                && validated.get(&rel_key).copied() == Some(fp)
             {
+                continue;
+            }
+
+            if file_has_legacy_identity(&path) {
                 return Err(legacy_unsupported(
                     "identity_record",
                     "message/profiles/<PROFILE>/<RECORD>",
                     CURRENT_IDENTITY_SCHEMA,
                 ));
             }
+            if let Some(fp) = fingerprint {
+                validated.insert(rel_key, fp);
+                cache_dirty = true;
+            }
         }
+    }
+
+    if cache_dirty && paths.identities.is_dir() {
+        let _ = crate::io::atomic_write_json(&cache_path, &validated, None);
     }
     Ok(())
 }

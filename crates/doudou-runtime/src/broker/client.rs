@@ -261,7 +261,7 @@ impl BrokerClient {
         };
 
         #[cfg(windows)]
-        let child = {
+        let mut child = {
             const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
             match build_cmd(CREATE_BREAKAWAY_FROM_JOB)?.spawn() {
                 Ok(child) => child,
@@ -283,7 +283,7 @@ impl BrokerClient {
         };
 
         #[cfg(not(windows))]
-        let child = build_cmd(0)?.spawn().map_err(|err| {
+        let mut child = build_cmd(0)?.spawn().map_err(|err| {
             DoudouError::new(
                 "BROKER_START_FAILED",
                 format!("Failed spawning broker process: {err}"),
@@ -300,16 +300,28 @@ impl BrokerClient {
             if let Some(desc) = self.descriptor() {
                 return Ok(desc);
             }
+            if let Ok(Some(status)) = child.try_wait() {
+                // Another broker process may have raced us and published its descriptor.
+                if let Some(desc) = self.descriptor() {
+                    return Ok(desc);
+                }
+                let tail = read_tail_lossy(&self.paths.broker_stderr, 4000);
+                return Err(DoudouError::new(
+                    "BROKER_START_FAILED",
+                    format!(
+                        "The Profile broker exited before becoming ready (status: {status})."
+                    ),
+                )
+                .with_details(json!({
+                    "exit_code": status.code(),
+                    "stderr_tail": tail,
+                })));
+            }
             tokio::time::sleep(Duration::from_millis(poll_ms)).await;
             poll_ms = (poll_ms * 2).min(100);
         }
 
-        let tail = fs::read_to_string(&self.paths.broker_stderr)
-            .map(|s| {
-                let start = s.len().saturating_sub(4000);
-                s[start..].to_owned()
-            })
-            .unwrap_or_default();
+        let tail = read_tail_lossy(&self.paths.broker_stderr, 4000);
         Err(DoudouError::new(
             "BROKER_START_TIMEOUT",
             "The Profile broker did not become ready before the timeout.",
@@ -596,5 +608,87 @@ impl BrokerClient {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         false
+    }
+}
+
+/// Read up to the last `max_bytes` of `path` safely without panicking on UTF-8 character boundaries.
+fn read_tail_lossy(path: &Path, max_bytes: usize) -> String {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return String::new();
+    };
+    let start = len.saturating_sub(max_bytes as u64);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::with_capacity(max_bytes.min(len as usize));
+    if file.read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    // If we sliced into the middle of a multi-byte UTF-8 sequence, skip up to 3 continuation bytes.
+    let mut skip = 0;
+    while skip < buf.len().min(3) && (buf[skip] & 0b1100_0000) == 0b1000_0000 {
+        skip += 1;
+    }
+    String::from_utf8_lossy(&buf[skip..]).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use doudou_storage::create_profile;
+    use tempfile::tempdir;
+
+    #[test]
+    fn read_tail_lossy_handles_multibyte_chinese_boundary_without_panic() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("broker.stderr.log");
+        // Each Chinese character is 3 UTF-8 bytes; 2000 chars = 6000 bytes so 4000 lands mid-char.
+        let content = "中文错误日志".repeat(350);
+        fs::write(&path, &content).expect("write stderr log");
+        let tail = read_tail_lossy(&path, 4000);
+        assert!(!tail.is_empty());
+        assert!(tail.len() <= 4000);
+        assert!(tail.ends_with("中文错误日志"));
+    }
+
+    #[tokio::test]
+    async fn ensure_started_fails_fast_when_child_exits_early() {
+        let dir = tempdir().expect("tempdir");
+        let home = dir.path().join("home");
+        let data_root = dir.path().join("data");
+        let _ = create_profile(&home, &data_root, "work", Some("Work")).expect("create profile");
+
+        #[cfg(windows)]
+        let launcher = BrokerLauncher {
+            executable: PathBuf::from("cmd.exe"),
+            prefix_args: vec!["/C".to_owned(), "exit 7".to_owned()],
+        };
+        #[cfg(not(windows))]
+        let launcher = BrokerLauncher {
+            executable: PathBuf::from("sh"),
+            prefix_args: vec!["-c".to_owned(), "exit 7".to_owned()],
+        };
+
+        let client = BrokerClient::new(&home, &data_root, "work")
+            .expect("client")
+            .with_launcher(launcher)
+            .with_start_timeout(Duration::from_secs(30));
+
+        let started = Instant::now();
+        let err = client
+            .ensure_started()
+            .await
+            .expect_err("early exit must fail fast");
+        assert_eq!(err.code, "BROKER_START_FAILED");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "should fail fast instead of waiting 30s, elapsed={:?}",
+            started.elapsed()
+        );
     }
 }

@@ -121,12 +121,31 @@ pub fn filetime_ticks_to_rfc3339(ticks: u64) -> Option<String> {
     DateTime::<Utc>::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
 }
 
+/// Decide whether a Windows process handle should be treated as still alive.
+///
+/// Fails closed (`true`) when `WaitForSingleObject` returns `WAIT_FAILED` or
+/// `GetExitCodeProcess` fails, so transient OS query failures never prune a live broker.
+#[cfg(any(windows, test))]
+fn win32_handle_is_alive(
+    has_sync: bool,
+    wait_result: u32,
+    exit_code_ok: bool,
+    exit_code: u32,
+) -> bool {
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const STILL_ACTIVE: u32 = 259;
+
+    if has_sync {
+        wait_result != WAIT_OBJECT_0
+    } else {
+        !exit_code_ok || exit_code == STILL_ACTIVE
+    }
+}
+
 #[cfg(windows)]
 fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    const STILL_ACTIVE: u32 = 259;
     const ERROR_ACCESS_DENIED: u32 = 5;
 
     #[repr(C)]
@@ -173,10 +192,11 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
             return None;
         }
         let still_running = if has_sync {
-            WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+            win32_handle_is_alive(true, WaitForSingleObject(handle, 0), false, 0)
         } else {
             let mut exit_code: u32 = 0;
-            GetExitCodeProcess(handle, &raw mut exit_code) != 0 && exit_code == STILL_ACTIVE
+            let ok = GetExitCodeProcess(handle, &raw mut exit_code) != 0;
+            win32_handle_is_alive(false, 0, ok, exit_code)
         };
         if !still_running {
             let _ = CloseHandle(handle);
@@ -399,5 +419,22 @@ mod tests {
         assert_eq!(me.pid, std::process::id());
         assert!(me.start.is_some());
         assert!(is_recorded_process_live(me.pid, me.start.as_deref()));
+    }
+
+    #[test]
+    fn win32_handle_liveness_fails_closed_on_query_errors() {
+        const WAIT_OBJECT_0: u32 = 0x0000_0000;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+        const STILL_ACTIVE: u32 = 259;
+
+        assert!(win32_handle_is_alive(true, WAIT_TIMEOUT, false, 0));
+        assert!(win32_handle_is_alive(true, WAIT_FAILED, false, 0));
+        assert!(!win32_handle_is_alive(true, WAIT_OBJECT_0, false, 0));
+
+        assert!(win32_handle_is_alive(false, 0, true, STILL_ACTIVE));
+        assert!(win32_handle_is_alive(false, 0, false, 0));
+        assert!(!win32_handle_is_alive(false, 0, true, 0));
+        assert!(!win32_handle_is_alive(false, 0, true, 1));
     }
 }

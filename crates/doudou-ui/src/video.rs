@@ -116,7 +116,11 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
             .and_then(Value::as_str);
         let item = item_component.target(comment_text, author, 30).await?;
         operations += item_component.reply(&item).await?;
-        page.sleep_ms(500).await?;
+        let reply_composer = VideoCommentComposerComponent::scoped(page, item.clone());
+        let editor_deadline = page.now_ms().saturating_add(1_000);
+        while reply_composer.editor().await.is_err() && page.now_ms() < editor_deadline {
+            page.sleep_ms(50).await?;
+        }
         Some(item)
     } else {
         None

@@ -888,13 +888,7 @@ pub async fn collect_video(
         })));
     }
 
-    if session.mode() != doudou_cdp::SessionMode::Fake {
-        tokio::time::sleep(Duration::from_secs(3)).await;
-    }
     let _ = VideoCommentsPanelComponent.ensure_open(&ui_page).await?;
-    if session.mode() != doudou_cdp::SessionMode::Fake {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
 
     let find_root_template = |buf: &doudou_cdp::NetworkCaptureBuffer,
                               seen: &HashSet<String>|

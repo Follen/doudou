@@ -440,7 +440,7 @@ impl VideoCommentsPanelComponent {
                 )
                 .await?;
             }
-            page.sleep_ms(250).await?;
+            page.sleep_ms(100).await?;
         }
 
         let button = if let Some(b) = button {
@@ -593,9 +593,25 @@ impl VideoCommentsPanelComponent {
             })));
         }
 
-        page.sleep_ms(3_000).await?;
         let mut operations = 0usize;
-        operations += TutorialDialogComponent.dismiss(page).await?;
+        let ready_deadline = page.now_ms().saturating_add(3_000);
+        loop {
+            operations += TutorialDialogComponent.dismiss(page).await?;
+            if self.resolve_panel(page, false).await?.is_some() {
+                break;
+            }
+            let candidates = self.candidates(page).await?;
+            if !visible_candidates(page, &candidates, DEFAULT_CANDIDATE_LIMIT)
+                .await?
+                .is_empty()
+            {
+                break;
+            }
+            if page.now_ms() >= ready_deadline {
+                break;
+            }
+            page.sleep_ms(100).await?;
+        }
         operations += self.ensure_open(page).await?;
         Ok(operations)
     }
@@ -606,6 +622,9 @@ impl VideoCommentsPanelComponent {
             return Ok(0);
         }
         let (_bar, button) = self.action_bar_and_button(page).await?;
+        if self.resolve_panel(page, false).await?.is_some() {
+            return Ok(0);
+        }
         let open_result: Result<()> = async {
             page.click_element(&button, MouseButton::Left, 15_000)
                 .await?;

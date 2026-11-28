@@ -886,7 +886,13 @@ impl BrokerServer {
     ) -> Result<Self> {
         let data_root = absolutize_path(&config.data_root);
         let home = absolutize_path(&config.home);
-        let (_meta, paths) = load_profile(&home, &data_root, &config.profile_name)?;
+        let (meta, paths) = load_profile(&home, &data_root, &config.profile_name)?;
+        let canonical_profile_name = meta
+            .get("profile_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&config.profile_name)
+            .to_owned();
 
         let mut lock = ProfileLock::new(
             paths.lock.clone(),
@@ -974,7 +980,7 @@ impl BrokerServer {
         let state = Arc::new(BrokerState {
             home,
             data_root,
-            profile_name: config.profile_name,
+            profile_name: canonical_profile_name,
             paths,
             idle_timeout: config.idle_timeout,
             takeover_timeout: config.takeover_timeout,

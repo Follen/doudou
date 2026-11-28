@@ -438,6 +438,7 @@ fn command_contract(path: &str) -> CommandContract {
             broker_command: Some("chat.send.preview / chat.send.execute"),
             two_phase_write: true,
             error_codes: &[
+                "MISSING_ARGUMENT",
                 "PLAN_ID_REQUIRED",
                 "PLAN_ALREADY_USED",
                 "REPLY_TARGET_NOT_VISIBLE",

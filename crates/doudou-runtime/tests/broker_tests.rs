@@ -825,3 +825,54 @@ async fn active_request_guard_clears_active_request_on_abrupt_task_cancellation(
 
     server.close().await;
 }
+
+#[tokio::test]
+async fn broker_canonicalizes_encoded_profile_id_to_avoid_double_encoding_message_dir() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    let (_meta, paths) = create_profile(&home, &root, "工作 A", None).expect("create profile");
+    assert_eq!(paths.profile_id, "工作~0020A");
+
+    let client = BrokerClient::new(&home, &root, &paths.profile_id).expect("client by profile_id");
+    assert_eq!(client.profile_name(), "工作 A");
+
+    let observed_profile = Arc::new(std::sync::Mutex::new(String::new()));
+    let observed_clone = Arc::clone(&observed_profile);
+    let handler = Arc::new(FnBrokerHandler::new(
+        move |_command, _params, _session, home_p, root_p, profile_name| {
+            let observed_clone = Arc::clone(&observed_clone);
+            async move {
+                *observed_clone.lock().expect("lock") = profile_name.clone();
+                let resolved = doudou_core::profile_paths(&home_p, &root_p, &profile_name)?;
+                Ok(Some(json!({
+                    "profile_name": profile_name,
+                    "profile_id": resolved.profile_id,
+                })))
+            }
+        },
+    ));
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), &paths.profile_id)
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = BrokerServer::start(config, Some(handler))
+        .await
+        .expect("start broker by profile_id");
+
+    let resp = client
+        .request_async(
+            "echo.profile",
+            json!({}),
+            CommandSemantics::Read,
+            None,
+            false,
+        )
+        .await
+        .expect("rpc succeeds");
+    assert_eq!(resp["result"]["profile_name"], "工作 A");
+    assert_eq!(resp["result"]["profile_id"], "工作~0020A");
+    assert_eq!(observed_profile.lock().expect("lock").as_str(), "工作 A");
+
+    server.close().await;
+}

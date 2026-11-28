@@ -721,7 +721,7 @@ pub struct ReplyArgs {
     #[arg(long = "conversation-id", value_name = "ID")]
     pub conversation_id: Option<String>,
 
-    /// Target message ID or unambiguous text snippet from collected records.
+    /// Target message ID or unambiguous text snippet from collected records (required when previewing; omit with --confirm --plan-id).
     #[arg(long, value_name = "MESSAGE")]
     pub message: Option<String>,
 

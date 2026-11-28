@@ -965,7 +965,7 @@ async fn handle_send_batch(home: &Path, data_root: &Path, args: &SendBatchArgs) 
         if let Ok(plan) = doudou_storage::load_plan(
             home,
             data_root,
-            &args.profile,
+            client.profile_name(),
             plan_id,
             Some("chat.send.batch"),
         ) && let Some(obj) = params.as_object_mut()
@@ -1470,5 +1470,25 @@ mod tests {
         let normalized = crate::normalize_cli_args(["doudou", "--home", ".", "-version"]);
         let parse_err = Cli::try_parse_from(normalized).expect_err("DisplayVersion");
         assert_eq!(parse_err.kind(), clap::error::ErrorKind::DisplayVersion);
+
+        let reply_schema =
+            crate::introspect::build_schema(&["chat".to_owned(), "reply".to_owned()])
+                .expect("chat reply schema");
+        let errors = reply_schema["command"]["related_error_codes"]
+            .as_array()
+            .expect("error codes");
+        assert!(errors.iter().any(|code| code == "MISSING_ARGUMENT"));
+        let msg_arg = reply_schema["command"]["args"]
+            .as_array()
+            .expect("args")
+            .iter()
+            .find(|arg| arg["long"] == "message")
+            .expect("--message arg");
+        assert!(
+            msg_arg["help"]
+                .as_str()
+                .unwrap_or("")
+                .contains("required when previewing")
+        );
     }
 }

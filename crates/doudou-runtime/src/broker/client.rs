@@ -74,11 +74,17 @@ impl BrokerClient {
     pub fn new(home: &Path, data_root: &Path, profile_name: &str) -> Result<Self> {
         let home = absolutize_path(home);
         let data_root = absolutize_path(data_root);
-        let (_meta, paths) = load_profile(&home, &data_root, profile_name)?;
+        let (meta, paths) = load_profile(&home, &data_root, profile_name)?;
+        let canonical_profile_name = meta
+            .get("profile_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(profile_name)
+            .to_owned();
         Ok(Self {
             home,
             data_root,
-            profile_name: profile_name.to_owned(),
+            profile_name: canonical_profile_name,
             paths,
             start_timeout: Duration::from_secs(90),
             fake_browser: false,
@@ -86,6 +92,11 @@ impl BrokerClient {
             last_process_identity: Mutex::new(None),
             launcher_process_identity: Mutex::new(None),
         })
+    }
+
+    /// Return the canonical profile name resolved from `profile.json`.
+    pub fn profile_name(&self) -> &str {
+        &self.profile_name
     }
 
     /// Construct a client directly from an already-encoded stored `profile_id` (such as from

@@ -58,7 +58,21 @@ async function main() {
     commandArgs.push(arg);
   }
 
-  if (commandArgs.length === 1 && command === "uninstall") {
+  if (commandArgs[0] === "uninstall") {
+    const uninstallArgs = commandArgs.slice(1);
+    if (uninstallArgs.includes("--help") || uninstallArgs.includes("-h")) {
+      process.stdout.write(
+        "Usage: doudou uninstall\n\nStop running Doudou brokers, remove managed Skill files and cached binaries, and uninstall @follenfang/doudou if installed globally.\n",
+      );
+      return 0;
+    }
+    if (uninstallArgs.length > 0) {
+      emitError(
+        "LAUNCHER_ARGUMENT_INVALID",
+        `Unknown argument for uninstall: ${uninstallArgs[0]}. Supported usage: doudou uninstall [--help]`,
+      );
+      return 2;
+    }
     try {
       let cachedBin;
       try {

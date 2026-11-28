@@ -399,3 +399,32 @@ test("ensureSkill removes deprecated managed files when upgrading even if remain
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("launcher CLI handles uninstall --help without installing skill or binary", () => {
+  const temp = makeTempDir("doudou-uninstall-help-");
+  try {
+    const skillDir = path.join(temp, "skill");
+    const homeDir = path.join(temp, "home");
+    const res = spawnSync(
+      process.execPath,
+      [
+        path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+        "--skill-dir",
+        skillDir,
+        "uninstall",
+        "--help",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /Usage: doudou uninstall/);
+    assert.equal(fs.existsSync(skillDir), false);
+    assert.equal(fs.existsSync(homeDir), false);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

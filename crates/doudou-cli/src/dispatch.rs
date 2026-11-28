@@ -468,9 +468,8 @@ async fn handle_session_auth(
             code_stdin,
         } => {
             let resolved_code = if *code_stdin {
-                use std::io::Read as _;
                 let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf).map_err(|err| {
+                std::io::stdin().read_line(&mut buf).map_err(|err| {
                     DoudouError::new(
                         "IO_ERROR",
                         format!("Failed reading SMS code from stdin: {err}"),
@@ -550,6 +549,35 @@ fn maybe_print_terminal_qr(payload: &Value, force: bool, auto_on_tty: bool) {
     }
 }
 
+fn finalize_headless_login_result(result: Value) -> Result<Value> {
+    let status = result
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if status == "authenticated" {
+        return Ok(result);
+    }
+    let (code, message) = match status {
+        "qr_expired" => (
+            "AUTH_LOGIN_TIMEOUT",
+            "The headless login QR code expired before login completed.",
+        ),
+        "sms_required" => (
+            "VERIFICATION_REQUIRED",
+            "Headless login requires SMS verification (`doudou session auth sms-send` / `sms-verify`).",
+        ),
+        "verification_required" => (
+            "VERIFICATION_REQUIRED",
+            "Headless login requires interactive verification (`doudou session login` in headed mode).",
+        ),
+        _ => (
+            "AUTH_LOGIN_TIMEOUT",
+            "Headless login did not reach an authenticated session.",
+        ),
+    };
+    Err(DoudouError::new(code, message).with_details(result))
+}
+
 async fn run_headless_login(
     home: &Path,
     data_root: &Path,
@@ -576,7 +604,7 @@ async fn run_headless_login(
         state,
         "authenticated" | "sms_required" | "verification_required"
     ) {
-        return Ok(started);
+        return finalize_headless_login_result(started);
     }
     emit(&json!({
         "event": "qr_code",
@@ -595,7 +623,7 @@ async fn run_headless_login(
             true,
         )
         .await?;
-    Ok(broker_result(&wait_resp))
+    finalize_headless_login_result(broker_result(&wait_resp))
 }
 
 async fn handle_broker(home: &Path, data_root: &Path, command: &BrokerCommand) -> Result<Value> {

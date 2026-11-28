@@ -251,9 +251,12 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
     use std::fs;
     use std::path::Path;
 
-    let proc_dir = format!("/proc/{pid}");
-    let proc_path = Path::new(&proc_dir);
-    if proc_path.exists() {
+    if Path::new("/proc").is_dir() {
+        let proc_dir = format!("/proc/{pid}");
+        let proc_path = Path::new(&proc_dir);
+        if !proc_path.exists() {
+            return None;
+        }
         let stat_text = fs::read_to_string(proc_path.join("stat")).ok()?;
         if proc_stat_is_zombie(&stat_text) {
             return None;

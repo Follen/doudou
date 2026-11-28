@@ -102,7 +102,50 @@ function managedStamp(target) {
   return null;
 }
 
-function installStamp(distribution, target) {
+function captureFileStats(root, manifest) {
+  const stats = {};
+  for (const entry of manifest.files) {
+    const absolute = path.join(root, ...entry.path.split("/"));
+    const st = fs.statSync(absolute);
+    stats[entry.path] = { size: st.size, mtimeMs: Math.trunc(st.mtimeMs) };
+  }
+  return stats;
+}
+
+function isFastPathCurrent(target, distribution) {
+  const stamp = managedStamp(target);
+  if (!stamp || !stamp.file_stats || typeof stamp.file_stats !== "object") {
+    return false;
+  }
+  if (
+    stamp.package_name !== distribution.packageRecord.name ||
+    stamp.package_version !== distribution.packageRecord.version ||
+    stamp.tree_sha256 !== distribution.manifest.tree_sha256 ||
+    stamp.target !== path.resolve(target)
+  ) {
+    return false;
+  }
+  const expected = distribution.manifest.files.map((entry) => entry.path);
+  const actual = normalizedFiles(target);
+  if (actual.length !== expected.length || actual.some((p, i) => p !== expected[i])) {
+    return false;
+  }
+  for (const entry of distribution.manifest.files) {
+    const recorded = stamp.file_stats[entry.path];
+    if (!recorded) return false;
+    try {
+      const st = fs.statSync(path.join(target, ...entry.path.split("/")));
+      if (st.size !== recorded.size || Math.trunc(st.mtimeMs) !== recorded.mtimeMs) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function installStamp(distribution, target, statsRoot = target) {
   return {
     schema: INSTALL_STAMP_SCHEMA,
     package_name: distribution.packageRecord.name,
@@ -110,6 +153,7 @@ function installStamp(distribution, target) {
     skill_version: distribution.manifest.skill_version,
     tree_sha256: distribution.manifest.tree_sha256,
     target: path.resolve(target),
+    file_stats: captureFileStats(statsRoot, distribution.manifest),
     installed_at: new Date().toISOString(),
   };
 }
@@ -160,6 +204,9 @@ async function acquireLock(target) {
 
 export async function ensureSkill({ packageRoot, target }) {
   const distribution = loadDistribution(packageRoot);
+  if (isFastPathCurrent(target, distribution)) {
+    return { status: "current", target, distribution };
+  }
   const sourceCheck = verifySkill(distribution.sourceSkill, distribution.manifest);
   if (!sourceCheck.valid) {
     throw new Error(`The packaged Skill failed validation: ${sourceCheck.reason}.`);
@@ -179,7 +226,11 @@ export async function ensureSkill({ packageRoot, target }) {
       if (stamp.package_name !== distribution.packageRecord.name) {
         throw new Error(`The Skill target is managed by ${stamp.package_name}.`);
       }
-      if (stamp.target !== path.resolve(target)) {
+      if (
+        stamp.target !== path.resolve(target) ||
+        stamp.package_version !== distribution.packageRecord.version ||
+        !stamp.file_stats
+      ) {
         writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
       }
       return { status: "current", target, distribution };
@@ -197,7 +248,7 @@ export async function ensureSkill({ packageRoot, target }) {
     let movedOld = false;
     try {
       copyManifestFiles(distribution.sourceSkill, staging, distribution.manifest);
-      writeJson(path.join(staging, INSTALL_STAMP), installStamp(distribution, target));
+      writeJson(path.join(staging, INSTALL_STAMP), installStamp(distribution, target, staging));
       const stagingCheck = verifySkill(staging, distribution.manifest);
       if (!stagingCheck.valid) {
         throw new Error(`The staged Skill failed validation: ${stagingCheck.reason}.`);

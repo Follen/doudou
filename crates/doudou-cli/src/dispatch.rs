@@ -1017,9 +1017,9 @@ async fn handle_send_batch(home: &Path, data_root: &Path, args: &SendBatchArgs) 
 }
 
 async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result<Value> {
-    let client = build_broker_client(home, data_root, &args.profile, false)?;
     if args.confirm {
         let plan_id = require_plan_id(args.plan_id.as_deref())?;
+        let client = build_broker_client(home, data_root, &args.profile, false)?;
         let resp = client
             .request_async(
                 "chat.send.execute",
@@ -1036,6 +1036,18 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
         args.recipient.as_deref(),
         None,
     )?;
+    let reply_target = args
+        .message
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| {
+            DoudouError::new(
+                "MISSING_ARGUMENT",
+                "A target message ID or text (--message) is required for chat reply.",
+            )
+        })?;
+    let client = build_broker_client(home, data_root, &args.profile, false)?;
     let resp = client
         .request_async(
             "chat.send.preview",
@@ -1043,7 +1055,7 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
                 "target": target,
                 "target_by_id": target_by_id,
                 "text": args.text,
-                "reply": args.message,
+                "reply": reply_target,
                 "at": [],
             }),
             CommandSemantics::Read,
@@ -1432,5 +1444,31 @@ mod tests {
         let uninstall_schema = crate::introspect::build_schema(&["uninstall".to_owned()])
             .expect("cli schema uninstall must succeed");
         assert_eq!(uninstall_schema["target_command"], "uninstall");
+    }
+
+    #[tokio::test]
+    async fn chat_reply_preview_requires_non_empty_message_and_normalize_cli_args_handles_legacy_version()
+     {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cli = Cli::try_parse_from([
+            "doudou",
+            "chat",
+            "reply",
+            "--profile",
+            "work",
+            "--recipient",
+            "Alpha Team",
+            "--text",
+            "收到",
+        ])
+        .expect("parse reply without --message");
+        let err = super::dispatch_with_roots(&cli.command, dir.path(), dir.path())
+            .await
+            .expect_err("reply preview without --message must fail before broker start");
+        assert_eq!(err.code, "MISSING_ARGUMENT");
+
+        let normalized = crate::normalize_cli_args(["doudou", "--home", ".", "-version"]);
+        let parse_err = Cli::try_parse_from(normalized).expect_err("DisplayVersion");
+        assert_eq!(parse_err.kind(), clap::error::ErrorKind::DisplayVersion);
     }
 }

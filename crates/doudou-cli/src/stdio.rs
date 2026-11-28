@@ -98,7 +98,7 @@ pub async fn execute_stdio_request(
     default_data_root: Option<&Path>,
 ) -> Value {
     let id = req.id;
-    let argv = std::iter::once("doudou".to_owned()).chain(req.args);
+    let argv = crate::normalize_cli_args(std::iter::once("doudou".to_owned()).chain(req.args));
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
@@ -360,6 +360,26 @@ mod tests {
         let diagnose_cli = Cli::try_parse_from(["doudou", "chat", "diagnose", "--profile", "work"])
             .expect("parse chat diagnose");
         assert!(is_stdio_read_only(&diagnose_cli.command));
+
+        let legacy_ver_resp = execute_stdio_request(
+            StdioRequest {
+                id: json!("ver-legacy"),
+                args: vec!["--home".to_owned(), ".".to_owned(), "-version".to_owned()],
+                home: None,
+                data_root: None,
+            },
+            Some(&home),
+            Some(&data_root),
+        )
+        .await;
+        assert_eq!(legacy_ver_resp["ok"], json!(true));
+        assert_eq!(legacy_ver_resp["exit_code"], json!(0));
+        assert!(
+            legacy_ver_resp["result"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("doudou ")
+        );
 
         let send_cli = Cli::try_parse_from([
             "doudou",

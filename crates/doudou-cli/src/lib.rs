@@ -24,26 +24,45 @@ pub use introspect::{
     build_schema, error_code_catalog, format_search_text, search_cli,
 };
 
-fn handle_legacy_version_flag() -> Option<i32> {
-    let mut args = std::env::args_os();
-    let _bin = args.next();
-    if let (Some(first), None) = (args.next(), args.next())
-        && first == "-version"
-    {
-        let _ = writeln!(std::io::stdout(), "doudou {}", env!("CARGO_PKG_VERSION"));
-        return Some(0);
+/// Normalize legacy top-level `-version` into `--version` before `clap` parsing (including when
+/// combined with global `--home` / `--data-root` flags) without touching subcommand arguments.
+pub fn normalize_cli_args<I, S>(raw_args: I) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let mut out: Vec<std::ffi::OsString> = raw_args.into_iter().map(Into::into).collect();
+    let mut idx = 1usize;
+    while idx < out.len() {
+        let arg = out[idx].to_string_lossy();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--home" || arg == "--data-root" {
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--home=") || arg.starts_with("--data-root=") {
+            idx += 1;
+            continue;
+        }
+        if arg == "-version" {
+            out[idx] = std::ffi::OsString::from("--version");
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        idx += 1;
     }
-    None
+    out
 }
 
 /// Execute the `doudou` CLI synchronously, avoiding Tokio multi-thread pool startup for
 /// `--version`, `--help`, `cli search`/`cli schema`, and single-flight CLI commands.
 pub fn run_sync() -> i32 {
     disable_std_handle_inheritance();
-    if let Some(code) = handle_legacy_version_flag() {
-        return code;
-    }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     if let Commands::Cli { command } = &cli.command {
         return run_meta(command);
     }
@@ -81,10 +100,7 @@ pub fn run_sync() -> i32 {
 /// Execute the `doudou` CLI from process arguments and return the POSIX/Windows exit code.
 pub async fn run() -> i32 {
     disable_std_handle_inheritance();
-    if let Some(code) = handle_legacy_version_flag() {
-        return code;
-    }
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
     run_parsed(&cli).await
 }
 

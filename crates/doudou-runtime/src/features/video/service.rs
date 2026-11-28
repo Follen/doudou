@@ -256,7 +256,7 @@ pub fn preview_interaction(
         && payload
             .get("text")
             .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+            .is_none_or(|s| s.trim().is_empty())
     {
         return Err(DoudouError::new(
             "COMMENT_TEXT_REQUIRED",

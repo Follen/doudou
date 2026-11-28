@@ -1826,4 +1826,18 @@ async fn auth_start_prioritizes_sms_challenge_over_stale_cached_qr_and_video_lik
     assert_eq!(ok_plan["plan"]["payload"]["sec_uid"], "sec-v1");
     assert_eq!(ok_plan["plan"]["payload"]["comment"]["cid"], "c-77");
     assert_eq!(ok_plan["plan"]["payload"]["comment"]["digg_count"], 3);
+
+    // Whitespace-only comment/reply text must fail closed with COMMENT_TEXT_REQUIRED.
+    let blank_comment_err = plan_comment(
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({
+            "sec_uid": "sec-v1",
+            "aweme_id": "77001",
+            "text": "   ",
+        }),
+    )
+    .expect_err("whitespace-only comment text must fail");
+    assert_eq!(blank_comment_err.code, "COMMENT_TEXT_REQUIRED");
 }

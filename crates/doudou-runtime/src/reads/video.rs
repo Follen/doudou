@@ -6,7 +6,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use doudou_cdp::{AuthPolicy, CapturedNetworkExchange, ChromeSession};
-use doudou_core::{DoudouError, IdentityCache, Result, enrich_known_identities};
+use doudou_core::{DoudouError, IdentityCache, Result, enrich_known_identities, merge_identity};
 use doudou_protocol::{
     FetchResponse as ProtoFetchResponse, ResponseCodes, contract_list, contract_value,
     identities_in, normalize_comment, normalize_video, normalize_video_detail, parse_render_data,
@@ -777,6 +777,98 @@ async fn download_cover_bytes(cover_url: &str) -> Option<Vec<u8>> {
     }
 }
 
+fn detail_url_allows_aweme(raw_url: &str, aweme_id: &str) -> bool {
+    let Ok(parsed) = Url::parse(raw_url) else {
+        return true;
+    };
+    let mut saw_id_param = false;
+    for (k, v) in parsed.query_pairs() {
+        if k == "aweme_id" || k == "item_id" {
+            saw_id_param = true;
+            if v == aweme_id {
+                return true;
+            }
+        }
+    }
+    !saw_id_param
+}
+
+fn merge_video_detail_author(base: &mut Value, supplement: &Value) {
+    let Some(supp_author) = supplement.get("author") else {
+        return;
+    };
+    let merged_author = merge_identity(base.get("author"), Some(supp_author));
+    if let Some(obj) = base.as_object_mut() {
+        obj.insert("author".to_owned(), merged_author);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_matching_video_detail(
+    session: &mut ChromeSession,
+    buffer: &doudou_cdp::NetworkCaptureBuffer,
+    seen_request_ids: &mut HashSet<String>,
+    detail_path: &str,
+    aweme_id: &str,
+    wait: Duration,
+    timeout_message: &str,
+    timeout_details: Option<Value>,
+) -> Result<Value> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
+            if let Some(details) = timeout_details {
+                err = err.with_details(details);
+            }
+            return Err(err);
+        };
+        if remaining.is_zero() {
+            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
+            if let Some(details) = timeout_details {
+                err = err.with_details(details);
+            }
+            return Err(err);
+        }
+        let Some(found) = buffer
+            .wait_for(remaining, |ex| {
+                !seen_request_ids.contains(&ex.request_id)
+                    && ex.url.contains(detail_path)
+                    && detail_url_allows_aweme(&ex.url, aweme_id)
+                    && ex.status.is_some()
+                    && ex.response_body.is_some()
+            })
+            .await
+        else {
+            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
+            if let Some(details) = timeout_details {
+                err = err.with_details(details);
+            }
+            return Err(err);
+        };
+        seen_request_ids.insert(found.request_id.clone());
+        let proto = exchange_to_proto_response(&found);
+        let detail_value = parse_result(
+            session,
+            &proto,
+            ResponseCodes {
+                empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
+                invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
+                failed: "VIDEO_DETAIL_FAILED",
+            },
+            "video.detail",
+        )
+        .await?;
+        let candidate = contract_value(&detail_value, "video_detail")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let candidate_aweme = value_as_string(normalize_video_detail(&candidate).get("aweme_id"));
+        if candidate_aweme == aweme_id {
+            return Ok(candidate);
+        }
+    }
+}
+
 /// Collect a video's detail metadata, cover image, and full root + reply comments with
 /// resumable on-disk pagination checkpoints.
 pub async fn collect_video(
@@ -834,36 +926,17 @@ pub async fn collect_video(
         } else {
             Duration::from_secs(20)
         };
-        let found = buffer
-            .wait_for(wait, |ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(detail_path)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .await
-            .ok_or_else(|| {
-                DoudouError::new(
-                    "PROTOCOL_TRANSPORT_TIMEOUT",
-                    "Timed out waiting for video detail protocol response.",
-                )
-            })?;
-        seen_request_ids.insert(found.request_id.clone());
-        let proto = exchange_to_proto_response(&found);
-        let detail_value = parse_result(
+        detail = wait_for_matching_video_detail(
             session,
-            &proto,
-            ResponseCodes {
-                empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
-                invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
-                failed: "VIDEO_DETAIL_FAILED",
-            },
-            "video.detail",
+            &buffer,
+            &mut seen_request_ids,
+            detail_path,
+            aweme_id,
+            wait,
+            "Timed out waiting for video detail protocol response.",
+            None,
         )
         .await?;
-        detail = contract_value(&detail_value, "video_detail")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
     }
 
     let mut normalized = normalize_video_detail(&detail);
@@ -904,50 +977,27 @@ pub async fn collect_video(
         } else {
             Duration::from_secs(10)
         };
-        let found = buffer
-            .wait_for(wait, |ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(detail_path)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .await
-            .ok_or_else(|| {
-                DoudouError::new(
-                    "PROTOCOL_TRANSPORT_TIMEOUT",
-                    "Timed out waiting for video author sec_uid in video detail protocol response.",
-                )
-                .with_details(json!({
-                    "aweme_id": aweme_id,
-                    "expected_sec_uid": expected_sec_uid,
-                }))
-            })?;
-        seen_request_ids.insert(found.request_id.clone());
-        let proto = exchange_to_proto_response(&found);
-        let detail_value = parse_result(
+        let api_detail = wait_for_matching_video_detail(
             session,
-            &proto,
-            ResponseCodes {
-                empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
-                invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
-                failed: "VIDEO_DETAIL_FAILED",
-            },
-            "video.detail",
+            &buffer,
+            &mut seen_request_ids,
+            detail_path,
+            aweme_id,
+            wait,
+            "Timed out waiting for video author sec_uid in video detail protocol response.",
+            Some(json!({
+                "aweme_id": aweme_id,
+                "expected_sec_uid": expected_sec_uid,
+            })),
         )
         .await?;
-        if let Some(api_detail) = contract_value(&detail_value, "video_detail") {
-            let api_normalized = normalize_video_detail(api_detail);
-            if value_as_string(api_normalized.get("aweme_id")) == aweme_id {
-                actual_sec_uid = api_normalized
-                    .pointer("/author/sec_uid")
-                    .and_then(Value::as_str)
-                    .map_or("", str::trim)
-                    .to_owned();
-                if !actual_sec_uid.is_empty() {
-                    normalized = api_normalized;
-                }
-            }
-        }
+        let api_normalized = normalize_video_detail(&api_detail);
+        merge_video_detail_author(&mut normalized, &api_normalized);
+        actual_sec_uid = normalized
+            .pointer("/author/sec_uid")
+            .and_then(Value::as_str)
+            .map_or("", str::trim)
+            .to_owned();
     }
     if actual_sec_uid != expected_sec_uid {
         return Err(DoudouError::new(
@@ -1611,6 +1661,34 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
             let mut headers = BTreeMap::new();
             headers.insert("content-type".to_owned(), "application/json".to_owned());
+            // First emit an unrelated video's detail response to verify it is skipped.
+            let other_payload = serde_json::to_vec(&json!({
+                "status_code": 0,
+                "aweme_detail": {
+                    "aweme_id": "9999999",
+                    "desc": "Unrelated video",
+                    "author": {
+                        "uid": "999",
+                        "sec_uid": "sec-unrelated",
+                        "nickname": "Other",
+                    }
+                }
+            }))
+            .expect("other detail json");
+            buf_clone.upsert(CapturedNetworkExchange {
+                request_id: "detail-other".to_owned(),
+                url: "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=9999999"
+                    .to_owned(),
+                method: "GET".to_owned(),
+                status: Some(200),
+                mime_type: Some("application/json".to_owned()),
+                request_headers: BTreeMap::new(),
+                response_headers: headers.clone(),
+                request_body: None,
+                response_body: Some(other_payload),
+                resource_type: Some("XHR".to_owned()),
+                timestamp: doudou_core::utc_now(),
+            });
             let detail_payload = serde_json::to_vec(&json!({
                 "status_code": 0,
                 "aweme_detail": {
@@ -1666,5 +1744,24 @@ mod tests {
         .await
         .expect_err("whitespace sec_uid must fail closed");
         assert_eq!(blank_err.code, "VIDEO_TARGET_REQUIRED");
+
+        // Supplementing missing author sec_uid preserves existing SSR title and hashtags.
+        let mut ssr = json!({
+            "aweme_id": "7300123",
+            "title": "SSR Title",
+            "hashtags": ["rust", "douyin"],
+            "author": { "uid": "200", "nickname": "Author B" },
+        });
+        let api = json!({
+            "aweme_id": "7300123",
+            "title": Value::Null,
+            "hashtags": [],
+            "author": { "uid": "200", "sec_uid": "sec-author-B" },
+        });
+        merge_video_detail_author(&mut ssr, &api);
+        assert_eq!(ssr["title"], "SSR Title");
+        assert_eq!(ssr["hashtags"], json!(["rust", "douyin"]));
+        assert_eq!(ssr["author"]["sec_uid"], "sec-author-B");
+        assert_eq!(ssr["author"]["nickname"], "Author B");
     }
 }

@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cdp_ui_bridge::CdpUiSession;
-use crate::features::chat::service::{PlanExecutionGuard, collect_readback, run_send_readback};
+use crate::features::chat::service::{
+    PlanExecutionGuard, annotate_display_name_duplicates, collect_readback, run_send_readback,
+};
 use crate::reads::chat::refresh_session_index;
 
 /// Minimum spacing interval in seconds between consecutive batch send attempts.
@@ -90,13 +92,14 @@ pub fn plan_batch_from_conversations(
 
     let mut tasks = Vec::with_capacity(targets.len());
     for target in &targets {
-        let conv = resolve_conversation(conversations, target)?;
+        let mut conv = resolve_conversation(conversations, target)?;
         if conv.get("inbox").and_then(Value::as_str) == Some("request") {
             return Err(DoudouError::new(
                 "STRANGER_WRITE_UNSUPPORTED",
                 "Message requests are read-only and cannot be used for send plans.",
             ));
         }
+        annotate_display_name_duplicates(&mut conv, conversations);
         tasks.push(json!({
             "conversation": conv,
             "mode": "text",

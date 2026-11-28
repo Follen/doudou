@@ -1195,3 +1195,215 @@ async fn post_submit_polling_and_capture_failures_set_write_started_true() {
         );
     }
 }
+
+#[test]
+fn nested_comment_reply_request_validates_root_and_parent_ids() {
+    let fields = request_fields(
+        "https://www.douyin.com/aweme/v1/web/comment/publish/?aweme_id=10",
+        b"text=%E5%9B%9E%E5%A4%8D&reply_id=root-a&reply_to_reply_id=child-b",
+    );
+    let verified = doudou_protocol::validate_comment_request_with_parent(
+        &fields,
+        "10",
+        Some("回复"),
+        Some("root-a"),
+        Some("child-b"),
+        None,
+    )
+    .expect("nested reply request with root-a and child-b must pass");
+    assert_eq!(verified["comment_id"], "root-a");
+    assert_eq!(verified["reply_to_reply_id"], "child-b");
+
+    let wrong_parent = doudou_protocol::validate_comment_request_with_parent(
+        &fields,
+        "10",
+        Some("回复"),
+        Some("root-a"),
+        Some("child-other"),
+        None,
+    )
+    .expect_err("wrong reply_to_reply_id must fail");
+    assert_eq!(wrong_parent.code, "PAGE_WRITE_REQUEST_DRIFTED");
+
+    let unexpected_parent = doudou_protocol::validate_comment_request_with_parent(
+        &fields,
+        "10",
+        Some("回复"),
+        Some("root-a"),
+        None,
+        None,
+    )
+    .expect_err("unexpected reply_to_reply_id on root reply must fail");
+    assert_eq!(unexpected_parent.code, "PAGE_WRITE_REQUEST_DRIFTED");
+}
+
+#[test]
+fn plain_send_capture_rejects_unexpected_referenced_message_id() {
+    let req = build_send_request_bytes(
+        "0:1:100:200",
+        1,
+        555,
+        r#"{"text":"你好"}"#,
+        7,
+        "client-1",
+        Some(9999),
+    );
+    let resp = build_send_response_bytes(8888, 0, "client-1");
+    let capture = NetworkCaptureSnapshot {
+        requests: vec![CapturedRequest::new(
+            "POST",
+            "https://imapi.snssdk.com/v1/message/send",
+            req,
+        )],
+        responses: vec![CapturedResponse::new(
+            "https://imapi.snssdk.com/v1/message/send",
+            200,
+            resp,
+        )],
+    };
+    let plain_plan = json!({
+        "plan_id": "plan-plain",
+        "payload": {
+            "mode": "text",
+            "text": "你好",
+            "conversation": {
+                "conversation_id": "0:1:100:200",
+                "conversation_short_id": "555",
+                "conversation_type": 1,
+            },
+        },
+    });
+    let ver = verify_send_capture(&capture, &plain_plan);
+    assert_eq!(ver["passed"], false);
+    assert_eq!(ver["reference_match"], false);
+}
+
+#[tokio::test]
+async fn message_target_excludes_conflicting_dom_message_id_even_when_not_ambiguous() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new("msg-new", "DIV", Some(bbox(300.0, 200.0, 200.0, 40.0)))
+                .with_parent("body")
+                .with_attr("data-e2e", "msg-item-content")
+                .with_attr("data-message-id", "msg-222")
+                .with_text("收到"),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(None, MessageItemComponent::ITEM_SELECTOR, ["msg-new"]);
+    });
+    let comp = MessageItemComponent::new(&page);
+    let err = comp
+        .target_with_identity("收到", Some("msg-111"), false, "chat.reply")
+        .await
+        .expect_err("conflicting DOM message_id must be excluded");
+    assert_eq!(err.code, "PAGE_ADAPTER_DRIFTED");
+    assert_eq!(err.details.as_ref().expect("details")["candidate_count"], 0);
+}
+
+#[tokio::test]
+async fn conversation_open_fails_closed_on_ambiguous_name_without_dom_id() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new("conv-list", "DIV", Some(bbox(0.0, 0.0, 320.0, 800.0)))
+                .with_parent("body"),
+        );
+        s.add_element(
+            MockElement::new("row-1", "DIV", Some(bbox(10.0, 60.0, 280.0, 56.0)))
+                .with_parent("conv-list")
+                .with_attr("data-e2e", "conversation-item"),
+        );
+        s.add_element(
+            MockElement::new("row-1-label", "SPAN", Some(bbox(20.0, 70.0, 120.0, 24.0)))
+                .with_parent("row-1")
+                .with_text("张三"),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(
+            None,
+            CHAT_ADAPTER.selector("conversation_list").unwrap(),
+            ["conv-list"],
+        );
+        s.bind_css(
+            Some("conv-list"),
+            CHAT_ADAPTER.selector("session_candidates").unwrap(),
+            ["row-1"],
+        );
+    });
+    page.set_eval_hook(|elem, script, _arg| {
+        if elem.as_str() == "conv-list" && script.contains("conversation-item") {
+            return Ok(json!({ "resolved": true, "moved": false }));
+        }
+        Ok(serde_json::Value::Null)
+    });
+    let list = ConversationListComponent::new(&page);
+    let err = list
+        .open_with_identity("张三", Some("cid-1"), true)
+        .await
+        .expect_err("ambiguous conversation name without DOM id must fail closed");
+    assert_eq!(err.code, "CONVERSATION_TARGET_AMBIGUOUS");
+}
+
+#[tokio::test]
+async fn comment_target_excludes_conflicting_dom_cid_and_fails_closed_when_ambiguous() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new(
+                "comment-list",
+                "DIV",
+                Some(bbox(700.0, 100.0, 400.0, 600.0)),
+            )
+            .with_parent("body"),
+        );
+        s.add_element(
+            MockElement::new("c-item", "DIV", Some(bbox(710.0, 140.0, 360.0, 80.0)))
+                .with_parent("comment-list")
+                .with_attr("data-cid", "cid-other"),
+        );
+        s.add_element(
+            MockElement::new("c-text", "SPAN", Some(bbox(715.0, 150.0, 200.0, 24.0)))
+                .with_parent("c-item")
+                .with_text("哈哈"),
+        );
+        s.add_element(
+            MockElement::new("c-author", "SPAN", Some(bbox(715.0, 120.0, 100.0, 20.0)))
+                .with_parent("c-item")
+                .with_text("作者A"),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(None, r#"[data-e2e="comment-list"]"#, ["comment-list"]);
+        s.bind_xpath(Some("c-text"), CommentItemComponent::ITEM_XPATH, ["c-item"]);
+    });
+    page.set_eval_hook(|elem, script, _arg| {
+        if script.contains("comment-mainContent") {
+            return Ok(json!({ "resolved": true, "moved": false }));
+        }
+        if script.contains("data-cid") && elem.as_str() == "c-item" {
+            return Ok(json!("cid-other"));
+        }
+        Ok(serde_json::Value::Null)
+    });
+    let comp = CommentItemComponent::new(&page);
+    let err = comp
+        .target_with_identity("哈哈", Some("作者A"), Some("cid-wanted"), false, 1)
+        .await
+        .expect_err("conflicting DOM data-cid must not match");
+    assert_eq!(err.code, "COMMENT_TARGET_NOT_VISIBLE");
+}

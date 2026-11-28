@@ -60,10 +60,18 @@ pub fn verify_interaction_readback(
         .iter()
         .filter(|item| value_as_string(item.get("cid")) == expected_cid)
         .collect();
-    let expected_root = if operation == "video.comment.reply" {
-        value_as_string(payload.pointer("/comment/cid"))
+    let (expected_root, expected_reply_to_reply) = if operation == "video.comment.reply" {
+        let target_cid = value_as_string(payload.pointer("/comment/cid"));
+        let target_root = value_as_string(payload.pointer("/comment/reply_id"));
+        let root = if !target_root.is_empty() && target_root != "0" {
+            target_root
+        } else {
+            target_cid.clone()
+        };
+        let parent = (!target_cid.is_empty() && root != target_cid).then_some(target_cid);
+        (root, parent)
     } else {
-        expected_cid.clone()
+        (expected_cid.clone(), None)
     };
     let expected_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
     let expected_norm = expected_text.replace("\r\n", "\n");
@@ -77,16 +85,29 @@ pub fn verify_interaction_readback(
     let root_match = matches
         .first()
         .is_some_and(|m| value_as_string(m.get("reply_id")) == expected_root);
-    let passed = !expected_cid.is_empty() && matches.len() == 1 && text_match && root_match;
+    let reply_to_reply_match = matches.first().is_some_and(|m| {
+        let actual_rtr = value_as_string(m.get("reply_to_reply_id"));
+        match expected_reply_to_reply.as_deref() {
+            Some(expected_parent) => actual_rtr == expected_parent,
+            None => actual_rtr.is_empty() || actual_rtr == "0" || actual_rtr == expected_root,
+        }
+    });
+    let passed = !expected_cid.is_empty()
+        && matches.len() == 1
+        && text_match
+        && root_match
+        && reply_to_reply_match;
 
     json!({
         "passed": passed,
         "operation": operation,
         "comment_id": expected_cid,
         "root_comment_id": expected_root,
+        "reply_to_reply_id": expected_reply_to_reply,
         "matches": matches.len(),
         "text_match": text_match,
         "root_match": root_match,
+        "reply_to_reply_match": reply_to_reply_match,
     })
 }
 
@@ -296,8 +317,23 @@ pub fn preview_interaction(
             )
             .with_details(json!({ "comment_id": comment_id })));
         }
+        let target_visible = doudou_ui::visible_comment_text(actual_text);
+        let target_author = matches[0].pointer("/user/nickname").and_then(Value::as_str);
+        let duplicate_count = all_comments
+            .iter()
+            .filter(|item| {
+                let item_text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                let item_author = item.pointer("/user/nickname").and_then(Value::as_str);
+                doudou_ui::visible_comment_text(item_text) == target_visible
+                    && item_author == target_author
+            })
+            .count();
+        let mut comment_record = matches[0].clone();
+        if let Some(comment_obj) = comment_record.as_object_mut() {
+            comment_obj.insert("duplicate_count".to_owned(), json!(duplicate_count));
+        }
         if let Some(obj) = final_payload.as_object_mut() {
-            obj.insert("comment".to_owned(), matches[0].clone());
+            obj.insert("comment".to_owned(), comment_record);
         }
     }
 
@@ -592,4 +628,53 @@ pub async fn execute_comment_like(
         params,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::verify_interaction_readback;
+    use serde_json::json;
+
+    #[test]
+    fn verify_interaction_readback_handles_nested_comment_replies() {
+        let payload = json!({
+            "aweme_id": "v-1",
+            "text": "我也觉得",
+            "comment": {
+                "cid": "reply-b",
+                "reply_id": "root-a",
+                "reply_to_reply_id": null,
+                "text": "不错",
+            },
+        });
+        let result = json!({
+            "created_comment": {
+                "cid": "reply-c",
+                "text": "我也觉得",
+            },
+        });
+        let comments = vec![json!({
+            "cid": "reply-c",
+            "reply_id": "root-a",
+            "reply_to_reply_id": "reply-b",
+            "text": "我也觉得",
+        })];
+        let ok = verify_interaction_readback("video.comment.reply", &payload, &result, &comments);
+        assert_eq!(ok["passed"], true);
+        assert_eq!(ok["root_comment_id"], "root-a");
+        assert_eq!(ok["reply_to_reply_id"], "reply-b");
+        assert_eq!(ok["root_match"], true);
+        assert_eq!(ok["reply_to_reply_match"], true);
+
+        let wrong_parent = vec![json!({
+            "cid": "reply-c",
+            "reply_id": "root-a",
+            "reply_to_reply_id": "reply-other",
+            "text": "我也觉得",
+        })];
+        let bad =
+            verify_interaction_readback("video.comment.reply", &payload, &result, &wrong_parent);
+        assert_eq!(bad["passed"], false);
+        assert_eq!(bad["reply_to_reply_match"], false);
+    }
 }

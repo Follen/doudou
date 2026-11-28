@@ -31,13 +31,24 @@ fn value_as_string(value: Option<&Value>) -> String {
 
 /// Ensure the session is ready, navigate to `/chat` if needed, and open `display_name`.
 pub async fn open_conversation(session: &dyn UiSession, display_name: &str) -> Result<usize> {
+    open_conversation_with_identity(session, display_name, None, false).await
+}
+
+/// Ensure the session is ready, navigate to `/chat` if needed, and open the target conversation
+/// with optional `expected_conversation_id` verification and duplicate-name fail-closed protection.
+pub async fn open_conversation_with_identity(
+    session: &dyn UiSession,
+    display_name: &str,
+    expected_conversation_id: Option<&str>,
+    name_is_ambiguous: bool,
+) -> Result<usize> {
     session.ensure_ready().await?;
     let current_url = session.page().url().await?;
     if !current_url.starts_with("https://www.douyin.com/chat") {
         session.open("https://www.douyin.com/chat").await?;
     }
     let operations = ConversationListComponent::new(session.page())
-        .open(display_name)
+        .open_with_identity(display_name, expected_conversation_id, name_is_ambiguous)
         .await?;
     session.page().sleep_ms(1_200).await?;
     Ok(operations)
@@ -157,7 +168,10 @@ pub fn verify_send_capture(capture: &NetworkCaptureSnapshot, plan: &Value) -> Va
 
     let reply_obj = payload.get("reply").filter(|v| !v.is_null());
     let reference_match = match reply_obj {
-        None => true,
+        None => request
+            .get("referenced_message_id")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.is_empty() || s == "0"),
         Some(reply) => {
             let expected_ref = value_as_string(reply.get("message_id"));
             request.get("referenced_message_id").and_then(Value::as_str)
@@ -231,8 +245,22 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
     let display_name = payload["conversation"]["display_name"]
         .as_str()
         .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing conversation.display_name"))?;
+    let expected_conv_id = payload["conversation"]
+        .get("conversation_id")
+        .map(|v| value_as_string(Some(v)))
+        .filter(|s| !s.is_empty());
+    let conv_name_ambiguous = payload["conversation"]
+        .get("display_name_duplicate_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 1);
     let page = session.page();
-    let mut dom_operations = open_conversation(session, display_name).await?;
+    let mut dom_operations = open_conversation_with_identity(
+        session,
+        display_name,
+        expected_conv_id.as_deref(),
+        conv_name_ambiguous,
+    )
+    .await?;
 
     let capture_handle = page
         .start_network_capture(CaptureFilter::contains(SEND_PATHS))
@@ -296,6 +324,14 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                 return Err(DoudouError::new(
                     "CHAT_COMPOSER_NOT_EMPTY",
                     "The chat composer already contains an unsent draft; clear or send it first before confirming CLI send.",
+                ));
+            }
+            if payload.get("reply").is_none_or(Value::is_null)
+                && composer.has_reply_quote().await?
+            {
+                return Err(DoudouError::new(
+                    "CHAT_COMPOSER_NOT_EMPTY",
+                    "The chat composer already has an active reply quote; clear it first before confirming a plain CLI send.",
                 ));
             }
             if let Some(reply_obj) = payload.get("reply").filter(|v| v.is_object())
@@ -468,8 +504,23 @@ pub async fn like_message(session: &dyn UiSession, plan: &Value) -> Result<Value
         .and_then(Value::as_u64)
         .is_some_and(|c| c > 1);
 
+    let expected_conv_id = payload["conversation"]
+        .get("conversation_id")
+        .map(|v| value_as_string(Some(v)))
+        .filter(|s| !s.is_empty());
+    let conv_name_ambiguous = payload["conversation"]
+        .get("display_name_duplicate_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 1);
+
     let page = session.page();
-    let mut dom_operations = open_conversation(session, display_name).await?;
+    let mut dom_operations = open_conversation_with_identity(
+        session,
+        display_name,
+        expected_conv_id.as_deref(),
+        conv_name_ambiguous,
+    )
+    .await?;
     let component = MessageItemComponent::new(page);
     let target = component
         .target_with_identity(

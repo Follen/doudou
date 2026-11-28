@@ -637,10 +637,46 @@ impl UiPage for MockUiPage {
                 return json!(elem.focused);
             }
             if script.contains("media_labels") {
+                let message_id = elem
+                    .attributes
+                    .get("data-message-id")
+                    .or_else(|| elem.attributes.get("data-msg-id"))
+                    .or_else(|| elem.attributes.get("data-id"))
+                    .or_else(|| elem.attributes.get("id"))
+                    .cloned();
                 return json!({
                     "text": elem.text,
                     "media_labels": elem.media_labels,
+                    "message_id": message_id,
                 });
+            }
+            if script.contains("data-conversation-id") {
+                let conv_id = elem
+                    .attributes
+                    .get("data-conversation-id")
+                    .or_else(|| elem.attributes.get("data-conv-id"))
+                    .or_else(|| elem.attributes.get("data-session-id"))
+                    .or_else(|| elem.attributes.get("data-id"))
+                    .or_else(|| elem.attributes.get("id"))
+                    .cloned();
+                return conv_id.map_or(Value::Null, Value::String);
+            }
+            if script.contains("data-cid") {
+                let cid = elem
+                    .attributes
+                    .get("data-cid")
+                    .or_else(|| elem.attributes.get("data-comment-id"))
+                    .or_else(|| elem.attributes.get("data-id"))
+                    .or_else(|| elem.attributes.get("id"))
+                    .cloned();
+                return cid.map_or(Value::Null, Value::String);
+            }
+            if script.contains("reply-quote") {
+                return json!(
+                    elem.attributes
+                        .get("data-has-reply-quote")
+                        .is_some_and(|v| v == "true")
+                );
             }
             if script.contains("'value' in element") {
                 return json!(elem.text);

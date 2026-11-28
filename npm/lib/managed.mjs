@@ -233,7 +233,7 @@ export function runUninstall({
     for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
       if (!entry.isDirectory() || !versionDirPattern.test(entry.name)) continue;
       const versionDir = path.join(binDir, entry.name);
-      for (const binName of ["doudou", "doudou.exe"]) {
+      for (const binName of ["doudou", "doudou.exe", "doudou.sha256", "doudou.exe.sha256"]) {
         const binPath = path.join(versionDir, binName);
         if (fs.existsSync(binPath)) {
           fs.rmSync(binPath, { force: true });
@@ -248,12 +248,16 @@ export function runUninstall({
         // Ignore if directory is non-empty or already gone.
       }
     }
-    if (cachedBin && fs.existsSync(cachedBin)) {
+    if (cachedBin) {
       const resolvedBinDir = path.resolve(binDir);
       const resolvedCached = path.resolve(cachedBin);
       if (resolvedCached.startsWith(`${resolvedBinDir}${path.sep}`)) {
-        fs.rmSync(resolvedCached, { force: true });
-        binariesRemoved = true;
+        for (const candidate of [resolvedCached, `${resolvedCached}.sha256`]) {
+          if (fs.existsSync(candidate)) {
+            fs.rmSync(candidate, { force: true });
+            binariesRemoved = true;
+          }
+        }
         const parent = path.dirname(resolvedCached);
         try {
           if (parent !== resolvedBinDir && fs.readdirSync(parent).length === 0) {

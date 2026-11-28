@@ -109,7 +109,10 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
     });
     let reply_obj = payload.get("reply").filter(|v| !v.is_null());
     let reference_match = message.is_some_and(|msg| match reply_obj {
-        None => true,
+        None => {
+            let actual_ref = value_as_string(msg.get("reply_to_message_id"));
+            actual_ref.is_empty() || actual_ref == "0"
+        }
         Some(reply) => {
             value_as_string(msg.get("reply_to_message_id"))
                 == value_as_string(reply.get("message_id"))
@@ -268,6 +271,34 @@ pub async fn collect(
     Ok(result)
 }
 
+pub(crate) fn annotate_display_name_duplicates(
+    conversation: &mut Value,
+    all_conversations: &[Value],
+) {
+    let display_name = conversation
+        .get("display_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(display_name) = display_name else {
+        return;
+    };
+    let count = all_conversations
+        .iter()
+        .filter(|item| {
+            item.get("display_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                == Some(display_name)
+        })
+        .count();
+    if count > 0
+        && let Some(obj) = conversation.as_object_mut()
+    {
+        obj.insert("display_name_duplicate_count".to_owned(), json!(count));
+    }
+}
+
 /// Create a confirmation-required write plan for sending a chat text, reply, or image message.
 pub async fn plan_send(
     session: &Arc<AsyncMutex<ChromeSession>>,
@@ -297,7 +328,8 @@ pub async fn plan_send(
         .get("target")
         .and_then(Value::as_str)
         .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing target conversation."))?;
-    let conversation = resolve_conversation(convs, target)?;
+    let mut conversation = resolve_conversation(convs, target)?;
+    annotate_display_name_duplicates(&mut conversation, convs);
     plan_send_for_conversation(home, data_root, profile, &conversation, params)
 }
 
@@ -681,13 +713,16 @@ pub fn plan_like_for_conversation(
             .count()
     });
 
+    let mut annotated_conversation = conversation.clone();
+    annotate_display_name_duplicates(&mut annotated_conversation, all_conversations);
+
     let plan = create_plan(
         home,
         data_root,
         profile,
         "chat.message.like",
         json!({
-            "conversation": conversation,
+            "conversation": annotated_conversation,
             "message": {
                 "message_id": message.get("message_id").cloned().unwrap_or(Value::Null),
                 "text": message.get("text").cloned().unwrap_or(Value::Null),

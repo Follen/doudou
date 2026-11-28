@@ -14,7 +14,10 @@ pub mod video;
 pub use adapters::{
     ADAPTERS, AUTH_ADAPTER, CHAT_ADAPTER, PROFILE_ADAPTER, PageAdapter, VIDEO_ADAPTER,
 };
-pub use chat::{SEND_PATHS, like_message, open_conversation, send_message, verify_send_capture};
+pub use chat::{
+    SEND_PATHS, like_message, open_conversation, open_conversation_with_identity, send_message,
+    verify_send_capture,
+};
 pub use components::{
     AuthChallengeComponent, ChatComposerComponent, CommentItemComponent, ConversationListComponent,
     ImagePreviewComponent, MessageEvidence, MessageItemComponent, ProfileVideoListComponent,

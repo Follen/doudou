@@ -33,6 +33,7 @@ pub use web::{
 };
 pub use write_responses::{
     parse_page_write_response, request_fields, response_comment, validate_comment_request,
+    validate_comment_request_with_parent,
 };
 
 #[cfg(test)]

@@ -25,6 +25,21 @@ const ACTIVE_ELEMENT_JS: &str =
 
 const COMPOSED_TEXT_JS: &str = "element => 'value' in element ? element.value : (element.innerText || element.textContent || '')";
 
+const COMMENT_ITEM_ID_JS: &str = r"element => {
+  const attrs = ['data-cid', 'data-comment-id', 'data-id', 'id'];
+  for (const attr of attrs) {
+    const val = element.getAttribute(attr);
+    if (val && val.trim()) return val.trim();
+  }
+  for (const node of element.querySelectorAll('[data-cid], [data-comment-id]')) {
+    for (const attr of ['data-cid', 'data-comment-id']) {
+      const val = node.getAttribute(attr);
+      if (val && val.trim()) return val.trim();
+    }
+  }
+  return null;
+}";
+
 const PROFILE_SCROLL_TO_END_JS: &str = "element => { const before=element.scrollTop; element.scrollTop=element.scrollHeight; return element.scrollTop !== before; }";
 
 const COMMENT_SCROLL_TOWARD_END_JS: &str = r"element => {
@@ -1206,8 +1221,25 @@ impl<'a> CommentItemComponent<'a> {
         author_name: Option<&str>,
         attempts: usize,
     ) -> Result<ElementId> {
+        self.target_with_identity(text, author_name, None, false, attempts)
+            .await
+    }
+
+    /// Locate a unique comment item matching protocol `text` and `author_name`, verifying
+    /// `expected_cid` whenever the DOM exposes an ID and failing closed when duplicate
+    /// `(text, author)` comments exist without DOM confirmation.
+    pub async fn target_with_identity(
+        &self,
+        text: &str,
+        author_name: Option<&str>,
+        expected_cid: Option<&str>,
+        is_ambiguous: bool,
+        attempts: usize,
+    ) -> Result<ElementId> {
         let root = self.list().await?;
         let visible_text = visible_comment_text(text);
+        let target_cid = expected_cid.map(str::trim).filter(|s| !s.is_empty());
+        let mut saw_ambiguous_unconfirmed = false;
         for _ in 0..attempts {
             let matches = self
                 .page
@@ -1218,6 +1250,7 @@ impl<'a> CommentItemComponent<'a> {
                 )
                 .await?;
             let mut items = Vec::new();
+            let mut id_matched = Vec::new();
             for candidate in
                 visible_candidates(self.page, &matches, DEFAULT_CANDIDATE_LIMIT).await?
             {
@@ -1240,14 +1273,42 @@ impl<'a> CommentItemComponent<'a> {
                             continue;
                         }
                     }
+                    if let Some(cid) = target_cid {
+                        let dom_id = self
+                            .page
+                            .eval_on_element(item, COMMENT_ITEM_ID_JS, None)
+                            .await?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(dom_id) = dom_id {
+                            if dom_id == cid || dom_id.contains(cid) {
+                                id_matched.push(item.clone());
+                                items.push(item.clone());
+                            }
+                            continue;
+                        }
+                    }
                     items.push(item.clone());
                 }
             }
 
-            if items.len() == 1 {
+            let resolved_items = if !id_matched.is_empty() {
+                id_matched
+            } else if is_ambiguous {
+                if !items.is_empty() {
+                    saw_ambiguous_unconfirmed = true;
+                }
+                Vec::new()
+            } else {
+                items
+            };
+
+            if resolved_items.len() == 1 {
                 return require_target(
                     self.page,
-                    &items,
+                    &resolved_items,
                     &ComponentContext::new(
                         Self::NAME,
                         Self::VERSION,
@@ -1258,7 +1319,7 @@ impl<'a> CommentItemComponent<'a> {
                 )
                 .await;
             }
-            if items.len() > 1 {
+            if resolved_items.len() > 1 {
                 return Err(drift_error(
                     "The protocol-selected comment is ambiguous.",
                     &ComponentContext::new(
@@ -1267,7 +1328,7 @@ impl<'a> CommentItemComponent<'a> {
                         "video.comment.target",
                         "comment-list text plus author",
                     ),
-                    json!({ "candidate_count": items.len() }),
+                    json!({ "candidate_count": resolved_items.len() }),
                 ));
             }
 
@@ -1302,6 +1363,20 @@ impl<'a> CommentItemComponent<'a> {
                 break;
             }
             self.page.sleep_ms(350).await?;
+        }
+
+        if is_ambiguous && saw_ambiguous_unconfirmed {
+            return Err(DoudouError::new(
+                "COMMENT_TARGET_AMBIGUOUS",
+                "Multiple comments share the same text and author and the page DOM does not confirm the target comment cid; cannot safely select the target.",
+            )
+            .with_details(json!({
+                "component": Self::NAME,
+                "component_version": Self::VERSION,
+                "capability": "video.comment.target",
+                "expected_cid": target_cid,
+                "attempts": attempts,
+            })));
         }
 
         Err(DoudouError::new(

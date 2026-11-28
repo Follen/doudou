@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use doudou_core::{DoudouError, Result};
 use doudou_protocol::{
-    parse_page_write_response, request_fields, response_comment, validate_comment_request, web_path,
+    parse_page_write_response, request_fields, response_comment, validate_comment_request,
+    validate_comment_request_with_parent, web_path,
 };
 use serde_json::{Map, Value, json};
 
@@ -123,7 +124,23 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
             .get("user")
             .and_then(|u| u.get("nickname"))
             .and_then(Value::as_str);
-        let item = item_component.target(comment_text, author, 30).await?;
+        let expected_cid = payload["comment"]
+            .get("cid")
+            .map(|v| value_as_string(Some(v)))
+            .filter(|s| !s.is_empty());
+        let is_ambiguous = payload["comment"]
+            .get("duplicate_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|c| c > 1);
+        let item = item_component
+            .target_with_identity(
+                comment_text,
+                author,
+                expected_cid.as_deref(),
+                is_ambiguous,
+                30,
+            )
+            .await?;
         operations += item_component.reply(&item).await?;
         let reply_composer = VideoCommentComposerComponent::scoped(page, item.clone());
         let editor_deadline = page.now_ms().saturating_add(1_000);
@@ -215,19 +232,30 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
     }
 
     let (fields, value) = captured_write(&capture, publish_path, operation)?;
-    let target_comment_id = if operation == "video.comment.reply" {
-        payload
-            .get("comment")
-            .and_then(|c| c.get("cid"))
-            .and_then(Value::as_str)
+    let (expected_root_id, expected_reply_to_reply_id) = if operation == "video.comment.reply" {
+        let target_cid = payload
+            .pointer("/comment/cid")
+            .map(|v| value_as_string(Some(v)))
+            .filter(|s| !s.is_empty());
+        let target_root = payload
+            .pointer("/comment/reply_id")
+            .map(|v| value_as_string(Some(v)))
+            .filter(|s| !s.is_empty() && s != "0");
+        let root = target_root.or_else(|| target_cid.clone());
+        let parent = match (target_cid, &root) {
+            (Some(cid), Some(root_id)) if cid != *root_id => Some(cid),
+            _ => None,
+        };
+        (root, parent)
     } else {
-        None
+        (None, None)
     };
-    let verified_fields = validate_comment_request(
+    let verified_fields = validate_comment_request_with_parent(
         &fields,
         aweme_id,
         Some(planned_text),
-        target_comment_id,
+        expected_root_id.as_deref(),
+        expected_reply_to_reply_id.as_deref(),
         None,
     )?;
 
@@ -294,10 +322,17 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
         .and_then(|u| u.get("nickname"))
         .and_then(Value::as_str);
 
+    let is_ambiguous = payload["comment"]
+        .get("duplicate_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 1);
+
     let mut operations = VideoCommentsPanelComponent.open(session, aweme_id).await?;
     let page = session.page();
     let component = CommentItemComponent::new(page);
-    let item = component.target(comment_text, author, 30).await?;
+    let item = component
+        .target_with_identity(comment_text, author, Some(comment_cid), is_ambiguous, 30)
+        .await?;
 
     if payload["comment"]
         .get("user_digged")

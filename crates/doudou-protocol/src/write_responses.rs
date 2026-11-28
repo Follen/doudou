@@ -48,6 +48,19 @@ pub fn validate_comment_request(
     comment_id: Option<&str>,
     digg_type: Option<&str>,
 ) -> Result<BTreeMap<String, String>> {
+    validate_comment_request_with_parent(fields, aweme_id, text, comment_id, None, digg_type)
+}
+
+/// Verify that a captured comment write/like request matches the confirmed plan fields,
+/// including an optional `reply_to_reply_id` when replying to a nested reply.
+pub fn validate_comment_request_with_parent(
+    fields: &BTreeMap<String, String>,
+    aweme_id: &str,
+    text: Option<&str>,
+    comment_id: Option<&str>,
+    reply_to_reply_id: Option<&str>,
+    digg_type: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
     let actual_aweme = fields
         .get("aweme_id")
         .or_else(|| fields.get("item_id"))
@@ -58,6 +71,10 @@ pub fn validate_comment_request(
         .or_else(|| fields.get("cid"))
         .or_else(|| fields.get("reply_id"))
         .map(String::as_str);
+    let actual_reply_to_reply = fields
+        .get("reply_to_reply_id")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty() && *s != "0");
     let actual_digg = fields.get("digg_type").map(String::as_str);
 
     let mut mismatches = Vec::new();
@@ -80,6 +97,21 @@ pub fn validate_comment_request(
         && actual_comment != Some(expected_cid)
     {
         mismatches.push("comment_id");
+    }
+    match reply_to_reply_id {
+        Some(expected_parent) => {
+            if actual_reply_to_reply != Some(expected_parent) {
+                mismatches.push("reply_to_reply_id");
+            }
+        }
+        None if digg_type.is_none() => {
+            if let Some(actual_parent) = actual_reply_to_reply
+                && comment_id != Some(actual_parent)
+            {
+                mismatches.push("reply_to_reply_id");
+            }
+        }
+        None => {}
     }
     if let Some(expected_digg) = digg_type
         && actual_digg != Some(expected_digg)
@@ -108,6 +140,11 @@ pub fn validate_comment_request(
         && comment_id.is_some()
     {
         verified.insert("comment_id".to_owned(), c.to_owned());
+    }
+    if let Some(parent) = actual_reply_to_reply
+        && reply_to_reply_id.is_some()
+    {
+        verified.insert("reply_to_reply_id".to_owned(), parent.to_owned());
     }
     if let Some(d) = actual_digg
         && digg_type.is_some()

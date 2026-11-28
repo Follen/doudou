@@ -20,6 +20,7 @@ import {
   resolveDoudouHome,
   resolveSkillDirectory,
 } from "../lib/options.mjs";
+import { runUninstall } from "../lib/managed.mjs";
 import { ensureSkill, INSTALL_STAMP } from "../lib/skill-installer.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -238,6 +239,31 @@ test("launcher CLI installs skill and prints version cleanly", () => {
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout.trim(), /^doudou \d+\.\d+\.\d+/);
     assert.ok(fs.existsSync(path.join(skillDir, "SKILL.md")));
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+test("uninstall removes cached binary sha256 sidecars and empty versioned bin directories", () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-uninstall-sha-"));
+  try {
+    const homeDir = path.join(temp, "home");
+    const verDir = path.join(homeDir, "bin", "v0.2.2");
+    fs.mkdirSync(verDir, { recursive: true });
+    const binPath = path.join(verDir, process.platform === "win32" ? "doudou.exe" : "doudou");
+    fs.writeFileSync(binPath, "stub", "utf8");
+    fs.writeFileSync(`${binPath}.sha256`, "deadbeef\n", "utf8");
+
+    const result = runUninstall({
+      doudouHome: homeDir,
+      target: path.join(temp, "skills", "doudou"),
+      packageRoot: path.join(temp, "pkg"),
+      cachedBin: null,
+      platform: process.platform,
+    });
+    assert.equal(result.binaries_removed, true);
+    assert.equal(fs.existsSync(verDir), false);
+    assert.equal(fs.existsSync(path.join(homeDir, "bin")), false);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

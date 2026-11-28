@@ -59,6 +59,45 @@ const MESSAGE_EVIDENCE_JS: &str = r"element => ({
     || null,
 })";
 
+const CONVERSATION_ROW_ID_JS: &str = r"element => {
+  const attrs = ['data-conversation-id', 'data-conv-id', 'data-session-id', 'data-id', 'id'];
+  for (const attr of attrs) {
+    const val = element.getAttribute(attr);
+    if (val && val.trim()) return val.trim();
+  }
+  for (const node of element.querySelectorAll('[data-conversation-id], [data-conv-id], [data-session-id]')) {
+    for (const attr of ['data-conversation-id', 'data-conv-id', 'data-session-id']) {
+      const val = node.getAttribute(attr);
+      if (val && val.trim()) return val.trim();
+    }
+  }
+  return null;
+}";
+
+const COMPOSER_REPLY_QUOTE_JS: &str = r"element => {
+  const selectors = [
+    '[data-e2e*=\'reply\']',
+    '[data-e2e*=\'quote\']',
+    '[class*=\'reply-quote\']',
+    '[class*=\'ReplyQuote\']',
+    '[class*=\'replyQuote\']',
+    '[class*=\'quote-content\']',
+    '[class*=\'quoteContent\']',
+    '[class*=\'reference\']',
+    '[class*=\'Reference\']',
+  ];
+  for (const selector of selectors) {
+    const nodes = element.querySelectorAll(selector);
+    for (const node of nodes) {
+      const style = getComputedStyle(node);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) return true;
+    }
+  }
+  return false;
+}";
+
 fn normalize_rendered_text(raw: &str) -> String {
     let normalized = raw.replace("\r\n", "\n");
     let trimmed = normalized
@@ -199,11 +238,27 @@ impl<'a> ConversationListComponent<'a> {
     /// - Uses `click_verified_target` (stability + `elementFromPoint` ancestor-chain containment)
     ///   so overlapping tabs, headers, or masks cannot trigger false clicks.
     pub async fn open(&self, display_name: &str) -> Result<usize> {
+        self.open_with_identity(display_name, None, false).await
+    }
+
+    /// Open the conversation row matching `display_name`, verifying `expected_conversation_id`
+    /// whenever the DOM exposes an ID and failing closed if duplicate display names exist without
+    /// DOM confirmation.
+    pub async fn open_with_identity(
+        &self,
+        display_name: &str,
+        expected_conversation_id: Option<&str>,
+        name_is_ambiguous: bool,
+    ) -> Result<usize> {
+        let expected_id = expected_conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         let deadline = self.page.now_ms().saturating_add(15_000);
         let mut target: Option<ElementId> = None;
         let mut diagnostics = json!({ "candidate_count": 0, "visible_count": 0 });
         let mut scroll = json!({ "resolved": false, "moved": false });
         let mut reset_done = false;
+        let mut saw_ambiguous_unconfirmed = false;
 
         while self.page.now_ms() < deadline {
             let (container, items, total_items) = match self.items().await {
@@ -253,6 +308,7 @@ impl<'a> ConversationListComponent<'a> {
             }
 
             let mut matches = Vec::new();
+            let mut id_matched = Vec::new();
             for item in &items {
                 let raw_labels = self
                     .page
@@ -270,19 +326,49 @@ impl<'a> ConversationListComponent<'a> {
                     }
                 }
                 if interactive_labels.len() == 1 {
+                    if let Some(cid) = expected_id {
+                        let dom_id = self
+                            .page
+                            .eval_on_element(item, CONVERSATION_ROW_ID_JS, None)
+                            .await?
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToOwned::to_owned);
+                        if let Some(dom_id) = dom_id {
+                            if dom_id == cid || dom_id.contains(cid) {
+                                id_matched.push(item.clone());
+                                matches.push(item.clone());
+                            }
+                            continue;
+                        }
+                    }
                     matches.push(item.clone());
                 }
             }
 
+            let resolved_matches = if !id_matched.is_empty() {
+                id_matched
+            } else if name_is_ambiguous {
+                if !matches.is_empty() {
+                    saw_ambiguous_unconfirmed = true;
+                }
+                Vec::new()
+            } else {
+                matches
+            };
+
             diagnostics = json!({
                 "candidate_count": total_items,
                 "visible_count": items.len(),
-                "matching_items": matches.len(),
+                "matching_items": resolved_matches.len(),
+                "expected_conversation_id": expected_id,
+                "name_is_ambiguous": name_is_ambiguous,
                 "scroll": scroll,
             });
 
-            if matches.len() == 1 {
-                let chosen = &matches[0];
+            if resolved_matches.len() == 1 {
+                let chosen = &resolved_matches[0];
                 self.page.scroll_into_view(chosen, 5_000).await?;
                 let verified = require_target(
                     self.page,
@@ -300,7 +386,7 @@ impl<'a> ConversationListComponent<'a> {
                 break;
             }
 
-            if matches.len() > 1 {
+            if resolved_matches.len() > 1 {
                 break;
             }
 
@@ -320,6 +406,13 @@ impl<'a> ConversationListComponent<'a> {
         }
 
         let Some(target) = target else {
+            if name_is_ambiguous && saw_ambiguous_unconfirmed {
+                return Err(DoudouError::new(
+                    "CONVERSATION_TARGET_AMBIGUOUS",
+                    "Multiple conversations share the same display name and the page DOM does not confirm the target conversation_id; cannot safely open the conversation.",
+                )
+                .with_details(diagnostics));
+            }
             let mut details = serde_json::Map::new();
             if let Value::Object(map) = diagnostics {
                 for (k, v) in map {
@@ -669,6 +762,19 @@ impl<'a> ChatComposerComponent<'a> {
         Ok(normalize_rendered_text(&raw))
     }
 
+    /// Return whether the chat composer currently shows an active reply-quote bar.
+    pub async fn has_reply_quote(&self) -> Result<bool> {
+        let scope = match self.root().await {
+            Ok(root) => root,
+            Err(_) => self.container().await?,
+        };
+        let value = self
+            .page
+            .eval_on_element(&scope, COMPOSER_REPLY_QUOTE_JS, None)
+            .await?;
+        Ok(value.as_bool().unwrap_or(false))
+    }
+
     /// Run a diagnostic probe for the chat composer editor.
     pub async fn probe(&self, exercised: bool) -> Result<Value> {
         let candidates = if exercised {
@@ -774,12 +880,19 @@ impl<'a> MessageItemComponent<'a> {
             let evidence: MessageEvidence = serde_json::from_value(value).unwrap_or_default();
             if message_semantics_match(text, &evidence) {
                 if let Some(mid) = expected_id
-                    && evidence
+                    && let Some(dom_id) = evidence
                         .message_id
                         .as_deref()
-                        .is_some_and(|dom_id| dom_id == mid || dom_id.contains(mid))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
                 {
-                    id_matched.push(item.clone());
+                    if dom_id == mid || dom_id.contains(mid) {
+                        id_matched.push(item.clone());
+                        exact.push(item);
+                    }
+                    // Explicit DOM message_id mismatch: exclude this item even when
+                    // preview did not see duplicate text.
+                    continue;
                 }
                 exact.push(item);
             }

@@ -61,7 +61,7 @@ fn relative_display(path: &Path, root: &Path) -> String {
         .to_string()
 }
 
-/// Compute the deterministic folder name `<kind>__<display_name>__<conversation_id>` for a conversation.
+/// Compute the canonical folder name `<kind>__<display_name>__<conversation_id>` for a conversation.
 pub fn conversation_folder(conversation: &Value) -> Result<String> {
     let kind = conversation
         .get("kind")
@@ -87,6 +87,45 @@ pub fn conversation_folder(conversation: &Value) -> Result<String> {
     ))
 }
 
+/// Resolve the persisted folder name for `conversation`, reusing an existing folder with the same
+/// `conversation_id` suffix so renaming a group chat never orphans prior collected history.
+fn resolve_conversation_folder(conversations_root: &Path, conversation: &Value) -> Result<String> {
+    let default_folder = conversation_folder(conversation)?;
+    if conversations_root.join(&default_folder).is_dir() {
+        return Ok(default_folder);
+    }
+    let conversation_id =
+        value_as_string(conversation.get("conversation_id")).ok_or_else(|| {
+            DoudouError::new(
+                "INVALID_CONVERSATION",
+                "Conversation record is missing a conversation_id.",
+            )
+        })?;
+    let suffix = format!("__{}", safe_segment(&conversation_id, 64)?);
+    if let Ok(entries) = fs::read_dir(conversations_root) {
+        let mut matches: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|entry| entry.file_name().to_str().map(ToOwned::to_owned))
+            .filter(|name| name.ends_with(&suffix))
+            .collect();
+        matches.sort();
+        if let Some(existing) = matches
+            .iter()
+            .find(|name| {
+                conversations_root
+                    .join(name)
+                    .join("messages.jsonl")
+                    .is_file()
+            })
+            .or_else(|| matches.first())
+        {
+            return Ok(existing.clone());
+        }
+    }
+    Ok(default_folder)
+}
+
 /// Atomically persist the profile's `conversations.json` index.
 pub fn write_conversation_index(
     home: &Path,
@@ -104,7 +143,7 @@ pub fn write_conversation_index(
     let refreshed_at = utc_now();
     let mut normalized = Vec::with_capacity(conversations.len());
     for item in conversations {
-        let folder = conversation_folder(item)?;
+        let folder = resolve_conversation_folder(&paths.conversations, item)?;
         let mut obj = item.as_object().cloned().unwrap_or_default();
         obj.insert("folder_name".to_owned(), json!(folder));
         obj.insert("updated_at".to_owned(), json!(refreshed_at));
@@ -368,7 +407,7 @@ pub fn merge_messages_with_existing(
     existing_records: Option<Vec<Value>>,
 ) -> Result<Value> {
     let paths = profile_paths(home, data_root, profile)?;
-    let folder = conversation_folder(conversation)?;
+    let folder = resolve_conversation_folder(&paths.conversations, conversation)?;
     let directory = paths.conversations.join(&folder);
     fs::create_dir_all(&directory).map_err(|err| {
         DoudouError::new(
@@ -494,9 +533,8 @@ pub fn read_messages(
     profile: &str,
     conversation: &Value,
 ) -> Result<Vec<Value>> {
-    let directory = profile_paths(home, data_root, profile)?
-        .conversations
-        .join(conversation_folder(conversation)?);
+    let conversations = profile_paths(home, data_root, profile)?.conversations;
+    let directory = conversations.join(resolve_conversation_folder(&conversations, conversation)?);
     read_jsonl(&directory.join("messages.jsonl"), true)
 }
 
@@ -507,9 +545,8 @@ pub fn read_conflicts(
     profile: &str,
     conversation: &Value,
 ) -> Result<Vec<Value>> {
-    let directory = profile_paths(home, data_root, profile)?
-        .conversations
-        .join(conversation_folder(conversation)?);
+    let conversations = profile_paths(home, data_root, profile)?.conversations;
+    let directory = conversations.join(resolve_conversation_folder(&conversations, conversation)?);
     read_jsonl(&directory.join("conflicts.jsonl"), true)
 }
 

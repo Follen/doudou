@@ -101,6 +101,19 @@ pub async fn execute_stdio_request(
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
+            if matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) {
+                return json!({
+                    "id": id,
+                    "ok": true,
+                    "exit_code": 0,
+                    "result": {
+                        "output": err.to_string(),
+                    },
+                });
+            }
             let mut doudou_err = DoudouError::new("INVALID_ARGUMENTS", err.to_string());
             doudou_err.exit_code = 2;
             return error_response(&id, None, &doudou_err);
@@ -208,13 +221,26 @@ pub async fn run_stdio_session(
             }
         }
 
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
 
-        let response = match serde_json::from_str::<StdioRequest>(trimmed) {
-            Ok(req) => execute_stdio_request(req, default_home, default_data_root).await,
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(raw) => {
+                let preserved_id = raw.get("id").cloned().unwrap_or(Value::Null);
+                match serde_json::from_value::<StdioRequest>(raw) {
+                    Ok(req) => execute_stdio_request(req, default_home, default_data_root).await,
+                    Err(err) => {
+                        let mut doudou_err = DoudouError::new(
+                            "INVALID_REQUEST",
+                            format!("Invalid stdio request schema: {err}"),
+                        );
+                        doudou_err.exit_code = 2;
+                        error_response(&preserved_id, None, &doudou_err)
+                    }
+                }
+            }
             Err(err) => {
                 let mut doudou_err = DoudouError::new(
                     "INVALID_JSON",
@@ -308,5 +334,26 @@ mod tests {
         .await;
         assert_eq!(schema_resp["ok"], json!(true));
         assert!(schema_resp["result"]["total_matches"].as_u64().unwrap_or(0) >= 1);
+
+        let version_resp = execute_stdio_request(
+            StdioRequest {
+                id: json!("ver"),
+                args: vec!["--version".to_owned()],
+                home: None,
+                data_root: None,
+            },
+            Some(&home),
+            Some(&data_root),
+        )
+        .await;
+        assert_eq!(version_resp["id"], json!("ver"));
+        assert_eq!(version_resp["ok"], json!(true));
+        assert_eq!(version_resp["exit_code"], json!(0));
+        assert!(
+            version_resp["result"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("doudou ")
+        );
     }
 }

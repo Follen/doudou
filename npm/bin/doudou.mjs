@@ -61,7 +61,7 @@ async function main() {
       }
       const result = runUninstall({ doudouHome, target, packageRoot, cachedBin });
       process.stdout.write(`${JSON.stringify(result)}\n`);
-      return 0;
+      return result.npm_uninstall_attempted && !result.npm_package_removed ? 1 : 0;
     } catch (error) {
       emitError(error.code || "DOUDOU_UNINSTALL_FAILED", error.message, error.details);
       return 1;

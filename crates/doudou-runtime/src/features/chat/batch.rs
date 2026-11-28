@@ -65,6 +65,28 @@ pub fn plan_batch_from_conversations(
             "Batch send requires at least one target and non-empty text.",
         ));
     }
+    let estimated_seconds = crate::broker::protocol::batch_timeout_budget_seconds(
+        targets.len(),
+        MIN_BATCH_INTERVAL_SECONDS,
+    );
+    if estimated_seconds > crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS {
+        let max_tasks =
+            crate::broker::protocol::max_batch_tasks_for_interval(MIN_BATCH_INTERVAL_SECONDS);
+        return Err(DoudouError::new(
+            "BATCH_TOO_LARGE",
+            format!(
+                "Batch send with {} targets exceeds the {:.0}s broker execution limit; split into batches of at most {max_tasks} targets.",
+                targets.len(),
+                crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS,
+            ),
+        )
+        .with_details(json!({
+            "target_count": targets.len(),
+            "max_targets": max_tasks,
+            "estimated_timeout_seconds": estimated_seconds,
+            "max_command_timeout_seconds": crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS,
+        })));
+    }
 
     let mut tasks = Vec::with_capacity(targets.len());
     for target in &targets {

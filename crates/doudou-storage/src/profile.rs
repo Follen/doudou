@@ -97,6 +97,7 @@ pub fn create_profile(
     let metadata = json!({
         "schema": CURRENT_PROFILE_SCHEMA,
         "profile_id": paths.profile_id,
+        "profile_name": profile_name,
         "display_name": display_name.unwrap_or(profile_name),
         "runtime": CURRENT_PROFILE_RUNTIME,
         "browser_data_dir": "browser-data",
@@ -116,13 +117,32 @@ pub fn create_profile(
     Ok((metadata, paths))
 }
 
+/// Resolve an existing profile's paths from either a raw user-supplied name (e.g. `"工作 A"`)
+/// or an already-encoded stored `profile_id` (e.g. `"工作~0020A"`).
+pub fn resolve_existing_profile_paths(
+    home: &Path,
+    data_root: &Path,
+    profile_name_or_id: &str,
+) -> Result<ProfilePaths> {
+    let encoded_paths = profile_paths(home, data_root, profile_name_or_id)?;
+    if encoded_paths.metadata.is_file() {
+        return Ok(encoded_paths);
+    }
+    if let Ok(stored_paths) = stored_profile_paths(home, data_root, profile_name_or_id)
+        && stored_paths.metadata.is_file()
+    {
+        return Ok(stored_paths);
+    }
+    Ok(encoded_paths)
+}
+
 /// Load and validate an existing profile's metadata and resolved filesystem paths.
 pub fn load_profile(
     home: &Path,
     data_root: &Path,
     profile_name: &str,
 ) -> Result<(Value, ProfilePaths)> {
-    let paths = profile_paths(home, data_root, profile_name)?;
+    let paths = resolve_existing_profile_paths(home, data_root, profile_name)?;
     let Some(metadata) = read_json(&paths.metadata, true)? else {
         return Err(DoudouError::new(
             "PROFILE_NOT_FOUND",

@@ -138,10 +138,22 @@ fn build_profile_paths(home: &Path, data_root: &Path, profile_id: String) -> Pro
     }
 }
 
-/// Compute paths for a user-supplied profile name.
+/// Compute paths for a user-supplied profile name or an existing stored `profile_id`.
+///
+/// When `profile_name` contains encoded characters from a previously returned `profile_id`
+/// (e.g. `"工作~0020A"` from `profile list`), reuses the existing stored profile directory
+/// instead of double-encoding `~`.
 pub fn profile_paths(home: &Path, data_root: &Path, profile_name: &str) -> Result<ProfilePaths> {
     let profile_id = safe_segment(profile_name, 96)?;
-    Ok(build_profile_paths(home, data_root, profile_id))
+    let encoded = build_profile_paths(home, data_root, profile_id);
+    if !encoded.metadata.is_file()
+        && !encoded.message.is_dir()
+        && let Ok(stored) = stored_profile_paths(home, data_root, profile_name)
+        && (stored.metadata.is_file() || stored.message.is_dir())
+    {
+        return Ok(stored);
+    }
+    Ok(encoded)
 }
 
 /// Compute paths for an already-stored `profile_id` directory name.

@@ -17,7 +17,8 @@ pub use plans::{
 };
 pub use profile::{
     CHROME_CONFIG_SCHEMA, DeleteScope, create_profile, default_browser_config, delete_profile,
-    list_profiles, load_profile, platform_background_mode, update_profile,
+    list_profiles, load_profile, platform_background_mode, resolve_existing_profile_paths,
+    update_profile,
 };
 pub use receipts::{ReceiptKind, read_receipt, write_receipt};
 pub use repository::{
@@ -762,5 +763,56 @@ mod tests {
         let inter_receipt = read_receipt(&data_root.join(inter_rel)).unwrap().unwrap();
         assert_eq!(inter_receipt["domain"], "video");
         assert_eq!(inter_receipt["operation"], "video.comment");
+    }
+
+    #[test]
+    fn renamed_group_reuses_existing_history_and_encoded_profile_id_reopens_profile() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("appdata");
+        let data_root = dir.path().join("project");
+
+        let (meta, _) = create_profile(&home, &data_root, "工作 A", Some("主账号")).unwrap();
+        assert_eq!(meta["profile_id"], "工作~0020A");
+        assert_eq!(meta["profile_name"], "工作 A");
+
+        // Reopen using both raw name AND encoded profile_id from `profile list`.
+        let (by_raw, _) = load_profile(&home, &data_root, "工作 A").unwrap();
+        let (by_id, _) = load_profile(&home, &data_root, "工作~0020A").unwrap();
+        assert_eq!(by_raw["profile_id"], by_id["profile_id"]);
+
+        // Collect under initial group name "A组", then rename to "B组" with same conversation_id.
+        let conv_before = json!({
+            "kind": "group",
+            "display_name": "A组",
+            "conversation_id": "0:1:999:888",
+        });
+        merge_messages(
+            &home,
+            &data_root,
+            "工作~0020A",
+            &conv_before,
+            &[json!({"message_id": "1001", "create_time_ms": 1000, "text": "旧消息"})],
+        )
+        .unwrap();
+
+        let conv_after = json!({
+            "kind": "group",
+            "display_name": "B组",
+            "conversation_id": "0:1:999:888",
+        });
+        let merge = merge_messages(
+            &home,
+            &data_root,
+            "工作~0020A",
+            &conv_after,
+            &[json!({"message_id": "1002", "create_time_ms": 2000, "text": "新消息"})],
+        )
+        .unwrap();
+        assert_eq!(merge["total"], 2);
+        assert_eq!(merge["added"], 1);
+        let history = read_messages(&home, &data_root, "工作~0020A", &conv_after).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0]["message_id"], "1001");
+        assert_eq!(history[1]["message_id"], "1002");
     }
 }

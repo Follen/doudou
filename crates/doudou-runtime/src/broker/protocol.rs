@@ -159,6 +159,24 @@ pub struct BrokerRequest {
     pub command_timeout_seconds: Option<f64>,
 }
 
+/// Estimate the required broker command timeout in seconds for a batch send plan.
+pub fn batch_timeout_budget_seconds(task_count: usize, interval_seconds: f64) -> f64 {
+    let interval = interval_seconds.max(5.0);
+    (task_count as f64) * 30.0 + (task_count.saturating_sub(1) as f64) * interval + 60.0
+}
+
+/// Maximum number of conversations allowed in a single batch send plan within
+/// [`MAX_COMMAND_TIMEOUT_SECONDS`].
+pub fn max_batch_tasks_for_interval(interval_seconds: f64) -> usize {
+    let interval = interval_seconds.max(5.0);
+    let per_task = 30.0 + interval;
+    let available = MAX_COMMAND_TIMEOUT_SECONDS - 60.0 + interval;
+    if available <= 0.0 {
+        return 1;
+    }
+    ((available / per_task).floor() as usize).max(1)
+}
+
 /// Compute the bounded total command timeout in seconds matching Python's `command_timeout_seconds`.
 pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
     match command {
@@ -169,6 +187,7 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
             let tasks = params
                 .get("task_count")
                 .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
                 .unwrap_or(0);
             let interval = params
                 .get("interval_seconds")
@@ -176,9 +195,8 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
                 .unwrap_or(5.0)
                 .max(5.0);
             if tasks > 0 {
-                let budget =
-                    (tasks as f64) * 30.0 + (tasks.saturating_sub(1) as f64) * interval + 60.0;
-                budget.clamp(DEFAULT_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS)
+                batch_timeout_budget_seconds(tasks, interval)
+                    .clamp(DEFAULT_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS)
             } else {
                 600.0
             }

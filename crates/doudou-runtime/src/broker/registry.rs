@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use doudou_core::{
     DoudouError, ProfilePaths, Result, absolutize_path, atomic_write_json, broker_registry_root,
-    profile_paths, read_json, sha256_str, stored_profile_paths,
+    read_json, sha256_str, stored_profile_paths,
 };
 use serde_json::{Value, json};
 
@@ -151,7 +151,7 @@ pub fn list_brokers(home: &Path) -> Result<Vec<Value>> {
 
 /// Query status for a single profile's broker, contacting it over TCP if running.
 pub async fn broker_status(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
-    let paths = profile_paths(home, data_root, profile_name)?;
+    let paths = doudou_storage::resolve_existing_profile_paths(home, data_root, profile_name)?;
     let descriptor = read_json(&paths.broker_descriptor, true)?;
     let Some(desc_val) = descriptor else {
         return Ok(json!({
@@ -238,7 +238,7 @@ async fn stop_broker_with_paths(
 
 /// Gracefully shut down a running profile broker, cleaning stale runtime files if dead.
 pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
-    let paths = profile_paths(home, data_root, profile_name)?;
+    let paths = doudou_storage::resolve_existing_profile_paths(home, data_root, profile_name)?;
     let client = BrokerClient::from_stored_profile_id(home, data_root, &paths.profile_id)?;
     stop_broker_with_paths(home, data_root, paths, client).await
 }

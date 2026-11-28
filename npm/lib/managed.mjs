@@ -161,14 +161,22 @@ export function runUninstall({
   }
   fs.rmSync(path.join(doudouHome, MANAGED_INSTALL_FILE), { force: true });
 
+  let npmAttempted = false;
   let npmRemoved = false;
+  let npmUninstallError;
   if (!isNpxInstall(packageRoot)) {
+    npmAttempted = true;
     const uninstall = spawnSync(npmCommand(platform), ["uninstall", "-g", PACKAGE_NAME], {
       encoding: "utf8",
       windowsHide: true,
       shell: platform === "win32",
     });
     npmRemoved = uninstall.status === 0;
+    if (!npmRemoved) {
+      npmUninstallError =
+        (uninstall.stderr || uninstall.error?.message || "npm uninstall -g failed").trim() ||
+        "npm uninstall -g failed";
+    }
   }
 
   return {
@@ -176,7 +184,9 @@ export function runUninstall({
     brokers_stopped: brokersStopped,
     skills,
     binaries_removed: binariesRemoved,
+    npm_uninstall_attempted: npmAttempted,
     npm_package_removed: npmRemoved,
+    ...(npmUninstallError ? { npm_uninstall_error: npmUninstallError } : {}),
     profiles_and_messages: "preserved",
     doudou_home: doudouHome,
   };

@@ -774,12 +774,16 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
         .expect("spawn doudou stdio");
 
     let requests = [
-        serde_json::json!({"id": "1", "args": ["doctor"]}).to_string(),
+        format!(
+            "\u{feff}{}",
+            serde_json::json!({"id": "1", "args": ["doctor"]})
+        ),
         serde_json::json!({"id": "2", "args": ["profile", "list"]}).to_string(),
         serde_json::json!({"id": "3", "args": ["profile", "status", "--profile", "work"]})
             .to_string(),
         serde_json::json!({"id": "4", "args": ["profile", "delete", "--profile", "work"]})
             .to_string(),
+        serde_json::json!({"id": 42, "args": "doctor"}).to_string(),
         "not-valid-json".to_owned(),
         serde_json::json!({"id": "5", "args": ["broker", "status", "--profile", "work"]})
             .to_string(),
@@ -798,7 +802,7 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
         String::from_utf8_lossy(&output.stderr)
     );
     let responses = parse_ndjson(&output.stdout);
-    assert_eq!(responses.len(), 6, "responses: {responses:?}");
+    assert_eq!(responses.len(), 7, "responses: {responses:?}");
     assert_eq!(responses[0]["id"], "1");
     assert_eq!(responses[0]["ok"], true);
     assert_eq!(responses[0]["result"]["schema"], "doudou.doctor.v2");
@@ -815,10 +819,14 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
     assert_eq!(responses[3]["ok"], false);
     assert_eq!(responses[3]["error"]["code"], "STDIO_READ_ONLY");
 
+    assert_eq!(responses[4]["id"], 42);
     assert_eq!(responses[4]["ok"], false);
-    assert_eq!(responses[4]["error"]["code"], "INVALID_JSON");
+    assert_eq!(responses[4]["error"]["code"], "INVALID_REQUEST");
 
-    assert_eq!(responses[5]["id"], "5");
-    assert_eq!(responses[5]["ok"], true);
-    assert_eq!(responses[5]["result"]["running"], false);
+    assert_eq!(responses[5]["ok"], false);
+    assert_eq!(responses[5]["error"]["code"], "INVALID_JSON");
+
+    assert_eq!(responses[6]["id"], "5");
+    assert_eq!(responses[6]["ok"], true);
+    assert_eq!(responses[6]["result"]["running"], false);
 }

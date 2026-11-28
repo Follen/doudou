@@ -371,7 +371,7 @@ pub fn discover_chrome() -> Result<ChromeBinary> {
 /// Discover all installed Chrome/Chromium/Edge binaries in priority order.
 pub fn discover_all_chromes() -> Vec<ChromeBinary> {
     let env_bin = std::env::var(CHROME_BIN_ENV).ok();
-    collect_chrome_candidates(env_bin.as_deref(), &[])
+    collect_chrome_candidates(env_bin.as_deref(), &[], None)
 }
 
 /// Discover a Chrome binary using an optional explicit env override and extra candidate paths.
@@ -382,7 +382,7 @@ pub fn discover_chrome_with(
     if let Some(raw) = env_bin.map(str::trim).filter(|s| !s.is_empty()) {
         return validate_explicit_binary(Path::new(raw));
     }
-    collect_chrome_candidates(None, extra_candidates)
+    collect_chrome_candidates(None, extra_candidates, Some(1))
         .into_iter()
         .next()
         .ok_or_else(|| {
@@ -415,6 +415,7 @@ fn validate_explicit_binary(path: &Path) -> Result<ChromeBinary> {
 fn collect_chrome_candidates(
     env_bin: Option<&str>,
     extra_candidates: &[PathBuf],
+    limit: Option<usize>,
 ) -> Vec<ChromeBinary> {
     let mut raw_candidates: Vec<(PathBuf, DiscoverySource)> = Vec::new();
 
@@ -447,6 +448,9 @@ fn collect_chrome_candidates(
             version,
             source,
         });
+        if limit.is_some_and(|max| found.len() >= max) {
+            break;
+        }
     }
     found
 }
@@ -955,6 +959,7 @@ pub async fn poll_json_version(port: u16, timeout: Duration) -> Result<DevToolsE
     let url = format!("http://127.0.0.1:{port}/json/version");
     let deadline = Instant::now() + timeout;
     let mut last_error = String::from("no response");
+    let mut poll_ms = 10u64;
 
     while Instant::now() < deadline {
         match client.get(&url).send().await {
@@ -983,7 +988,8 @@ pub async fn poll_json_version(port: u16, timeout: Duration) -> Result<DevToolsE
                 last_error = err.to_string();
             }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(100);
     }
 
     Err(DoudouError::new(
@@ -1005,6 +1011,7 @@ async fn wait_for_devtools_endpoint(
         .no_proxy()
         .build()
         .ok();
+    let mut poll_ms = 10u64;
 
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
@@ -1060,7 +1067,8 @@ async fn wait_for_devtools_endpoint(
             });
         }
 
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        poll_ms = (poll_ms * 2).min(100);
     }
 
     Err(DoudouError::new(

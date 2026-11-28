@@ -323,6 +323,14 @@ impl BrokerState {
             return cached;
         }
 
+        let received_at = std::time::Instant::now();
+        let requested_timeout = request
+            .get("command_timeout_seconds")
+            .and_then(Value::as_f64)
+            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS);
+        let command_timeout =
+            requested_timeout.clamp(MIN_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS);
+
         self.queue_count.fetch_add(1, Ordering::SeqCst);
         let queue_guard = QueueDecrementGuard(&self.queue_count);
         let _cmd_guard = self.command_lock.lock().await;
@@ -340,15 +348,32 @@ impl BrokerState {
             return cached;
         }
 
+        let remaining_timeout = command_timeout - received_at.elapsed().as_secs_f64();
+        if remaining_timeout <= 0.0 {
+            let err = DoudouError::new(
+                "BROKER_COMMAND_TIMEOUT",
+                "The queued broker command expired before execution started.",
+            )
+            .with_details(json!({
+                "request_id": request_id,
+                "timeout_seconds": command_timeout,
+                "write_started": false,
+            }));
+            return json!({
+                "ok": false,
+                "request_id": request_id,
+                "semantics": semantics.as_str(),
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                    "details": err.details,
+                },
+            });
+        }
+
         let active_guard = ActiveRequestGuard::new(&self.active_request, request_id.clone());
 
         let started_at = utc_now();
-        let requested_timeout = request
-            .get("command_timeout_seconds")
-            .and_then(Value::as_f64)
-            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS);
-        let command_timeout =
-            requested_timeout.clamp(MIN_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS);
         let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
         let effective_data_root = request
             .get("data_root")
@@ -358,7 +383,7 @@ impl BrokerState {
             .map_or_else(|| self.data_root.clone(), |s| absolutize_path(Path::new(s)));
 
         let outcome = tokio::time::timeout(
-            Duration::from_secs_f64(command_timeout),
+            Duration::from_secs_f64(remaining_timeout),
             self.dispatch_with_read_recovery(&command, &params, semantics, &effective_data_root),
         )
         .await;

@@ -56,6 +56,10 @@ export function parseLauncherOptions(argv) {
 
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
+    if (value === "--") {
+      forwarded.push(...argv.slice(index));
+      break;
+    }
     if (value === "--skill-dir") {
       const candidate = argv[index + 1];
       if (!candidate || candidate.startsWith("-")) {
@@ -85,6 +89,9 @@ export function parseLauncherOptions(argv) {
 export function firstCommand(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
+    if (value === "--") {
+      return undefined;
+    }
     if (value === "--home" || value === "--data-root") {
       if (argv[index + 1] && !argv[index + 1].startsWith("-")) {
         index += 1;

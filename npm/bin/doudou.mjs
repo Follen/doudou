@@ -42,6 +42,10 @@ async function main() {
   let missingPathOption = null;
   for (let i = 0; i < options.forwarded.length; i += 1) {
     const arg = options.forwarded[i];
+    if (arg === "--") {
+      commandArgs.push(...options.forwarded.slice(i));
+      break;
+    }
     if (arg === "--home" || arg === "--data-root") {
       const next = options.forwarded[i + 1];
       if (!next || next.startsWith("-")) {

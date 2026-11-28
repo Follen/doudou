@@ -117,8 +117,28 @@ pub fn create_profile(
     Ok((metadata, paths))
 }
 
+fn canonicalize_existing_profile_paths(
+    home: &Path,
+    data_root: &Path,
+    candidate: ProfilePaths,
+) -> ProfilePaths {
+    if let Ok(real_dir) = fs::canonicalize(&candidate.profile)
+        && let Some(actual_id) = real_dir.file_name().and_then(|n| n.to_str())
+        && actual_id != candidate.profile_id
+        && let Ok(rebuilt) = stored_profile_paths(home, data_root, actual_id)
+        && rebuilt.metadata.is_file()
+    {
+        return rebuilt;
+    }
+    candidate
+}
+
 /// Resolve an existing profile's paths from either a raw user-supplied name (e.g. `"工作 A"`)
 /// or an already-encoded stored `profile_id` (e.g. `"工作~0020A"`).
+///
+/// On case-insensitive filesystems (Windows/macOS), reconciles the resolved `profile_id` with
+/// the actual on-disk directory casing so typing `work` for a `Work` profile does not falsely
+/// trigger `PROFILE_METADATA_MISMATCH`.
 pub fn resolve_existing_profile_paths(
     home: &Path,
     data_root: &Path,
@@ -126,12 +146,20 @@ pub fn resolve_existing_profile_paths(
 ) -> Result<ProfilePaths> {
     let encoded_paths = profile_paths(home, data_root, profile_name_or_id)?;
     if encoded_paths.metadata.is_file() {
-        return Ok(encoded_paths);
+        return Ok(canonicalize_existing_profile_paths(
+            home,
+            data_root,
+            encoded_paths,
+        ));
     }
     if let Ok(stored_paths) = stored_profile_paths(home, data_root, profile_name_or_id)
         && stored_paths.metadata.is_file()
     {
-        return Ok(stored_paths);
+        return Ok(canonicalize_existing_profile_paths(
+            home,
+            data_root,
+            stored_paths,
+        ));
     }
     Ok(encoded_paths)
 }

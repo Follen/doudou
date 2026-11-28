@@ -111,6 +111,13 @@ test("parseLauncherOptions extracts --skill-dir while forwarding --home", () => 
     resolveSkillDirectory({ env: { DOUDOU_AGENT_HOME: "/tmp/agent" } }),
     path.resolve("/tmp/agent", "skills", "doudou"),
   );
+
+  // Arguments after `--` must be forwarded verbatim without launcher flag parsing.
+  const afterSep = parseLauncherOptions(["cli", "search", "--", "--skill-dir", "--home"]);
+  assert.equal(afterSep.skillDirectory, undefined);
+  assert.equal(afterSep.homeDirectory, undefined);
+  assert.deepEqual(afterSep.forwarded, ["cli", "search", "--", "--skill-dir", "--home"]);
+  assert.equal(firstCommand(afterSep.forwarded), "cli");
 });
 
 test("ensureSkill installs atomically, is idempotent, and protects unmanaged targets", async () => {

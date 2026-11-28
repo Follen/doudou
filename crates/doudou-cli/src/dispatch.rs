@@ -1446,6 +1446,26 @@ mod tests {
         assert_eq!(uninstall_schema["target_command"], "uninstall");
     }
 
+    fn check_cmd(cmd: &serde_json::Value, catalog: &std::collections::HashSet<&str>) {
+        if let Some(codes) = cmd
+            .get("related_error_codes")
+            .and_then(serde_json::Value::as_array)
+        {
+            for code in codes.iter().filter_map(serde_json::Value::as_str) {
+                assert!(
+                    catalog.contains(code),
+                    "command `{}` references undocumented error code `{code}`",
+                    cmd["path"]
+                );
+            }
+        }
+        if let Some(subs) = cmd.get("subcommands").and_then(serde_json::Value::as_array) {
+            for sub in subs {
+                check_cmd(sub, catalog);
+            }
+        }
+    }
+
     #[tokio::test]
     async fn chat_reply_preview_requires_non_empty_message_and_normalize_cli_args_handles_legacy_version()
      {
@@ -1478,6 +1498,15 @@ mod tests {
             .as_array()
             .expect("error codes");
         assert!(errors.iter().any(|code| code == "MISSING_ARGUMENT"));
+        let top_level_errors = reply_schema["related_error_codes"]
+            .as_array()
+            .expect("top-level related_error_codes");
+        assert!(
+            top_level_errors
+                .iter()
+                .any(|doc| doc["code"] == "MISSING_ARGUMENT"),
+            "top-level related_error_codes must document MISSING_ARGUMENT"
+        );
         let msg_arg = reply_schema["command"]["args"]
             .as_array()
             .expect("args")
@@ -1490,5 +1519,17 @@ mod tests {
                 .unwrap_or("")
                 .contains("required when previewing")
         );
+
+        // Every related_error_code referenced by any command schema must exist in error_code_catalog().
+        let full_schema = crate::introspect::build_schema(&[]).expect("full schema");
+        let catalog_codes: std::collections::HashSet<&str> = full_schema["error_codes"]
+            .as_array()
+            .expect("error_codes")
+            .iter()
+            .filter_map(|doc| doc["code"].as_str())
+            .collect();
+        for cmd in full_schema["commands"].as_array().expect("commands") {
+            check_cmd(cmd, &catalog_codes);
+        }
     }
 }

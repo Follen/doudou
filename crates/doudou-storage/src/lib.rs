@@ -840,5 +840,15 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0]["message_id"], "1001");
         assert_eq!(history[1]["message_id"], "1002");
+
+        // On case-insensitive filesystems (Windows/macOS), querying `Work` as `work` must
+        // reconcile against the real directory casing instead of reporting PROFILE_METADATA_MISMATCH.
+        let (_, work_paths) = create_profile(&home, &data_root, "Work", None).unwrap();
+        let alt_metadata = home.join("profiles").join("work").join("profile.json");
+        if alt_metadata.is_file() {
+            let (loaded_meta, loaded_paths) = load_profile(&home, &data_root, "work").unwrap();
+            assert_eq!(loaded_meta["profile_id"], "Work");
+            assert_eq!(loaded_paths.profile_id, work_paths.profile_id);
+        }
     }
 }

@@ -167,8 +167,12 @@ impl BrokerClient {
                 Some(ProcessIdentity::new(pid, start, None));
             return Some(descriptor);
         }
-        let _ = fs::remove_file(&self.paths.broker_descriptor);
-        let _ = fs::remove_file(&self.paths.broker_token);
+        if descriptor.get("profile_id").and_then(Value::as_str)
+            == Some(self.paths.profile_id.as_str())
+        {
+            let _ = fs::remove_file(&self.paths.broker_descriptor);
+            let _ = fs::remove_file(&self.paths.broker_token);
+        }
         None
     }
 

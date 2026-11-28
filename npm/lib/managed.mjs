@@ -52,6 +52,31 @@ function isNpxInstall(packageRoot) {
   return path.resolve(packageRoot).split(path.sep).includes("_npx");
 }
 
+function normalizePathForCompare(dir, platform = process.platform) {
+  let resolved;
+  try {
+    resolved = fs.realpathSync(dir);
+  } catch {
+    resolved = path.resolve(dir);
+  }
+  return platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isGlobalNpmInstall(packageRoot, platform = process.platform) {
+  if (isNpxInstall(packageRoot)) return false;
+  const probe = spawnSync(npmCommand(platform), ["root", "-g"], {
+    encoding: "utf8",
+    windowsHide: true,
+    shell: platform === "win32",
+  });
+  if (probe.status !== 0) return false;
+  const globalRoot = (probe.stdout || "").trim();
+  if (!globalRoot) return false;
+  const normPkg = normalizePathForCompare(packageRoot, platform);
+  const normGlobal = normalizePathForCompare(globalRoot, platform);
+  return normPkg === normGlobal || normPkg.startsWith(`${normGlobal}${path.sep}`);
+}
+
 function compareSemver(a, b) {
   const pa = a.split("-")[0].split(".").map(Number);
   const pb = b.split("-")[0].split(".").map(Number);
@@ -73,14 +98,15 @@ export function runUpdate({ currentVersion, check, packageRoot, platform = proce
   const latest = view.stdout.trim();
   const updateAvailable = compareSemver(latest, currentVersion) > 0;
   const npxMode = isNpxInstall(packageRoot);
+  const globalMode = !npxMode && isGlobalNpmInstall(packageRoot, platform);
 
-  if (check || !updateAvailable || npxMode) {
+  if (check || !updateAvailable || !globalMode) {
     return {
       schema: "doudou.npm-update-result.v1",
       current_version: currentVersion,
       latest_version: latest,
       update_available: updateAvailable,
-      mode: npxMode ? "npx" : check ? "check" : "current",
+      mode: npxMode ? "npx" : !globalMode ? "local" : check ? "check" : "current",
       updated: false,
     };
   }
@@ -164,7 +190,7 @@ export function runUninstall({
   let npmAttempted = false;
   let npmRemoved = false;
   let npmUninstallError;
-  if (!isNpxInstall(packageRoot)) {
+  if (isGlobalNpmInstall(packageRoot, platform)) {
     npmAttempted = true;
     const uninstall = spawnSync(npmCommand(platform), ["uninstall", "-g", PACKAGE_NAME], {
       encoding: "utf8",

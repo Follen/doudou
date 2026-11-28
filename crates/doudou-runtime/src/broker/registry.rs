@@ -149,9 +149,32 @@ pub fn list_brokers(home: &Path) -> Result<Vec<Value>> {
     Ok(active)
 }
 
+/// Verify that a profile directory's persisted `profile_id` matches `paths.profile_id` exactly.
+///
+/// On case-insensitive filesystems (Windows/macOS), querying `--profile work` when the stored
+/// profile is `Work` opens the same directory; rejecting the mismatch prevents treating a live
+/// broker as stale and deleting its descriptor/token.
+fn verify_profile_id_exact(paths: &ProfilePaths, requested: &str) -> Result<()> {
+    if let Some(meta) = read_json(&paths.metadata, true)?
+        && let Some(stored_id) = meta.get("profile_id").and_then(Value::as_str)
+        && stored_id != paths.profile_id
+    {
+        return Err(DoudouError::new(
+            "PROFILE_NOT_FOUND",
+            format!("Profile `{requested}` does not match stored profile_id `{stored_id}`."),
+        )
+        .with_details(json!({
+            "requested": requested,
+            "stored_profile_id": stored_id,
+        })));
+    }
+    Ok(())
+}
+
 /// Query status for a single profile's broker, contacting it over TCP if running.
 pub async fn broker_status(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
     let paths = doudou_storage::resolve_existing_profile_paths(home, data_root, profile_name)?;
+    verify_profile_id_exact(&paths, profile_name)?;
     let descriptor = read_json(&paths.broker_descriptor, true)?;
     let Some(desc_val) = descriptor else {
         return Ok(json!({
@@ -161,11 +184,14 @@ pub async fn broker_status(home: &Path, data_root: &Path, profile_name: &str) ->
         }));
     };
     if !descriptor_is_live(&desc_val, data_root, &paths.profile_id) {
-        let _ = fs::remove_file(&paths.broker_descriptor);
-        let _ = fs::remove_file(&paths.broker_token);
+        if desc_val.get("profile_id").and_then(Value::as_str) == Some(paths.profile_id.as_str()) {
+            let _ = fs::remove_file(&paths.broker_descriptor);
+            let _ = fs::remove_file(&paths.broker_token);
+        }
         return Ok(json!({
             "running": false,
-            "stale_cleaned": true,
+            "stale_cleaned": desc_val.get("profile_id").and_then(Value::as_str)
+                == Some(paths.profile_id.as_str()),
             "profile_id": paths.profile_id,
             "data_root": absolutize_path(data_root).display().to_string(),
         }));
@@ -206,13 +232,17 @@ async fn stop_broker_with_paths(
         }));
     };
     if !descriptor_is_live(&desc_val, data_root, &paths.profile_id) {
-        let _ = fs::remove_file(&paths.broker_descriptor);
-        let _ = fs::remove_file(&paths.broker_token);
-        unregister_broker(Some(&registration_path(home, data_root, &paths.profile_id)));
+        let matches_profile =
+            desc_val.get("profile_id").and_then(Value::as_str) == Some(paths.profile_id.as_str());
+        if matches_profile {
+            let _ = fs::remove_file(&paths.broker_descriptor);
+            let _ = fs::remove_file(&paths.broker_token);
+            unregister_broker(Some(&registration_path(home, data_root, &paths.profile_id)));
+        }
         return Ok(json!({
             "stopped": true,
             "was_running": false,
-            "stale_cleaned": true,
+            "stale_cleaned": matches_profile,
             "profile_id": paths.profile_id,
         }));
     }
@@ -239,6 +269,7 @@ async fn stop_broker_with_paths(
 /// Gracefully shut down a running profile broker, cleaning stale runtime files if dead.
 pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
     let paths = doudou_storage::resolve_existing_profile_paths(home, data_root, profile_name)?;
+    verify_profile_id_exact(&paths, profile_name)?;
     let client = BrokerClient::from_stored_profile_id(home, data_root, &paths.profile_id)?;
     stop_broker_with_paths(home, data_root, paths, client).await
 }

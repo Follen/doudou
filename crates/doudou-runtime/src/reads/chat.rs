@@ -167,13 +167,18 @@ pub async fn resolve_user_identities(
         }
     }
 
+    let is_complete_identity =
+        |rec: &Value| rec.pointer("/enrichment/status").and_then(Value::as_str) == Some("complete");
+
     // Prefer complete disk-cached identities before issuing serial network user-info batches.
     // Partial records (e.g. nickname-only without uid/unique_id) still query online so missing
     // fields get enriched when possible, falling back to cache on network failure.
     for sec_uid in &unique {
-        if !identities.contains_key(sec_uid.as_str())
+        if !identities
+            .get(sec_uid.as_str())
+            .is_some_and(is_complete_identity)
             && let Some(cached) = cache.get_by_sec_uid(sec_uid)
-            && cached.pointer("/enrichment/status").and_then(Value::as_str) == Some("complete")
+            && is_complete_identity(cached)
         {
             identities.insert(sec_uid.clone(), cached.clone());
         }
@@ -181,7 +186,11 @@ pub async fn resolve_user_identities(
 
     let missing: Vec<String> = unique
         .iter()
-        .filter(|sec_uid| !identities.contains_key(sec_uid.as_str()))
+        .filter(|sec_uid| {
+            !identities
+                .get(sec_uid.as_str())
+                .is_some_and(is_complete_identity)
+        })
         .cloned()
         .collect();
 

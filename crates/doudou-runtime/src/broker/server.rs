@@ -333,7 +333,33 @@ impl BrokerState {
 
         self.queue_count.fetch_add(1, Ordering::SeqCst);
         let queue_guard = QueueDecrementGuard(&self.queue_count);
-        let _cmd_guard = self.command_lock.lock().await;
+        let Ok(_cmd_guard) = tokio::time::timeout(
+            Duration::from_secs_f64(command_timeout),
+            self.command_lock.lock(),
+        )
+        .await
+        else {
+            drop(queue_guard);
+            let err = DoudouError::new(
+                "BROKER_COMMAND_TIMEOUT",
+                "The queued broker command timed out waiting for an earlier command to finish; execution did not start.",
+            )
+            .with_details(json!({
+                "request_id": request_id,
+                "timeout_seconds": command_timeout,
+                "write_started": false,
+            }));
+            return json!({
+                "ok": false,
+                "request_id": request_id,
+                "semantics": semantics.as_str(),
+                "error": {
+                    "code": err.code,
+                    "message": err.message,
+                    "details": err.details,
+                },
+            });
+        };
         // Decrement queue count as soon as we hold the command lock.
         drop(queue_guard);
 

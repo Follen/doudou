@@ -84,11 +84,26 @@ async function main() {
     return 0;
   }
 
-  if (command === "update") {
+  if (nonHomeArgs[0] === "update") {
+    const updateArgs = nonHomeArgs.slice(1);
+    if (updateArgs.includes("--help") || updateArgs.includes("-h")) {
+      process.stdout.write(
+        "Usage: doudou update [--check]\n\nCheck for or install the latest @follenfang/doudou release.\n",
+      );
+      return 0;
+    }
+    const invalidFlag = updateArgs.find((arg) => arg !== "--check");
+    if (invalidFlag) {
+      emitError(
+        "LAUNCHER_ARGUMENT_INVALID",
+        `Unknown argument for update: ${invalidFlag}. Supported usage: doudou update [--check]`,
+      );
+      return 2;
+    }
     try {
       const result = runUpdate({
         currentVersion: packageVersion,
-        check: options.forwarded.includes("--check"),
+        check: updateArgs.includes("--check"),
         packageRoot,
       });
       process.stdout.write(`${JSON.stringify(result)}\n`);

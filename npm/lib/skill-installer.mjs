@@ -112,6 +112,23 @@ function captureFileStats(root, manifest) {
   return stats;
 }
 
+function fileStatsMatch(root, manifest, recordedStats) {
+  if (!recordedStats || typeof recordedStats !== "object") return false;
+  for (const entry of manifest.files) {
+    const recorded = recordedStats[entry.path];
+    if (!recorded) return false;
+    try {
+      const st = fs.statSync(path.join(root, ...entry.path.split("/")));
+      if (st.size !== recorded.size || Math.trunc(st.mtimeMs) !== recorded.mtimeMs) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function isFastPathCurrent(target, distribution) {
   const stamp = managedStamp(target);
   if (!stamp || !stamp.file_stats || typeof stamp.file_stats !== "object") {
@@ -130,19 +147,7 @@ function isFastPathCurrent(target, distribution) {
   if (actual.length !== expected.length || actual.some((p, i) => p !== expected[i])) {
     return false;
   }
-  for (const entry of distribution.manifest.files) {
-    const recorded = stamp.file_stats[entry.path];
-    if (!recorded) return false;
-    try {
-      const st = fs.statSync(path.join(target, ...entry.path.split("/")));
-      if (st.size !== recorded.size || Math.trunc(st.mtimeMs) !== recorded.mtimeMs) {
-        return false;
-      }
-    } catch {
-      return false;
-    }
-  }
-  return true;
+  return fileStatsMatch(target, distribution.manifest, stamp.file_stats);
 }
 
 function installStamp(distribution, target, statsRoot = target) {
@@ -229,7 +234,7 @@ export async function ensureSkill({ packageRoot, target }) {
       if (
         stamp.target !== path.resolve(target) ||
         stamp.package_version !== distribution.packageRecord.version ||
-        !stamp.file_stats
+        !fileStatsMatch(target, distribution.manifest, stamp.file_stats)
       ) {
         writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
       }

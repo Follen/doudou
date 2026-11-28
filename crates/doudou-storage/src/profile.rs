@@ -227,10 +227,10 @@ where
 
     let mut profiles: Vec<Value> = Vec::new();
     for entry in entries.flatten() {
-        let entry_path = entry.path();
-        if !entry_path.is_dir() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
+        let entry_path = entry.path();
         let Some(metadata) = read_json(&entry_path.join("profile.json"), true)? else {
             continue;
         };
@@ -244,25 +244,17 @@ where
             continue;
         }
         let paths = stored_profile_paths(home, data_root, profile_id)?;
-        let conversation_index = read_json(&paths.message.join("conversations.json"), true)?;
-        let session_index = read_json(&paths.session_index.join("latest.json"), true)?;
         let content_dir = paths.message.join("content");
         let users_dir = content_dir.join("users");
         let videos_dir = content_dir.join("videos");
 
-        let conversation_count = conversation_index
-            .as_ref()
-            .and_then(|v| v.get("count"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let conversation_count = read_conversation_count(&paths.message.join("conversations.json"));
         let stored_conversation_count = count_subdirs(&paths.conversations, Some("media"));
         let user_count = count_subdirs(&users_dir, None);
         let video_count = count_subdirs(&videos_dir, None);
-        let last_session_index_refresh = session_index
-            .as_ref()
-            .and_then(|v| v.get("completed_at"))
-            .cloned()
-            .unwrap_or(Value::Null);
+        let last_session_index_refresh =
+            read_completed_at(&paths.session_index.join("latest.json"))
+                .map_or(Value::Null, Value::String);
         let recent_write_at = latest_receipt_timestamp(&paths).map_or(Value::Null, Value::String);
 
         let mut summary = metadata.as_object().cloned().unwrap_or_default();
@@ -296,22 +288,50 @@ where
         profiles.push(Value::Object(summary));
     }
 
-    profiles.sort_by(|left, right| {
-        let key = |item: &Value| {
-            (
-                item.get("created_at")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-                item.get("profile_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned(),
-            )
-        };
-        key(left).cmp(&key(right))
+    profiles.sort_by_cached_key(|item| {
+        (
+            item.get("created_at")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            item.get("profile_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+        )
     });
     Ok(profiles)
+}
+
+#[derive(serde::Deserialize)]
+struct CountOnly {
+    #[serde(default)]
+    count: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct CompletedAtOnly {
+    completed_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RecentWriteMarker {
+    recent_write_at: Option<String>,
+}
+
+fn read_conversation_count(path: &Path) -> u64 {
+    let Ok(file) = fs::File::open(path) else {
+        return 0;
+    };
+    serde_json::from_reader::<_, CountOnly>(std::io::BufReader::new(file))
+        .map_or(0, |doc| doc.count)
+}
+
+fn read_completed_at(path: &Path) -> Option<String> {
+    let file = fs::File::open(path).ok()?;
+    serde_json::from_reader::<_, CompletedAtOnly>(std::io::BufReader::new(file))
+        .ok()?
+        .completed_at
 }
 
 /// Return the default background browser execution mode for the host operating system.
@@ -332,20 +352,35 @@ fn count_subdirs(dir: &Path, skip_name: Option<&str>) -> usize {
     entries
         .flatten()
         .filter(|entry| {
-            entry.path().is_dir()
+            entry.file_type().is_ok_and(|t| t.is_dir())
                 && skip_name.is_none_or(|skip| entry.file_name().to_str() != Some(skip))
         })
         .count()
 }
 
 fn latest_receipt_timestamp(paths: &ProfilePaths) -> Option<String> {
+    let marker = paths.message.join(".recent-write.json");
+    if let Ok(file) = fs::File::open(&marker)
+        && let Ok(parsed) =
+            serde_json::from_reader::<_, RecentWriteMarker>(std::io::BufReader::new(file))
+        && let Some(ts) = parsed.recent_write_at.filter(|s| !s.is_empty())
+    {
+        return Some(ts);
+    }
+
     let mut latest: Option<SystemTime> = None;
     collect_receipt_mtimes(&paths.sends, 2, &mut latest);
     collect_receipt_mtimes(&paths.interactions, 3, &mut latest);
-    latest.map(|time| {
+    let formatted = latest.map(|time| {
         let dt: DateTime<Utc> = time.into();
         dt.to_rfc3339_opts(SecondsFormat::Millis, true)
-    })
+    });
+    if let Some(ref ts) = formatted
+        && paths.message.is_dir()
+    {
+        let _ = atomic_write_json(&marker, &json!({ "recent_write_at": ts }), None);
+    }
+    formatted
 }
 
 fn collect_receipt_mtimes(dir: &Path, remaining_depth: usize, latest: &mut Option<SystemTime>) {

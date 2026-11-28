@@ -47,13 +47,14 @@ pub fn write_receipt(
     let stamp = now.format("%H%M%S%6f").to_string();
     let directory = base.join(day).join(format!("{stamp}__{identifier}"));
 
+    let completed_at = utc_now();
     let mut receipt = Map::new();
     receipt.insert("schema".to_owned(), json!("doudou.write-receipt.v1"));
     receipt.insert("receipt_id".to_owned(), json!(identifier));
     receipt.insert("profile_id".to_owned(), json!(paths.profile_id));
     receipt.insert("domain".to_owned(), json!(domain));
     receipt.insert("operation".to_owned(), json!(operation));
-    receipt.insert("completed_at".to_owned(), json!(utc_now()));
+    receipt.insert("completed_at".to_owned(), json!(&completed_at));
     if let Some(record_obj) = record.as_object() {
         for (k, v) in record_obj {
             receipt.insert(k.clone(), v.clone());
@@ -70,6 +71,11 @@ pub fn write_receipt(
     let verification_path = directory.join("verification.json");
     atomic_write_json(&receipt_path, &Value::Object(receipt), None)?;
     atomic_write_json(&verification_path, &verification, None)?;
+    let _ = atomic_write_json(
+        &paths.message.join(".recent-write.json"),
+        &json!({ "recent_write_at": completed_at }),
+        None,
+    );
 
     Ok(json!({
         "directory": relative_display(&directory, data_root),

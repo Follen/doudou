@@ -502,6 +502,7 @@ fn command_contract(path: &str) -> CommandContract {
             two_phase_write: false,
             error_codes: &[
                 "VIDEO_TARGET_REQUIRED",
+                "VIDEO_DETAIL_MISMATCH",
                 "PROTOCOL_SCHEMA_DRIFTED",
                 "RATE_LIMITED",
             ],
@@ -603,7 +604,12 @@ fn command_contract(path: &str) -> CommandContract {
             semantics: "read",
             broker_command: None,
             two_phase_write: false,
-            error_codes: &["INVALID_JSON", "INVALID_ARGUMENTS", "STDIO_READ_ONLY"],
+            error_codes: &[
+                "INVALID_JSON",
+                "INVALID_REQUEST",
+                "INVALID_ARGUMENTS",
+                "STDIO_READ_ONLY",
+            ],
             keywords: &[
                 "batch", "pipe", "ndjson", "session", "fast", "agent", "stdin", "stdout",
             ],
@@ -886,6 +892,12 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             recovery: "Fix the malformed JSON payload or inspect the referenced file on disk.",
         },
         ErrorCodeDoc {
+            code: "INVALID_REQUEST",
+            category: "INPUT",
+            description: "A `doudou stdio` JSON request did not match the expected schema (for example, `args` was not an array of strings).",
+            recovery: "Send one JSON object per line with `args` as a string array, e.g. `{\"id\":1,\"args\":[\"doctor\"]}`.",
+        },
+        ErrorCodeDoc {
             code: "INVALID_PATH_SEGMENT",
             category: "INPUT",
             description: "A profile name or identifier could not be encoded into a safe filesystem path segment.",
@@ -1016,6 +1028,12 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             category: "VIDEO",
             description: "A required `--sec-uid` or `--aweme-id` video target argument was omitted.",
             recovery: "Pass both `--sec-uid` and `--aweme-id` from `doudou videos collect`.",
+        },
+        ErrorCodeDoc {
+            code: "VIDEO_DETAIL_MISMATCH",
+            category: "VIDEO",
+            description: "The loaded video's `aweme_id` or author `sec_uid` does not match the requested arguments.",
+            recovery: "Verify `--sec-uid` and `--aweme-id` belong to the same video from `doudou videos collect`.",
         },
         ErrorCodeDoc {
             code: "COMMENT_TEXT_REQUIRED",

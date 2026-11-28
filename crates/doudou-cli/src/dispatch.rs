@@ -1531,5 +1531,18 @@ mod tests {
         for cmd in full_schema["commands"].as_array().expect("commands") {
             check_cmd(cmd, &catalog_codes);
         }
+
+        let invalid_req_search = crate::introspect::search_cli("INVALID_REQUEST", 10);
+        assert!(
+            invalid_req_search.matches.iter().any(|m| m.path == "stdio"),
+            "cli search INVALID_REQUEST must find stdio"
+        );
+        assert!(
+            invalid_req_search
+                .matched_error_codes
+                .iter()
+                .any(|e| e.code == "INVALID_REQUEST"),
+            "cli search INVALID_REQUEST must return error code doc"
+        );
     }
 }

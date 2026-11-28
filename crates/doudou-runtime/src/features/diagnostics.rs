@@ -336,10 +336,14 @@ pub async fn ui_probe(
     let scripts: Vec<String> = scripts_set.into_iter().collect();
     let script_set_sha256 = sha256_str(&scripts.join("\n"));
 
-    let previous = latest_previous_report(&report_root);
+    let baseline_param = params.get("baseline").and_then(Value::as_str);
+    let previous = load_baseline_report(baseline_param, &report_root)?;
     let previous_sha = previous
         .as_ref()
-        .and_then(|p| p.get("script_set_sha256"))
+        .and_then(|p| {
+            p.get("script_set_sha256")
+                .or_else(|| p.pointer("/result/script_set_sha256"))
+        })
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
 
@@ -665,6 +669,21 @@ pub async fn protocol_capture(
     }))
 }
 
+fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Option<Value>> {
+    if let Some(raw) = baseline.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = Path::new(raw);
+        if !path.is_file() {
+            return Err(DoudouError::new(
+                "IO_ERROR",
+                format!("Baseline report does not exist: {}", path.display()),
+            )
+            .with_details(json!({ "baseline": path.display().to_string() })));
+        }
+        return read_json(path, false);
+    }
+    Ok(latest_previous_report(report_root))
+}
+
 fn latest_previous_report(report_root: &Path) -> Option<Value> {
     let entries = fs::read_dir(report_root).ok()?;
     let mut reports: Vec<(std::time::SystemTime, PathBuf)> = entries
@@ -679,4 +698,41 @@ fn latest_previous_report(report_root: &Path) -> Option<Value> {
     reports.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
     let (_, newest) = reports.into_iter().next()?;
     read_json(&newest, true).ok().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn load_baseline_report_prefers_explicit_path_over_newer_history_report() {
+        let dir = TempDir::new().expect("tempdir");
+        let report_root = dir.path().join("page-doctor");
+        let older_dir = report_root.join("run-a");
+        let newer_dir = report_root.join("run-b");
+        fs::create_dir_all(&older_dir).expect("mkdir a");
+        fs::create_dir_all(&newer_dir).expect("mkdir b");
+
+        let report_a = older_dir.join("report.json");
+        let report_b = newer_dir.join("report.json");
+        fs::write(&report_a, r#"{"script_set_sha256":"sha-A"}"#).expect("write a");
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&report_b, r#"{"script_set_sha256":"sha-B"}"#).expect("write b");
+
+        let latest = load_baseline_report(None, &report_root)
+            .expect("latest baseline")
+            .expect("report");
+        assert_eq!(latest["script_set_sha256"], "sha-B");
+
+        let explicit = load_baseline_report(Some(&report_a.display().to_string()), &report_root)
+            .expect("explicit baseline")
+            .expect("report");
+        assert_eq!(explicit["script_set_sha256"], "sha-A");
+
+        let missing = dir.path().join("missing.json");
+        let err = load_baseline_report(Some(&missing.display().to_string()), &report_root)
+            .expect_err("missing explicit baseline must fail");
+        assert_eq!(err.code, "IO_ERROR");
+    }
 }

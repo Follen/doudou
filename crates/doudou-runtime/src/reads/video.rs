@@ -784,7 +784,7 @@ pub async fn collect_video(
     home: &Path,
     data_root: &Path,
     profile: &str,
-    _sec_uid: &str,
+    sec_uid: &str,
     aweme_id: &str,
     max_pages: usize,
 ) -> Result<Value> {
@@ -883,6 +883,25 @@ pub async fn collect_video(
             "page_url": page_url,
             "render_keys": render_keys,
             "app_keys": app_keys,
+        })));
+    }
+    let expected_sec_uid = sec_uid.trim();
+    let actual_sec_uid = normalized
+        .pointer("/author/sec_uid")
+        .and_then(Value::as_str)
+        .map_or("", str::trim);
+    if !expected_sec_uid.is_empty()
+        && !actual_sec_uid.is_empty()
+        && actual_sec_uid != expected_sec_uid
+    {
+        return Err(DoudouError::new(
+            "VIDEO_DETAIL_MISMATCH",
+            "Video author sec_uid does not match the requested --sec-uid.",
+        )
+        .with_details(json!({
+            "aweme_id": aweme_id,
+            "expected_sec_uid": expected_sec_uid,
+            "actual_sec_uid": actual_sec_uid,
         })));
     }
 
@@ -1515,5 +1534,64 @@ mod tests {
         assert_eq!(parsed["aweme_list"][0]["aweme_id"], "777");
         assert!(seen.contains("post-1"));
         assert_eq!(ignored_non_json, 0);
+    }
+
+    #[tokio::test]
+    async fn collect_video_rejects_mismatched_author_sec_uid_before_collecting_comments() {
+        let dir = TempDir::new().expect("tempdir");
+        let home = dir.path().join("home");
+        let root = dir.path().join("project");
+        create_profile(&home, &root, "work", None).expect("profile");
+        let paths = profile_paths(&home, &root, "work").expect("paths");
+
+        let mut fake = FakeBrowserSession::authenticated(paths);
+        let buffer = fake.fake_page().capture_buffer();
+        let buf_clone = buffer.clone();
+        let feeder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut headers = BTreeMap::new();
+            headers.insert("content-type".to_owned(), "application/json".to_owned());
+            let detail_payload = serde_json::to_vec(&json!({
+                "status_code": 0,
+                "aweme_detail": {
+                    "aweme_id": "7300123",
+                    "desc": "Author B video",
+                    "author": {
+                        "uid": "200",
+                        "sec_uid": "sec-author-B",
+                        "nickname": "Author B",
+                    }
+                }
+            }))
+            .expect("detail json");
+            buf_clone.upsert(CapturedNetworkExchange {
+                request_id: "detail-1".to_owned(),
+                url: "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=7300123"
+                    .to_owned(),
+                method: "GET".to_owned(),
+                status: Some(200),
+                mime_type: Some("application/json".to_owned()),
+                request_headers: BTreeMap::new(),
+                response_headers: headers,
+                request_body: None,
+                response_body: Some(detail_payload),
+                resource_type: Some("XHR".to_owned()),
+                timestamp: doudou_core::utc_now(),
+            });
+        });
+
+        let err = collect_video(
+            fake.session_mut(),
+            &home,
+            &root,
+            "work",
+            "sec-author-A",
+            "7300123",
+            5,
+        )
+        .await
+        .expect_err("mismatched sec_uid must fail closed");
+        feeder.await.expect("feeder");
+        assert_eq!(err.code, "VIDEO_DETAIL_MISMATCH");
     }
 }

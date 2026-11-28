@@ -266,11 +266,7 @@ pub async fn resolve_identity(
                     .collect(),
             )
             .await?;
-        let mut seen_request_ids: HashSet<String> = buffer
-            .snapshot()
-            .into_iter()
-            .map(|ex| ex.request_id)
-            .collect();
+        let mut seen_request_ids: HashSet<String> = buffer.request_ids();
 
         let search_url = format!("https://www.douyin.com/search/{encoded}?type=user");
         let _ = session.navigate_douyin(&search_url).await?;
@@ -292,13 +288,9 @@ pub async fn resolve_identity(
         let deadline = Instant::now() + wait_budget;
 
         loop {
-            let ready: Vec<CapturedNetworkExchange> = buffer
-                .snapshot()
-                .into_iter()
-                .filter(|ex| {
-                    !seen_request_ids.contains(&ex.request_id) && is_ready_identity_api_exchange(ex)
-                })
-                .collect();
+            let ready: Vec<CapturedNetworkExchange> = buffer.filter_cloned(|ex| {
+                !seen_request_ids.contains(&ex.request_id) && is_ready_identity_api_exchange(ex)
+            });
 
             for ex in ready {
                 seen_request_ids.insert(ex.request_id.clone());
@@ -430,16 +422,12 @@ async fn next_video_list_page(
     let mut last_invalid: Option<DoudouError> = None;
 
     loop {
-        let ready: Vec<CapturedNetworkExchange> = buffer
-            .snapshot()
-            .into_iter()
-            .filter(|ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(list_path)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .collect();
+        let ready: Vec<CapturedNetworkExchange> = buffer.filter_cloned(|ex| {
+            !seen_request_ids.contains(&ex.request_id)
+                && ex.url.contains(list_path)
+                && ex.status.is_some()
+                && ex.response_body.is_some()
+        });
 
         for ex in ready {
             seen_request_ids.insert(ex.request_id.clone());
@@ -503,11 +491,7 @@ pub async fn collect_user_videos(
     let buffer = page
         .enable_network_capture(vec![list_path.to_owned()])
         .await?;
-    let mut seen_request_ids: HashSet<String> = buffer
-        .snapshot()
-        .into_iter()
-        .map(|ex| ex.request_id)
-        .collect();
+    let mut seen_request_ids: HashSet<String> = buffer.request_ids();
 
     let profile_url = format!("https://www.douyin.com/user/{sec_uid}?from_tab_name=main");
     let _ = session.navigate_douyin(&profile_url).await?;
@@ -799,11 +783,7 @@ pub async fn collect_video(
             detail_path.to_owned(),
         ])
         .await?;
-    let mut seen_request_ids: HashSet<String> = buffer
-        .snapshot()
-        .into_iter()
-        .map(|ex| ex.request_id)
-        .collect();
+    let mut seen_request_ids: HashSet<String> = buffer.request_ids();
 
     let source_url = format!("https://www.douyin.com/video/{aweme_id}");
     let _ = session.navigate_douyin(&source_url).await?;
@@ -893,18 +873,19 @@ pub async fn collect_video(
     let find_root_template = |buf: &doudou_cdp::NetworkCaptureBuffer,
                               seen: &HashSet<String>|
      -> Option<(String, String)> {
-        let snap = buf.snapshot();
-        snap.into_iter()
-            .rev()
-            .find(|ex| {
-                !seen.contains(&ex.request_id)
-                    && ex.url.contains(root_path)
-                    && !ex.url.contains(reply_path)
-                    && url_matches_aweme(&ex.url, aweme_id)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .map(|ex| (ex.request_id, ex.url))
+        buf.find_rev_map(|ex| {
+            if !seen.contains(&ex.request_id)
+                && ex.url.contains(root_path)
+                && !ex.url.contains(reply_path)
+                && url_matches_aweme(&ex.url, aweme_id)
+                && ex.status.is_some()
+                && ex.response_body.is_some()
+            {
+                Some((ex.request_id.clone(), ex.url.clone()))
+            } else {
+                None
+            }
+        })
     };
 
     let root_template = if let Some((req_id, url)) = find_root_template(&buffer, &seen_request_ids)

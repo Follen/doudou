@@ -388,10 +388,47 @@ pub struct CapturedNetworkExchange {
     pub timestamp: String,
 }
 
+/// Maximum cumulative request+response body bytes retained in [`NetworkCaptureBuffer`]
+/// before trimming bodies from the oldest captured exchanges.
+const MAX_CAPTURE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct CaptureBufferInner {
+    exchanges: Vec<CapturedNetworkExchange>,
+    index_by_id: HashMap<String, usize>,
+    total_body_bytes: usize,
+    trim_cursor: usize,
+}
+
+impl CaptureBufferInner {
+    fn body_bytes(exchange: &CapturedNetworkExchange) -> usize {
+        exchange.request_body.as_ref().map_or(0, Vec::len)
+            + exchange.response_body.as_ref().map_or(0, Vec::len)
+    }
+
+    fn trim_oldest_bodies(&mut self, protect_idx: usize) {
+        while self.total_body_bytes > MAX_CAPTURE_BODY_BYTES
+            && self.trim_cursor < self.exchanges.len()
+        {
+            if self.trim_cursor == protect_idx {
+                break;
+            }
+            let item = &mut self.exchanges[self.trim_cursor];
+            let freed = Self::body_bytes(item);
+            if freed > 0 {
+                item.request_body = None;
+                item.response_body = None;
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
+            }
+            self.trim_cursor += 1;
+        }
+    }
+}
+
 /// Thread-safe buffer of captured network exchanges populated by `enable_network_capture`.
 #[derive(Debug, Clone, Default)]
 pub struct NetworkCaptureBuffer {
-    inner: Arc<Mutex<Vec<CapturedNetworkExchange>>>,
+    inner: Arc<Mutex<CaptureBufferInner>>,
     notify: Arc<Notify>,
 }
 
@@ -401,23 +438,32 @@ impl NetworkCaptureBuffer {
         Self::default()
     }
 
-    /// Record or update an exchange by `request_id` and wake waiters.
+    /// Record or update an exchange by `request_id` in O(1) time and wake waiters.
     pub fn upsert(&self, exchange: CapturedNetworkExchange) {
         {
             let mut guard = self.inner.lock().expect("network capture lock poisoned");
-            if let Some(existing) = guard
-                .iter_mut()
-                .find(|item| item.request_id == exchange.request_id)
-            {
-                *existing = exchange;
+            let added_bytes = CaptureBufferInner::body_bytes(&exchange);
+            let idx = if let Some(&existing_idx) = guard.index_by_id.get(&exchange.request_id) {
+                let prev_bytes = CaptureBufferInner::body_bytes(&guard.exchanges[existing_idx]);
+                guard.total_body_bytes = guard
+                    .total_body_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(added_bytes);
+                guard.exchanges[existing_idx] = exchange;
+                existing_idx
             } else {
-                guard.push(exchange);
-            }
+                let idx = guard.exchanges.len();
+                guard.index_by_id.insert(exchange.request_id.clone(), idx);
+                guard.total_body_bytes = guard.total_body_bytes.saturating_add(added_bytes);
+                guard.exchanges.push(exchange);
+                idx
+            };
+            guard.trim_oldest_bodies(idx);
         }
         self.notify.notify_waiters();
     }
 
-    /// Update an existing exchange in-place via a mutator closure.
+    /// Update an existing exchange in-place by `request_id` in O(1) time via a mutator closure.
     pub fn update_by_id(
         &self,
         request_id: &str,
@@ -425,8 +471,15 @@ impl NetworkCaptureBuffer {
     ) -> bool {
         let found_existing = {
             let mut guard = self.inner.lock().expect("network capture lock poisoned");
-            if let Some(existing) = guard.iter_mut().find(|item| item.request_id == request_id) {
-                updater(existing);
+            if let Some(&idx) = guard.index_by_id.get(request_id) {
+                let prev_bytes = CaptureBufferInner::body_bytes(&guard.exchanges[idx]);
+                updater(&mut guard.exchanges[idx]);
+                let next_bytes = CaptureBufferInner::body_bytes(&guard.exchanges[idx]);
+                guard.total_body_bytes = guard
+                    .total_body_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(next_bytes);
+                guard.trim_oldest_bodies(idx);
                 true
             } else {
                 false
@@ -438,26 +491,101 @@ impl NetworkCaptureBuffer {
         found_existing
     }
 
+    /// Return the total number of captured exchanges without cloning.
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("network capture lock poisoned")
+            .exchanges
+            .len()
+    }
+
+    /// Return `true` when no exchanges have been captured.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return the set of captured `request_id`s without cloning exchange payloads.
+    pub fn request_ids(&self) -> std::collections::HashSet<String> {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        guard
+            .exchanges
+            .iter()
+            .map(|ex| ex.request_id.clone())
+            .collect()
+    }
+
+    /// Visit every captured exchange in capture order without cloning.
+    pub fn for_each(&self, mut visitor: impl FnMut(&CapturedNetworkExchange)) {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        for ex in &guard.exchanges {
+            visitor(ex);
+        }
+    }
+
+    /// Visit captured exchanges starting at `start_index` without cloning unrelated entries.
+    pub fn for_each_from(
+        &self,
+        start_index: usize,
+        mut visitor: impl FnMut(&CapturedNetworkExchange),
+    ) {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        for ex in guard.exchanges.get(start_index..).unwrap_or(&[]) {
+            visitor(ex);
+        }
+    }
+
+    /// Clone only captured exchanges that satisfy `predicate`.
+    pub fn filter_cloned(
+        &self,
+        predicate: impl Fn(&CapturedNetworkExchange) -> bool,
+    ) -> Vec<CapturedNetworkExchange> {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        guard
+            .exchanges
+            .iter()
+            .filter(|ex| predicate(ex))
+            .cloned()
+            .collect()
+    }
+
+    /// Search exchanges in reverse capture order and map the first match without cloning others.
+    pub fn find_rev_map<T>(&self, f: impl Fn(&CapturedNetworkExchange) -> Option<T>) -> Option<T> {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.exchanges.iter().rev().find_map(f)
+    }
+
+    /// Map matching exchanges in capture order without cloning unrelated entries.
+    pub fn collect_map<T>(&self, f: impl Fn(&CapturedNetworkExchange) -> Option<T>) -> Vec<T> {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.exchanges.iter().filter_map(f).collect()
+    }
+
     /// Snapshot all captured exchanges.
     pub fn snapshot(&self) -> Vec<CapturedNetworkExchange> {
         self.inner
             .lock()
             .expect("network capture lock poisoned")
+            .exchanges
             .clone()
     }
 
     /// Drain and return all captured exchanges.
     pub fn take_all(&self) -> Vec<CapturedNetworkExchange> {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
-        std::mem::take(&mut *guard)
+        guard.index_by_id.clear();
+        guard.total_body_bytes = 0;
+        guard.trim_cursor = 0;
+        std::mem::take(&mut guard.exchanges)
     }
 
     /// Clear all captured exchanges.
     pub fn clear(&self) {
-        self.inner
-            .lock()
-            .expect("network capture lock poisoned")
-            .clear();
+        let mut guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.exchanges.clear();
+        guard.index_by_id.clear();
+        guard.total_body_bytes = 0;
+        guard.trim_cursor = 0;
     }
 
     /// Wait until any captured exchange satisfies `predicate`, or return `None` on timeout.
@@ -471,7 +599,7 @@ impl NetworkCaptureBuffer {
             let notified = self.notify.notified();
             {
                 let guard = self.inner.lock().expect("network capture lock poisoned");
-                if let Some(found) = guard.iter().find(|item| predicate(item)) {
+                if let Some(found) = guard.exchanges.iter().find(|item| predicate(item)) {
                     return Some(found.clone());
                 }
             }

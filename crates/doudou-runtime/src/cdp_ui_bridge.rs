@@ -352,12 +352,35 @@ pub struct CdpNetworkCaptureHandle {
 
 impl CdpNetworkCaptureHandle {
     fn collect_snapshot(&self) -> NetworkCaptureSnapshot {
-        let all = self.buffer.snapshot();
-        let slice = all.get(self.start_index..).unwrap_or(&[]);
-        exchanges_to_snapshot(slice, &self.filter)
+        let mut requests = Vec::new();
+        let mut responses = Vec::new();
+        self.buffer.for_each_from(self.start_index, |exchange| {
+            if !self.filter.matches(&exchange.url)
+                || exchange.method.eq_ignore_ascii_case("OPTIONS")
+            {
+                return;
+            }
+            requests.push(CapturedRequest::new(
+                exchange.method.clone(),
+                exchange.url.clone(),
+                exchange.request_body.clone().unwrap_or_default(),
+            ));
+            if let (Some(status), Some(body)) = (exchange.status, exchange.response_body.as_ref()) {
+                responses.push(CapturedResponse::new(
+                    exchange.url.clone(),
+                    status,
+                    body.clone(),
+                ));
+            }
+        });
+        NetworkCaptureSnapshot {
+            requests,
+            responses,
+        }
     }
 }
 
+#[cfg(test)]
 fn exchanges_to_snapshot(
     exchanges: &[CapturedNetworkExchange],
     filter: &CaptureFilter,
@@ -992,7 +1015,7 @@ impl UiPage for CdpUiPage {
             .page
             .enable_network_capture(filter.paths.clone())
             .await?;
-        let start_index = buffer.snapshot().len();
+        let start_index = buffer.len();
         Ok(Box::new(CdpNetworkCaptureHandle {
             buffer,
             filter,

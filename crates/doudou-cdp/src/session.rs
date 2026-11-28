@@ -720,31 +720,28 @@ impl ChromeSession {
 
     /// Return the latest captured binary IM init `(request_body, response_body)` if valid Protobuf.
     pub fn captured_im_init(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.capture_buffer
-            .snapshot()
-            .into_iter()
-            .rev()
-            .find_map(|ex| {
-                if !ex.url.contains(IM_INIT_PATH_MARKER) || ex.status != Some(200) {
-                    return None;
-                }
-                let req = ex.request_body?;
-                let resp = ex.response_body?;
-                if resp.is_empty() || looks_like_json(&resp) {
-                    return None;
-                }
-                Some((req, resp))
-            })
+        self.capture_buffer.find_rev_map(|ex| {
+            if !ex.url.contains(IM_INIT_PATH_MARKER) || ex.status != Some(200) {
+                return None;
+            }
+            let req = ex.request_body.as_ref()?;
+            let resp = ex.response_body.as_ref()?;
+            if resp.is_empty() || looks_like_json(resp) {
+                return None;
+            }
+            Some((req.clone(), resp.clone()))
+        })
     }
 
     /// Return all captured binary IM user-info response bodies.
     pub fn captured_user_info_responses(&self) -> Vec<Vec<u8>> {
-        self.capture_buffer
-            .snapshot()
-            .into_iter()
-            .filter(|ex| ex.url.contains(IM_USER_INFO_PATH_MARKER) && ex.status == Some(200))
-            .filter_map(|ex| ex.response_body)
-            .collect()
+        self.capture_buffer.collect_map(|ex| {
+            if ex.url.contains(IM_USER_INFO_PATH_MARKER) && ex.status == Some(200) {
+                ex.response_body.clone()
+            } else {
+                None
+            }
+        })
     }
 
     /// Collect current session telemetry.
@@ -762,7 +759,7 @@ impl ChromeSession {
             context_generation: self.context_generation,
             mode_transition_count: self.mode_transition_count,
             takeover: self.takeover.clone(),
-            captured_exchange_count: self.capture_buffer.snapshot().len(),
+            captured_exchange_count: self.capture_buffer.len(),
         }
     }
 

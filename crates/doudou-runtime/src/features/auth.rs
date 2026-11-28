@@ -416,12 +416,12 @@ struct PassportTelemetry {
 
 fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry {
     let mut out = PassportTelemetry::default();
-    for ex in buffer.snapshot() {
+    buffer.for_each(|ex| {
         let Some(body) = ex.response_body.as_deref() else {
-            continue;
+            return;
         };
         let Ok(json) = serde_json::from_slice::<Value>(body) else {
-            continue;
+            return;
         };
         let data = json.get("data").and_then(Value::as_object);
         if ex.url.contains("/passport/web/get_qrcode/") {
@@ -480,7 +480,7 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
                 out.sms_login_error = None;
             }
         }
-    }
+    });
     out
 }
 

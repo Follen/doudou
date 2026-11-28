@@ -93,6 +93,7 @@ pub const fn command_name(command: &Commands) -> &'static str {
         Commands::Video { .. } => "video",
         Commands::PageDoctor(_) => "page-doctor",
         Commands::Cli { .. } => "cli",
+        Commands::Stdio => "stdio",
     }
 }
 
@@ -161,6 +162,10 @@ pub async fn dispatch_with_roots(
         Commands::Cli { .. } => Err(DoudouError::new(
             "INTERNAL_ERROR",
             "Meta `cli` commands must be handled before runtime dispatch.",
+        )),
+        Commands::Stdio => Err(DoudouError::new(
+            "INTERNAL_ERROR",
+            "Persistent `stdio` sessions must be handled before single-command dispatch.",
         )),
     }
 }

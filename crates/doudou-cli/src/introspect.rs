@@ -544,6 +544,15 @@ fn command_contract(path: &str) -> CommandContract {
             error_codes: &["UNKNOWN_COMMAND"],
             keywords: &["discover", "help", "introspect", "json", "flags", "errors"],
         },
+        "stdio" => CommandContract {
+            semantics: "read",
+            broker_command: None,
+            two_phase_write: false,
+            error_codes: &["INVALID_JSON", "INVALID_ARGUMENTS", "STDIO_READ_ONLY"],
+            keywords: &[
+                "batch", "pipe", "ndjson", "session", "fast", "agent", "stdin", "stdout",
+            ],
+        },
         _ => CommandContract {
             semantics: "group",
             broker_command: None,

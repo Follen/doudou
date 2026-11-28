@@ -4,6 +4,7 @@
 pub mod args;
 pub mod dispatch;
 pub mod introspect;
+pub mod stdio;
 
 use std::io::Write as _;
 
@@ -104,6 +105,9 @@ fn disable_std_handle_inheritance() {}
 pub async fn run_parsed(cli: &Cli) -> i32 {
     if let Commands::Cli { command } = &cli.command {
         return run_meta(command);
+    }
+    if matches!(&cli.command, Commands::Stdio) {
+        return stdio::run_stdio_session(cli.home.as_deref(), cli.data_root.as_deref()).await;
     }
 
     let (home, data_root) = match resolve_roots(cli) {

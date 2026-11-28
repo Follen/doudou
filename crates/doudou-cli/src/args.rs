@@ -180,6 +180,13 @@ pub enum Commands {
         #[command(subcommand)]
         command: CliMetaCommand,
     },
+
+    /// Persistent read-only NDJSON stdio session: run multiple read commands in one process.
+    #[command(
+        long_about = "Read newline-delimited JSON requests from stdin ({\"id\": \"1\", \"args\": [\"doctor\"]}) and write one JSON response per line on stdout, reusing a single process and async runtime for fast multi-command agent sessions. Strictly restricted to read-only inspection and collection commands; writes and lifecycle commands must be invoked directly.",
+        after_help = "EXAMPLES:\n  printf '{\"id\":\"1\",\"args\":[\"doctor\"]}\\n{\"id\":\"2\",\"args\":[\"profile\",\"list\"]}\\n' | doudou stdio\n\nERROR CODES: INVALID_JSON, INVALID_ARGUMENTS, STDIO_READ_ONLY"
+    )]
+    Stdio,
 }
 
 /// Arguments for `doudou doctor`.

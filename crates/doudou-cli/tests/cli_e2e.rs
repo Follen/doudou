@@ -742,3 +742,83 @@ fn cli_search_and_parser_expose_headless_qr_and_sms_auth_commands() {
         .is_ok()
     );
 }
+
+#[test]
+fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_errors() {
+    use std::io::Write as _;
+    use std::process::Stdio;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("appdata");
+    let data_root = dir.path().join("project");
+    let base = home_data_args(&home, &data_root);
+
+    let create = run_doudou(&[
+        &base[0],
+        &base[1],
+        &base[2],
+        &base[3],
+        "profile",
+        "create",
+        "--profile",
+        "work",
+    ]);
+    assert!(create.status.success());
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_doudou"))
+        .args([&base[0], &base[1], &base[2], &base[3], "stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn doudou stdio");
+
+    let requests = [
+        serde_json::json!({"id": "1", "args": ["doctor"]}).to_string(),
+        serde_json::json!({"id": "2", "args": ["profile", "list"]}).to_string(),
+        serde_json::json!({"id": "3", "args": ["profile", "status", "--profile", "work"]})
+            .to_string(),
+        serde_json::json!({"id": "4", "args": ["profile", "delete", "--profile", "work"]})
+            .to_string(),
+        "not-valid-json".to_owned(),
+        serde_json::json!({"id": "5", "args": ["broker", "status", "--profile", "work"]})
+            .to_string(),
+    ];
+    {
+        let mut stdin = child.stdin.take().expect("stdin pipe");
+        for line in &requests {
+            writeln!(stdin, "{line}").expect("write stdio line");
+        }
+    }
+
+    let output = child.wait_with_output().expect("wait doudou stdio");
+    assert!(
+        output.status.success(),
+        "stdio exited non-zero: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses = parse_ndjson(&output.stdout);
+    assert_eq!(responses.len(), 6, "responses: {responses:?}");
+    assert_eq!(responses[0]["id"], "1");
+    assert_eq!(responses[0]["ok"], true);
+    assert_eq!(responses[0]["result"]["schema"], "doudou.doctor.v2");
+
+    assert_eq!(responses[1]["id"], "2");
+    assert_eq!(responses[1]["ok"], true);
+    assert_eq!(responses[1]["result"]["count"], 1);
+
+    assert_eq!(responses[2]["id"], "3");
+    assert_eq!(responses[2]["ok"], true);
+    assert_eq!(responses[2]["result"]["profile"]["profile_id"], "work");
+
+    assert_eq!(responses[3]["id"], "4");
+    assert_eq!(responses[3]["ok"], false);
+    assert_eq!(responses[3]["error"]["code"], "STDIO_READ_ONLY");
+
+    assert_eq!(responses[4]["ok"], false);
+    assert_eq!(responses[4]["error"]["code"], "INVALID_JSON");
+
+    assert_eq!(responses[5]["id"], "5");
+    assert_eq!(responses[5]["ok"], true);
+    assert_eq!(responses[5]["result"]["running"], false);
+}

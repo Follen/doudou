@@ -375,6 +375,7 @@ fn command_contract(path: &str) -> CommandContract {
                 "INVALID_TIME_WINDOW",
                 "RECIPIENT_NOT_FOUND",
                 "CONVERSATION_AMBIGUOUS",
+                "MESSAGE_PAGE_LIMIT",
                 "MEDIA_MD5_MISMATCH",
                 "PROTOCOL_SCHEMA_DRIFTED",
                 "RATE_LIMITED",
@@ -490,6 +491,7 @@ fn command_contract(path: &str) -> CommandContract {
             two_phase_write: false,
             error_codes: &[
                 "IDENTITY_NOT_FOUND",
+                "VIDEO_PAGE_LIMIT",
                 "PROTOCOL_SCHEMA_DRIFTED",
                 "RATE_LIMITED",
                 "VERIFICATION_REQUIRED",
@@ -503,6 +505,7 @@ fn command_contract(path: &str) -> CommandContract {
             error_codes: &[
                 "VIDEO_TARGET_REQUIRED",
                 "VIDEO_DETAIL_MISMATCH",
+                "COMMENT_PAGE_LIMIT",
                 "PROTOCOL_SCHEMA_DRIFTED",
                 "RATE_LIMITED",
             ],
@@ -560,6 +563,8 @@ fn command_contract(path: &str) -> CommandContract {
             broker_command: Some("page.doctor"),
             two_phase_write: false,
             error_codes: &[
+                "IO_ERROR",
+                "INVALID_JSON",
                 "PAGE_ADAPTER_DRIFTED",
                 "PAGE_DOCTOR_STAGE_TIMEOUT",
                 "AUTH_LOGIN_REQUIRED",
@@ -1034,6 +1039,24 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             category: "VIDEO",
             description: "The loaded video's `aweme_id` or author `sec_uid` does not match the requested arguments.",
             recovery: "Verify `--sec-uid` and `--aweme-id` belong to the same video from `doudou videos collect`.",
+        },
+        ErrorCodeDoc {
+            code: "MESSAGE_PAGE_LIMIT",
+            category: "CHAT",
+            description: "Message collection reached the configured `--max-pages` limit before reaching the start of the time window.",
+            recovery: "Increase `--max-pages` or narrow the `--from` / `--to` time range and re-run `doudou messages collect`.",
+        },
+        ErrorCodeDoc {
+            code: "VIDEO_PAGE_LIMIT",
+            category: "VIDEO",
+            description: "User video list collection reached the configured `--max-pages` limit while more videos remained.",
+            recovery: "Increase `--max-pages` and re-run `doudou videos collect`.",
+        },
+        ErrorCodeDoc {
+            code: "COMMENT_PAGE_LIMIT",
+            category: "VIDEO",
+            description: "Video comment or reply collection reached the configured `--max-pages` limit while more pages remained.",
+            recovery: "Increase `--max-pages` and re-run `doudou video collect` (progress resumes from the saved checkpoint).",
         },
         ErrorCodeDoc {
             code: "COMMENT_TEXT_REQUIRED",

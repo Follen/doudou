@@ -529,6 +529,10 @@ pub async fn ui_probe(
         json!(if has_drift { "adapter_drifted" } else { "ok" }),
     );
     out.insert("report".to_owned(), json!(report_rel));
+    out.insert(
+        "report_path".to_owned(),
+        json!(report_file.display().to_string()),
+    );
     Ok(Value::Object(out))
 }
 
@@ -669,6 +673,15 @@ pub async fn protocol_capture(
     }))
 }
 
+fn extract_report_script_sha(report: &Value) -> Option<&str> {
+    report
+        .get("script_set_sha256")
+        .or_else(|| report.pointer("/result/script_set_sha256"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Option<Value>> {
     if let Some(raw) = baseline.map(str::trim).filter(|s| !s.is_empty()) {
         let path = Path::new(raw);
@@ -679,7 +692,24 @@ fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Op
             )
             .with_details(json!({ "baseline": path.display().to_string() })));
         }
-        return read_json(path, false);
+        let report = read_json(path, false)?.ok_or_else(|| {
+            DoudouError::new(
+                "INVALID_JSON",
+                format!("Baseline report is empty: {}", path.display()),
+            )
+            .with_details(json!({ "baseline": path.display().to_string() }))
+        })?;
+        if extract_report_script_sha(&report).is_none() {
+            return Err(DoudouError::new(
+                "INVALID_JSON",
+                format!(
+                    "Baseline file is not a valid page-doctor report (missing script_set_sha256): {}",
+                    path.display()
+                ),
+            )
+            .with_details(json!({ "baseline": path.display().to_string() })));
+        }
+        return Ok(Some(report));
     }
     Ok(latest_previous_report(report_root))
 }
@@ -734,5 +764,11 @@ mod tests {
         let err = load_baseline_report(Some(&missing.display().to_string()), &report_root)
             .expect_err("missing explicit baseline must fail");
         assert_eq!(err.code, "IO_ERROR");
+
+        let unrelated = dir.path().join("package.json");
+        fs::write(&unrelated, r#"{"name":"doudou","version":"0.2.2"}"#).expect("write package");
+        let bad_err = load_baseline_report(Some(&unrelated.display().to_string()), &report_root)
+            .expect_err("non-report JSON baseline must fail");
+        assert_eq!(bad_err.code, "INVALID_JSON");
     }
 }

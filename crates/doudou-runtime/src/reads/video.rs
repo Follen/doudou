@@ -788,6 +788,14 @@ pub async fn collect_video(
     aweme_id: &str,
     max_pages: usize,
 ) -> Result<Value> {
+    let expected_sec_uid = sec_uid.trim();
+    let aweme_id = aweme_id.trim();
+    if expected_sec_uid.is_empty() || aweme_id.is_empty() {
+        return Err(DoudouError::new(
+            "VIDEO_TARGET_REQUIRED",
+            "Both non-empty --sec-uid and --aweme-id are required.",
+        ));
+    }
     let _ = session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let root_path = web_path("comment_root").unwrap_or("/aweme/v1/web/comment/list/");
     let reply_path = web_path("comment_reply").unwrap_or("/aweme/v1/web/comment/list/reply/");
@@ -885,18 +893,60 @@ pub async fn collect_video(
             "app_keys": app_keys,
         })));
     }
-    let expected_sec_uid = sec_uid.trim();
-    let actual_sec_uid = normalized
+    let mut actual_sec_uid = normalized
         .pointer("/author/sec_uid")
         .and_then(Value::as_str)
-        .map_or("", str::trim);
-    if !expected_sec_uid.is_empty()
-        && !actual_sec_uid.is_empty()
-        && actual_sec_uid != expected_sec_uid
+        .map_or("", str::trim)
+        .to_owned();
+    if actual_sec_uid.is_empty()
+        && let Some(found) = buffer.find_rev_map(|ex| {
+            if !seen_request_ids.contains(&ex.request_id)
+                && ex.url.contains(detail_path)
+                && ex.status.is_some()
+                && ex.response_body.is_some()
+            {
+                Some(ex.clone())
+            } else {
+                None
+            }
+        })
     {
+        seen_request_ids.insert(found.request_id.clone());
+        let proto = exchange_to_proto_response(&found);
+        if let Ok(detail_value) = parse_result(
+            session,
+            &proto,
+            ResponseCodes {
+                empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
+                invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
+                failed: "VIDEO_DETAIL_FAILED",
+            },
+            "video.detail",
+        )
+        .await
+            && let Some(api_detail) = contract_value(&detail_value, "video_detail")
+        {
+            let api_normalized = normalize_video_detail(api_detail);
+            if value_as_string(api_normalized.get("aweme_id")) == aweme_id {
+                actual_sec_uid = api_normalized
+                    .pointer("/author/sec_uid")
+                    .and_then(Value::as_str)
+                    .map_or("", str::trim)
+                    .to_owned();
+                if !actual_sec_uid.is_empty() {
+                    normalized = api_normalized;
+                }
+            }
+        }
+    }
+    if actual_sec_uid != expected_sec_uid {
         return Err(DoudouError::new(
             "VIDEO_DETAIL_MISMATCH",
-            "Video author sec_uid does not match the requested --sec-uid.",
+            if actual_sec_uid.is_empty() {
+                "Video detail did not include author sec_uid to verify against --sec-uid."
+            } else {
+                "Video author sec_uid does not match the requested --sec-uid."
+            },
         )
         .with_details(json!({
             "aweme_id": aweme_id,
@@ -1593,5 +1643,18 @@ mod tests {
         .expect_err("mismatched sec_uid must fail closed");
         feeder.await.expect("feeder");
         assert_eq!(err.code, "VIDEO_DETAIL_MISMATCH");
+
+        let blank_err = collect_video(
+            fake.session_mut(),
+            &home,
+            &root,
+            "work",
+            "   ",
+            "7300123",
+            5,
+        )
+        .await
+        .expect_err("whitespace sec_uid must fail closed");
+        assert_eq!(blank_err.code, "VIDEO_TARGET_REQUIRED");
     }
 }

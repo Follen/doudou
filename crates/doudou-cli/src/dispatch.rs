@@ -1364,10 +1364,19 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
 
 async fn handle_page_doctor(home: &Path, data_root: &Path, args: &PageDoctorArgs) -> Result<Value> {
     let client = build_broker_client(home, data_root, &args.profile, false)?;
-    let baseline = args
-        .baseline
-        .as_deref()
-        .map(|p| absolutize_path(p).display().to_string());
+    let baseline = args.baseline.as_deref().map(|p| {
+        let expanded = doudou_core::expand_tilde(p);
+        if expanded.is_absolute() || expanded.is_file() {
+            absolutize_path(&expanded).display().to_string()
+        } else {
+            let under_data_root = data_root.join(&expanded);
+            if under_data_root.is_file() {
+                absolutize_path(&under_data_root).display().to_string()
+            } else {
+                absolutize_path(&expanded).display().to_string()
+            }
+        }
+    });
     let resp = client
         .request_async(
             "page.doctor",
@@ -1544,5 +1553,16 @@ mod tests {
                 .any(|e| e.code == "INVALID_REQUEST"),
             "cli search INVALID_REQUEST must return error code doc"
         );
+        for (code, expected_cmd) in [
+            ("MESSAGE_PAGE_LIMIT", "messages collect"),
+            ("VIDEO_PAGE_LIMIT", "videos collect"),
+            ("COMMENT_PAGE_LIMIT", "video collect"),
+        ] {
+            let res = crate::introspect::search_cli(code, 10);
+            assert!(
+                res.matches.iter().any(|m| m.path == expected_cmd),
+                "cli search {code} must find {expected_cmd}"
+            );
+        }
     }
 }

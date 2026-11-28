@@ -207,10 +207,14 @@ pub async fn video(
     let sec_uid = params
         .get("sec_uid")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| DoudouError::new("VIDEO_TARGET_REQUIRED", "Missing sec_uid."))?;
     let aweme_id = params
         .get("aweme_id")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| DoudouError::new("VIDEO_TARGET_REQUIRED", "Missing aweme_id."))?;
     let max_pages = params
         .get("max_pages")
@@ -234,10 +238,12 @@ pub fn preview_interaction(
     let aweme_id = payload
         .get("aweme_id")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let sec_uid = payload
         .get("sec_uid")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty());
     let (Some(aweme_id), Some(_sec_uid)) = (aweme_id, sec_uid) else {
         return Err(DoudouError::new(

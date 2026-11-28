@@ -339,3 +339,36 @@ test("cachedBinaryPath isolates architectures and uninstall cleans target subdir
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("uninstall keeps binaries when a broker registration file is corrupt", () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-uninstall-corrupt-broker-"));
+  try {
+    const homeDir = path.join(temp, "home");
+    const spec = resolvePlatformSpec();
+    const binPath = cachedBinaryPath(homeDir, "0.2.2", spec);
+    const brokersDir = path.join(homeDir, "brokers");
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    fs.mkdirSync(brokersDir, { recursive: true });
+    fs.writeFileSync(binPath, "stub", "utf8");
+    const corruptFile = path.join(brokersDir, "corrupt.json");
+    fs.writeFileSync(corruptFile, "{bad json", "utf8");
+
+    assert.throws(
+      () =>
+        runUninstall({
+          doudouHome: homeDir,
+          target: path.join(temp, "skills", "doudou"),
+          packageRoot: path.join(temp, "pkg"),
+          cachedBin: binPath,
+          platform: process.platform,
+        }),
+      (err) =>
+        err?.code === "BROKER_STOP_FAILED" &&
+        Array.isArray(err?.details?.unreadable_registrations) &&
+        err.details.unreadable_registrations.some((item) => item.file === corruptFile),
+    );
+    assert.equal(fs.existsSync(binPath), true);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

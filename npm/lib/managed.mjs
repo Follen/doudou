@@ -249,20 +249,37 @@ function isPidAlive(pid) {
   }
 }
 
-function listLiveRegisteredBrokers(doudouHome) {
+function inspectRegisteredBrokers(doudouHome) {
   const brokersDir = path.join(doudouHome, "brokers");
-  if (!fs.existsSync(brokersDir)) return [];
+  if (!fs.existsSync(brokersDir)) return { live: [], unreadable: [] };
   const live = [];
-  for (const entry of fs.readdirSync(brokersDir, { withFileTypes: true })) {
+  const unreadable = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(brokersDir, { withFileTypes: true });
+  } catch (error) {
+    unreadable.push({ file: brokersDir, message: error.message });
+    return { live, unreadable };
+  }
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    const filePath = path.join(brokersDir, entry.name);
     let raw;
     try {
-      raw = JSON.parse(fs.readFileSync(path.join(brokersDir, entry.name), "utf8"));
-    } catch {
+      raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    } catch (error) {
+      unreadable.push({ file: filePath, message: error.message });
       continue;
     }
-    if (!raw || typeof raw !== "object") continue;
+    if (!raw || typeof raw !== "object") {
+      unreadable.push({ file: filePath, message: "Broker registration JSON is not an object." });
+      continue;
+    }
     const pid = Number(raw.pid);
+    if (!Number.isInteger(pid) || pid <= 0) {
+      unreadable.push({ file: filePath, message: "Broker registration JSON has an invalid pid." });
+      continue;
+    }
     if (isPidAlive(pid)) {
       live.push({
         pid,
@@ -271,7 +288,7 @@ function listLiveRegisteredBrokers(doudouHome) {
       });
     }
   }
-  return live;
+  return { live, unreadable };
 }
 
 function collectStopCandidateBinaries(doudouHome, cachedBin, liveBrokers) {
@@ -351,31 +368,43 @@ export function runUninstall({
   platform = process.platform,
 }) {
   let brokersStopped = false;
-  const initialLiveBrokers = listLiveRegisteredBrokers(doudouHome);
-  const stopCandidates = collectStopCandidateBinaries(doudouHome, cachedBin, initialLiveBrokers);
+  const initialBrokers = inspectRegisteredBrokers(doudouHome);
+  const stopCandidates = collectStopCandidateBinaries(
+    doudouHome,
+    cachedBin,
+    initialBrokers.live,
+  );
   for (const candidateBin of stopCandidates) {
     const stop = spawnSync(candidateBin, ["--home", doudouHome, "broker", "stop-all"], {
       encoding: "utf8",
       windowsHide: true,
     });
     const reportedStopped = parseStopAllReportedStopped(stop.stdout);
-    const stillLive = listLiveRegisteredBrokers(doudouHome);
-    if (stop.status === 0 && stillLive.length === 0 && (reportedStopped || initialLiveBrokers.length === 0)) {
+    const afterStop = inspectRegisteredBrokers(doudouHome);
+    if (
+      stop.status === 0 &&
+      afterStop.live.length === 0 &&
+      afterStop.unreadable.length === 0 &&
+      (reportedStopped || initialBrokers.live.length === 0)
+    ) {
       brokersStopped = true;
       break;
     }
   }
-  const remainingLiveBrokers = listLiveRegisteredBrokers(doudouHome);
-  if (remainingLiveBrokers.length > 0) {
+  const remainingBrokers = inspectRegisteredBrokers(doudouHome);
+  if (remainingBrokers.live.length > 0 || remainingBrokers.unreadable.length > 0) {
     const err = new Error(
-      `Failed to stop ${remainingLiveBrokers.length} running Doudou broker(s) before uninstall; keeping installed binaries so you can stop them cleanly.`,
+      remainingBrokers.live.length > 0
+        ? `Failed to stop ${remainingBrokers.live.length} running Doudou broker(s) before uninstall; keeping installed binaries so you can stop them cleanly.`
+        : `Found ${remainingBrokers.unreadable.length} unreadable or corrupt broker registration file(s); refusing to delete binaries until verified.`,
     );
     err.code = "BROKER_STOP_FAILED";
     err.details = {
-      remaining_brokers: remainingLiveBrokers.map(({ pid, profile_id }) => ({
+      remaining_brokers: remainingBrokers.live.map(({ pid, profile_id }) => ({
         pid,
         profile_id,
       })),
+      unreadable_registrations: remainingBrokers.unreadable,
     };
     throw err;
   }

@@ -75,12 +75,16 @@ async function main() {
     }
   }
 
-  try {
-    await ensureSkill({ packageRoot, target });
-    recordManagedSkill(target, doudouHome);
-  } catch (error) {
-    emitError("SKILL_INSTALL_FAILED", error.message, { target });
-    return 1;
+  // Let `doctor` run even when DOUDOU_HOME or the Skill directory is read-only so users
+  // can still diagnose permission or storage issues using an already-cached binary.
+  if (command !== "doctor") {
+    try {
+      await ensureSkill({ packageRoot, target });
+      recordManagedSkill(target, doudouHome);
+    } catch (error) {
+      emitError("SKILL_INSTALL_FAILED", error.message, { target });
+      return 1;
+    }
   }
 
   if (

@@ -737,14 +737,16 @@ async fn handle_conversations(
             selection,
             refreshed_at,
         } => {
+            let (_base_ts, kind, inbox) =
+                doudou_runtime::reads::chat::parse_conversation_snapshot(refreshed_at);
             let client = build_broker_client(home, data_root, profile, false)?;
             let resp = client
                 .request_async(
                     "conversations.refresh",
                     json!({
                         "force": false,
-                        "kind": "all",
-                        "inbox": "all",
+                        "kind": kind,
+                        "inbox": inbox,
                     }),
                     CommandSemantics::Read,
                     None,

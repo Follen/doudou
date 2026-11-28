@@ -354,6 +354,8 @@ fn command_contract(path: &str) -> CommandContract {
             broker_command: Some("messages.collect"),
             two_phase_write: false,
             error_codes: &[
+                "INVALID_TIMESTAMP",
+                "INVALID_TIME_WINDOW",
                 "RECIPIENT_NOT_FOUND",
                 "CONVERSATION_AMBIGUOUS",
                 "MEDIA_MD5_MISMATCH",
@@ -820,6 +822,12 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             category: "WRITE",
             description: "The batch send target count exceeds the maximum broker execution timeout budget.",
             recovery: "Split the targets into smaller batches within the reported `max_targets` limit.",
+        },
+        ErrorCodeDoc {
+            code: "INVALID_TIME_WINDOW",
+            category: "INPUT",
+            description: "The `--from` timestamp is later than the `--to` timestamp.",
+            recovery: "Pass a `--from` timestamp earlier than or equal to `--to`.",
         },
     ]
 }

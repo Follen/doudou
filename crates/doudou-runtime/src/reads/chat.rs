@@ -590,6 +590,32 @@ pub fn filter_conversations(conversations: &[Value], kind: &str, inbox: &str) ->
         .collect()
 }
 
+/// Encode a conversation snapshot token combining `base_refreshed_at` with filter `(kind, inbox)`.
+///
+/// Unfiltered (`all`, `all`) snapshots keep the plain `refreshed_at` timestamp for backwards
+/// compatibility; filtered snapshots append `|kind=<kind>|inbox=<inbox>` so `conversations select`
+/// restores the exact same filtered ordering before resolving indices.
+pub fn encode_conversation_snapshot(base_refreshed_at: &str, kind: &str, inbox: &str) -> String {
+    if kind == "all" && inbox == "all" {
+        base_refreshed_at.to_owned()
+    } else {
+        format!("{base_refreshed_at}|kind={kind}|inbox={inbox}")
+    }
+}
+
+/// Parse a conversation snapshot token produced by [`encode_conversation_snapshot`] into
+/// `(base_refreshed_at, kind, inbox)`.
+pub fn parse_conversation_snapshot(token: &str) -> (&str, &str, &str) {
+    if let Some((base, rest)) = token.split_once("|kind=")
+        && let Some((kind, inbox)) = rest.split_once("|inbox=")
+        && matches!(kind, "all" | "direct" | "group")
+        && matches!(inbox, "all" | "established" | "request")
+    {
+        return (base, kind, inbox);
+    }
+    (token, "all", "all")
+}
+
 /// List conversations for `profile`, refreshing the session index if stale or forced.
 pub async fn list_conversations(
     session: &mut ChromeSession,
@@ -606,10 +632,18 @@ pub async fn list_conversations(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let filtered = filter_conversations(all, kind, inbox);
+    let base_refreshed_at = refreshed
+        .pointer("/index/refreshed_at")
+        .and_then(Value::as_str);
+    let snapshot_token = base_refreshed_at.map_or(Value::Null, |ts| {
+        json!(encode_conversation_snapshot(ts, kind, inbox))
+    });
     Ok(json!({
         "status": "ok",
         "source": refreshed.get("source").cloned().unwrap_or(Value::Null),
-        "refreshed_at": refreshed.pointer("/index/refreshed_at").cloned().unwrap_or(Value::Null),
+        "refreshed_at": snapshot_token,
+        "kind": kind,
+        "inbox": inbox,
         "count": filtered.len(),
         "conversations": filtered,
     }))
@@ -640,6 +674,21 @@ pub async fn collect_messages(
     max_pages: usize,
     download_images: bool,
 ) -> Result<Value> {
+    let lower_ms = from_time.map(parse_rfc3339_ms).transpose()?;
+    let upper_ms = to_time.map(parse_rfc3339_ms).transpose()?;
+    if let (Some(lower), Some(upper)) = (lower_ms, upper_ms)
+        && lower > upper
+    {
+        return Err(DoudouError::new(
+            "INVALID_TIME_WINDOW",
+            "The --from timestamp is later than --to; swap or correct the time range.",
+        )
+        .with_details(json!({
+            "from": from_time,
+            "to": to_time,
+        })));
+    }
+
     let refreshed = refresh_session_index(session, home, data_root, profile, false).await?;
     let conversations = refreshed
         .pointer("/index/conversations")
@@ -652,9 +701,6 @@ pub async fn collect_messages(
             "The current broker session has no IM request envelope.",
         )
     })?;
-
-    let lower_ms = from_time.map(parse_rfc3339_ms).transpose()?;
-    let upper_ms = to_time.map(parse_rfc3339_ms).transpose()?;
 
     let conv_id = value_as_non_empty_str(conversation.get("conversation_id")).ok_or_else(|| {
         DoudouError::new(

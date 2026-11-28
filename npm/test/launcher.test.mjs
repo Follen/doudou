@@ -499,3 +499,71 @@ test("ensureSkill installs into a pre-created empty directory but still rejects 
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("launcher supports -version flag and attempts Skill install on doctor while warning instead of failing on conflict", () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-r23-launcher-"));
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(packageRoot, "package.json"), "utf8"));
+    const homeDir = path.join(temp, "home");
+    const skillDir = path.join(temp, "skill-fresh");
+    const ver = spawnSync(
+      process.execPath,
+      [path.join(packageRoot, "npm", "bin", "doudou.mjs"), "--skill-dir", skillDir, "-version"],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(ver.status, 0, ver.stderr);
+    assert.equal(ver.stdout.trim(), `doudou ${pkg.version}`);
+    assert.equal(fs.existsSync(skillDir), false, "-version must not install Skill");
+
+    const binPath = cachedBinaryPath(homeDir, pkg.version, resolvePlatformSpec());
+    fs.mkdirSync(path.dirname(binPath), { recursive: true });
+    // Use the compiled workspace release binary if available; otherwise skip binary exec check.
+    const releaseBin = path.join(
+      packageRoot,
+      "target",
+      "release",
+      process.platform === "win32" ? "doudou.exe" : "doudou",
+    );
+    if (fs.existsSync(releaseBin)) {
+      fs.copyFileSync(releaseBin, binPath);
+      const docFresh = spawnSync(
+        process.execPath,
+        [path.join(packageRoot, "npm", "bin", "doudou.mjs"), "--skill-dir", skillDir, "doctor"],
+        {
+          encoding: "utf8",
+          env: { ...process.env, DOUDOU_HOME: homeDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(docFresh.status, 0, docFresh.stderr);
+      assert.ok(fs.existsSync(path.join(skillDir, "SKILL.md")), "doctor should install Skill");
+
+      const conflictSkill = path.join(temp, "skill-conflict");
+      fs.mkdirSync(conflictSkill, { recursive: true });
+      fs.writeFileSync(path.join(conflictSkill, "custom.txt"), "user file", "utf8");
+      const docConflict = spawnSync(
+        process.execPath,
+        [
+          path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+          "--skill-dir",
+          conflictSkill,
+          "doctor",
+        ],
+        {
+          encoding: "utf8",
+          env: { ...process.env, DOUDOU_HOME: homeDir },
+          windowsHide: true,
+        },
+      );
+      assert.equal(docConflict.status, 0, docConflict.stderr);
+      assert.match(docConflict.stderr, /"event":"warning"/);
+      assert.match(docConflict.stderr, /SKILL_INSTALL_FAILED/);
+    }
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

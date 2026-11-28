@@ -571,6 +571,26 @@ fn command_contract(path: &str) -> CommandContract {
                 "components",
             ],
         },
+        "update" => CommandContract {
+            semantics: "launcher",
+            broker_command: None,
+            two_phase_write: false,
+            error_codes: &["UPDATE_FAILED", "LAUNCHER_ARGUMENT_INVALID"],
+            keywords: &[
+                "update", "upgrade", "npm", "npx", "release", "version", "latest",
+            ],
+        },
+        "uninstall" => CommandContract {
+            semantics: "launcher",
+            broker_command: None,
+            two_phase_write: false,
+            error_codes: &[
+                "DOUDOU_UNINSTALL_FAILED",
+                "BROKER_STOP_FAILED",
+                "LAUNCHER_ARGUMENT_INVALID",
+            ],
+            keywords: &["uninstall", "remove", "cleanup", "npm", "skill", "binary"],
+        },
         "cli search" | "cli schema" => CommandContract {
             semantics: "meta",
             broker_command: None,
@@ -846,6 +866,98 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             description: "The `--from` timestamp is later than the `--to` timestamp.",
             recovery: "Pass a `--from` timestamp earlier than or equal to `--to`.",
         },
+        ErrorCodeDoc {
+            code: "LAUNCHER_ARGUMENT_INVALID",
+            category: "INPUT",
+            description: "An invalid or incomplete flag was passed to the npm/npx `doudou` launcher.",
+            recovery: "Run `doudou update --help` or `doudou uninstall --help` and supply valid flags.",
+        },
+        ErrorCodeDoc {
+            code: "UPDATE_FAILED",
+            category: "LAUNCHER",
+            description: "Checking for or installing a newer `@follenfang/doudou` npm release failed.",
+            recovery: "Check npm registry connectivity or run `npm install -g @follenfang/doudou@latest`.",
+        },
+        ErrorCodeDoc {
+            code: "DOUDOU_UNINSTALL_FAILED",
+            category: "LAUNCHER",
+            description: "Uninstalling managed Skill files, cached binaries, or the global npm package failed.",
+            recovery: "Stop any running Doudou brokers (`doudou broker stop-all`) and retry `doudou uninstall`.",
+        },
+        ErrorCodeDoc {
+            code: "BROKER_STOP_FAILED",
+            category: "LAUNCHER",
+            description: "One or more running Doudou brokers could not be stopped during uninstall, so cached binaries were preserved.",
+            recovery: "Stop running brokers with `doudou broker stop-all` or inspect `doudou doctor`, then re-run `doudou uninstall`.",
+        },
+    ]
+}
+
+fn launcher_command_schemas() -> Vec<CommandSchema> {
+    vec![
+        CommandSchema {
+            path: "update".to_owned(),
+            name: "update".to_owned(),
+            aliases: Vec::new(),
+            about: Some(
+                "Check for or install the latest @follenfang/doudou release (npm/npx launcher command; source-built Rust binaries update via `cargo install`)."
+                    .to_owned(),
+            ),
+            long_about: Some(
+                "Handled by the npm/npx `@follenfang/doudou` launcher. Queries npm for the latest release and upgrades a global npm installation + managed Skill in place while preserving AppData profiles and collected messages."
+                    .to_owned(),
+            ),
+            examples: Some("EXAMPLES:\n  doudou update --check\n  doudou update".to_owned()),
+            semantics: "launcher".to_owned(),
+            broker_command: None,
+            two_phase_write: false,
+            related_error_codes: vec![
+                "UPDATE_FAILED".to_owned(),
+                "LAUNCHER_ARGUMENT_INVALID".to_owned(),
+            ],
+            args: vec![ArgSchema {
+                id: "check".to_owned(),
+                long: Some("check".to_owned()),
+                short: None,
+                positional: false,
+                required: false,
+                takes_value: false,
+                multiple: false,
+                value_name: None,
+                default_values: Vec::new(),
+                possible_values: Vec::new(),
+                help: Some(
+                    "Check npm latest version without modifying the installed package or Skill."
+                        .to_owned(),
+                ),
+                long_help: None,
+            }],
+            subcommands: Vec::new(),
+        },
+        CommandSchema {
+            path: "uninstall".to_owned(),
+            name: "uninstall".to_owned(),
+            aliases: Vec::new(),
+            about: Some(
+                "Stop running brokers, remove managed Skill files and cached binaries, and uninstall global @follenfang/doudou (npm/npx launcher command; preserves AppData profiles/messages)."
+                    .to_owned(),
+            ),
+            long_about: Some(
+                "Handled by the npm/npx `@follenfang/doudou` launcher. Stops active brokers first, removes managed Skill files and cached binaries if no live broker remains, and removes the global npm package when installed globally."
+                    .to_owned(),
+            ),
+            examples: Some("EXAMPLE:\n  doudou uninstall".to_owned()),
+            semantics: "launcher".to_owned(),
+            broker_command: None,
+            two_phase_write: false,
+            related_error_codes: vec![
+                "DOUDOU_UNINSTALL_FAILED".to_owned(),
+                "BROKER_STOP_FAILED".to_owned(),
+                "LAUNCHER_ARGUMENT_INVALID".to_owned(),
+            ],
+            args: Vec::new(),
+            subcommands: Vec::new(),
+        },
     ]
 }
 
@@ -1013,11 +1125,12 @@ pub fn build_schema(command_path: &[String]) -> Result<Value> {
     });
 
     if command_path.is_empty() {
-        let commands: Vec<CommandSchema> = root
+        let mut commands: Vec<CommandSchema> = root
             .get_subcommands()
             .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
             .map(|sub| introspect_command(sub, &[], true))
             .collect();
+        commands.extend(launcher_command_schemas());
         return Ok(json!({
             "schema": CLI_SCHEMA_VERSION,
             "name": root.get_name(),
@@ -1032,7 +1145,25 @@ pub fn build_schema(command_path: &[String]) -> Result<Value> {
         }));
     }
 
-    let Some((resolved_path, target)) = find_subcommand(&root, command_path) else {
+    let normalized_tokens: Vec<String> = command_path
+        .iter()
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty() && t != "doudou")
+        .collect();
+    let schema = if let Some((resolved_path, target)) = find_subcommand(&root, command_path) {
+        let prefix = if resolved_path.len() > 1 {
+            &resolved_path[..resolved_path.len() - 1]
+        } else {
+            &[]
+        };
+        introspect_command(target, prefix, true)
+    } else if normalized_tokens.len() == 1
+        && let Some(launcher) = launcher_command_schemas()
+            .into_iter()
+            .find(|cmd| cmd.path == normalized_tokens[0])
+    {
+        launcher
+    } else {
         return Err(DoudouError::new(
             "UNKNOWN_COMMAND",
             format!(
@@ -1041,13 +1172,6 @@ pub fn build_schema(command_path: &[String]) -> Result<Value> {
             ),
         ));
     };
-
-    let prefix = if resolved_path.len() > 1 {
-        &resolved_path[..resolved_path.len() - 1]
-    } else {
-        &[]
-    };
-    let schema = introspect_command(target, prefix, true);
     let scoped_errors: Vec<&ErrorCodeDoc> = errors
         .iter()
         .filter(|doc| {
@@ -1239,6 +1363,7 @@ pub fn search_cli(query: &str, limit: usize) -> SearchResponse {
         let schema = introspect_command(sub, &[], true);
         flatten_leaf_commands(&schema, &mut leaves);
     }
+    leaves.extend(launcher_command_schemas());
 
     let mut matches: Vec<SearchMatch> = leaves
         .iter()

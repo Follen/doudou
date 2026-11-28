@@ -24,10 +24,25 @@ pub use introspect::{
     build_schema, error_code_catalog, format_search_text, search_cli,
 };
 
+fn handle_legacy_version_flag() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _bin = args.next();
+    if let (Some(first), None) = (args.next(), args.next())
+        && first == "-version"
+    {
+        let _ = writeln!(std::io::stdout(), "doudou {}", env!("CARGO_PKG_VERSION"));
+        return Some(0);
+    }
+    None
+}
+
 /// Execute the `doudou` CLI synchronously, avoiding Tokio multi-thread pool startup for
 /// `--version`, `--help`, `cli search`/`cli schema`, and single-flight CLI commands.
 pub fn run_sync() -> i32 {
     disable_std_handle_inheritance();
+    if let Some(code) = handle_legacy_version_flag() {
+        return code;
+    }
     let cli = Cli::parse();
     if let Commands::Cli { command } = &cli.command {
         return run_meta(command);
@@ -66,6 +81,9 @@ pub fn run_sync() -> i32 {
 /// Execute the `doudou` CLI from process arguments and return the POSIX/Windows exit code.
 pub async fn run() -> i32 {
     disable_std_handle_inheritance();
+    if let Some(code) = handle_legacy_version_flag() {
+        return code;
+    }
     let cli = Cli::parse();
     run_parsed(&cli).await
 }

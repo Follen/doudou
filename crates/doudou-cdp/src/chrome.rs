@@ -393,12 +393,57 @@ pub fn discover_chrome_with(
         })
 }
 
+/// Return `true` when `path` is a regular file that appears to be a runnable executable on this OS.
+pub fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Read as _;
+        let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+            return false;
+        };
+        let ext_lc = ext.to_ascii_lowercase();
+        if matches!(ext_lc.as_str(), "bat" | "cmd" | "com") {
+            return true;
+        }
+        if ext_lc != "exe" {
+            return false;
+        }
+        let Ok(mut file) = fs::File::open(path) else {
+            return false;
+        };
+        let mut magic = [0u8; 2];
+        file.read_exact(&mut magic).is_ok() && &magic == b"MZ"
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        true
+    }
+}
+
 fn validate_explicit_binary(path: &Path) -> Result<ChromeBinary> {
     if !path.is_file() {
         return Err(DoudouError::new(
             "CHROME_NOT_FOUND",
             format!(
                 "Configured Chrome binary does not exist: {}",
+                path.display()
+            ),
+        )
+        .with_details(json!({ "path": path.display().to_string() })));
+    }
+    if !is_executable_file(path) {
+        return Err(DoudouError::new(
+            "CHROME_LAUNCH_FAILED",
+            format!(
+                "Configured Chrome binary is not a runnable executable: {}",
                 path.display()
             ),
         )
@@ -432,7 +477,7 @@ fn collect_chrome_candidates(
     let mut seen = Vec::new();
     let mut found = Vec::new();
     for (path, source) in raw_candidates {
-        if !path.is_file() {
+        if !is_executable_file(&path) {
             continue;
         }
         let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
@@ -1217,13 +1262,26 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.ex
     fn discover_chrome_with_prioritizes_env_override_and_rejects_missing_file() {
         let dir = TempDir::new().expect("tempdir");
         let fake_bin = dir.path().join("chrome.exe");
-        fs::write(&fake_bin, b"not-a-real-pe").expect("write stub");
+        fs::write(&fake_bin, b"MZnot-a-real-pe").expect("write stub");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut perms = fs::metadata(&fake_bin).expect("meta").permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_bin, perms).expect("chmod");
+        }
 
         let found = discover_chrome_with(Some(&fake_bin.to_string_lossy()), &[])
             .expect("explicit binary should resolve");
         assert_eq!(found.path, fake_bin);
         assert_eq!(found.brand, BrowserBrand::Chrome);
         assert_eq!(found.source, DiscoverySource::Explicit);
+
+        let readme = dir.path().join("README.md");
+        fs::write(&readme, b"# not chrome\n").expect("write readme");
+        let non_exec_err = discover_chrome_with(Some(&readme.to_string_lossy()), &[])
+            .expect_err("non-executable file must be rejected");
+        assert_eq!(non_exec_err.code, "CHROME_LAUNCH_FAILED");
 
         let missing = dir.path().join("does-not-exist.exe");
         let err = discover_chrome_with(Some(&missing.to_string_lossy()), &[])

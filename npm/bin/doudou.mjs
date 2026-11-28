@@ -142,19 +142,29 @@ async function main() {
   if (
     commandArgs.length === 1 &&
     !missingPathOption &&
-    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
+    new Set(["--version", "-version", "-V", "-v"]).has(commandArgs[0])
   ) {
     process.stdout.write(`doudou ${packageVersion}\n`);
     return 0;
   }
 
-  // Let `doctor` run even when DOUDOU_HOME or the Skill directory is read-only so users
-  // can still diagnose permission or storage issues using an already-cached binary.
-  if (command !== "doctor") {
-    try {
-      await ensureSkill({ packageRoot, target });
-      recordManagedSkill(target, doudouHome);
-    } catch (error) {
+  // Ensure the managed Agent Skill is installed even on first-run `npx ... doctor`.
+  // If Skill installation fails during `doctor` (e.g. read-only or unmanaged directory),
+  // emit a structured warning to stderr and continue running diagnostics.
+  try {
+    await ensureSkill({ packageRoot, target });
+    recordManagedSkill(target, doudouHome);
+  } catch (error) {
+    if (command === "doctor") {
+      process.stderr.write(
+        `${JSON.stringify({
+          event: "warning",
+          code: "SKILL_INSTALL_FAILED",
+          message: error.message,
+          details: { target },
+        })}\n`,
+      );
+    } else {
       emitError("SKILL_INSTALL_FAILED", error.message, { target });
       return 1;
     }

@@ -118,76 +118,52 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
     };
 
     let discovered_all = discover_all_chromes();
-    let primary_chrome = match &options.chrome_binary {
-        Some(bin) if bin.is_file() => {
-            let version = doudou_cdp::probe_chrome_version(bin);
-            Ok(json!({
-                "available": true,
-                "path": bin.display().to_string(),
-                "brand": doudou_cdp::infer_brand(bin),
-                "version": version,
-                "source": "explicit",
-            }))
-        }
-        Some(bin) => Err(DoudouError::new(
-            "CHROME_NOT_FOUND",
-            format!("Configured Chrome binary does not exist: {}", bin.display()),
-        )),
-        None => {
-            let env_bin = std::env::var(doudou_cdp::CHROME_BIN_ENV).ok();
-            let env_override_missing = env_bin
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_some_and(|raw| !Path::new(raw).is_file());
-            if env_override_missing {
-                discover_chrome().map(|bin| {
-                    json!({
-                        "available": true,
-                        "path": bin.path.display().to_string(),
-                        "brand": bin.brand,
-                        "version": bin.version,
-                        "source": bin.source,
-                    })
-                })
-            } else if let Some(bin) = discovered_all.first() {
-                Ok(json!({
-                    "available": true,
-                    "path": bin.path.display().to_string(),
-                    "brand": bin.brand,
-                    "version": bin.version,
-                    "source": bin.source,
-                }))
-            } else {
-                discover_chrome().map(|bin| {
-                    json!({
-                        "available": true,
-                        "path": bin.path.display().to_string(),
-                        "brand": bin.brand,
-                        "version": bin.version,
-                        "source": bin.source,
-                    })
-                })
-            }
-        }
-    };
-
-    let (chrome_ok, chrome_report) = match primary_chrome {
-        Ok(val) => (true, val),
-        Err(err) => (
-            false,
-            json!({
-                "available": false,
-                "error_code": err.code,
-                "message": err.message,
-            }),
-        ),
+    let env_bin = std::env::var(doudou_cdp::CHROME_BIN_ENV).ok();
+    let has_env_override = env_bin
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    let primary_chrome_bin = match &options.chrome_binary {
+        Some(bin) => doudou_cdp::discover_chrome_with(Some(&bin.to_string_lossy()), &[]),
+        None if has_env_override => discover_chrome(),
+        None => discovered_all
+            .first()
+            .cloned()
+            .map_or_else(discover_chrome, Ok),
     };
 
     let launch_probe = if options.launch_probe {
         Some(run_launch_probe(options.chrome_binary.as_deref()).await)
     } else {
         None
+    };
+    let launch_verified = launch_probe
+        .as_ref()
+        .and_then(|p| p.get("ok"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let (chrome_ok, chrome_report) = match primary_chrome_bin {
+        Ok(bin) => (
+            true,
+            json!({
+                "available": true,
+                "launch_verified": launch_verified,
+                "path": bin.path.display().to_string(),
+                "brand": bin.brand,
+                "version": bin.version,
+                "source": bin.source,
+            }),
+        ),
+        Err(err) => (
+            false,
+            json!({
+                "available": false,
+                "launch_verified": false,
+                "error_code": err.code,
+                "message": err.message,
+            }),
+        ),
     };
 
     let (profiles_ok, profiles, profiles_error) =

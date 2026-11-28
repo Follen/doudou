@@ -1417,5 +1417,20 @@ mod tests {
             paths.contains(&"session login"),
             "expected session login in AUTH_LOGIN_TIMEOUT search results, got {paths:?}"
         );
+
+        let uninstall_search = crate::introspect::search_cli("uninstall", 10);
+        assert!(
+            uninstall_search
+                .matches
+                .iter()
+                .any(|m| m.path == "uninstall"),
+            "cli search uninstall must find launcher uninstall command"
+        );
+        let update_schema = crate::introspect::build_schema(&["update".to_owned()])
+            .expect("cli schema update must succeed");
+        assert_eq!(update_schema["target_command"], "update");
+        let uninstall_schema = crate::introspect::build_schema(&["uninstall".to_owned()])
+            .expect("cli schema uninstall must succeed");
+        assert_eq!(uninstall_schema["target_command"], "uninstall");
     }
 }

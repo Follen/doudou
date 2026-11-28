@@ -864,10 +864,26 @@ async fn handle_send_batch(home: &Path, data_root: &Path, args: &SendBatchArgs) 
     let client = build_broker_client(home, data_root, &args.profile, false)?;
     if args.confirm {
         let plan_id = require_plan_id(args.plan_id.as_deref())?;
+        let mut params = json!({ "plan_id": plan_id });
+        if let Ok(plan) = doudou_storage::load_plan(
+            home,
+            data_root,
+            &args.profile,
+            plan_id,
+            Some("chat.send.batch"),
+        ) && let Some(obj) = params.as_object_mut()
+        {
+            if let Some(tasks) = plan.payload.get("tasks").and_then(Value::as_array) {
+                obj.insert("task_count".to_owned(), json!(tasks.len()));
+            }
+            if let Some(interval) = plan.payload.get("interval_seconds").and_then(Value::as_f64) {
+                obj.insert("interval_seconds".to_owned(), json!(interval));
+            }
+        }
         let resp = client
             .request_async(
                 "chat.send.batch.execute",
-                json!({ "plan_id": plan_id }),
+                params,
                 CommandSemantics::Write,
                 None,
                 true,

@@ -88,6 +88,34 @@ impl BrokerClient {
         })
     }
 
+    /// Construct a client directly from an already-encoded stored `profile_id` (such as from
+    /// `<home>/brokers/*.json`) without re-encoding special characters like spaces or `~`.
+    pub fn from_stored_profile_id(home: &Path, data_root: &Path, profile_id: &str) -> Result<Self> {
+        let home = absolutize_path(home);
+        let data_root = absolutize_path(data_root);
+        let paths = doudou_core::stored_profile_paths(&home, &data_root, profile_id)?;
+        let profile_name = read_json(&paths.metadata, true)
+            .ok()
+            .flatten()
+            .and_then(|meta| {
+                meta.get("profile_name")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| profile_id.to_owned());
+        Ok(Self {
+            home,
+            data_root,
+            profile_name,
+            paths,
+            start_timeout: Duration::from_secs(90),
+            fake_browser: false,
+            launcher: None,
+            last_process_identity: Mutex::new(None),
+            launcher_process_identity: Mutex::new(None),
+        })
+    }
+
     /// Override the maximum time spent waiting for a newly spawned broker to publish its descriptor.
     #[must_use]
     pub fn with_start_timeout(mut self, timeout: Duration) -> Self {
@@ -308,9 +336,7 @@ impl BrokerClient {
                 let tail = read_tail_lossy(&self.paths.broker_stderr, 4000);
                 return Err(DoudouError::new(
                     "BROKER_START_FAILED",
-                    format!(
-                        "The Profile broker exited before becoming ready (status: {status})."
-                    ),
+                    format!("The Profile broker exited before becoming ready (status: {status})."),
                 )
                 .with_details(json!({
                     "exit_code": status.code(),
@@ -651,7 +677,7 @@ mod tests {
         let content = "中文错误日志".repeat(350);
         fs::write(&path, &content).expect("write stderr log");
         let tail = read_tail_lossy(&path, 4000);
-        assert!(!tail.is_empty());
+        assert_ne!(tail, "");
         assert!(tail.len() <= 4000);
         assert!(tail.ends_with("中文错误日志"));
     }

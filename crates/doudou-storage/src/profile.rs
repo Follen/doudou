@@ -162,6 +162,9 @@ pub fn update_profile(
 }
 
 /// Delete a validated profile directory and optionally its project-local message directory.
+///
+/// Removes `paths.message` before `paths.profile` when `--with-messages` is requested so that
+/// transient Windows file-lock errors on collected media remain cleanly retryable.
 pub fn delete_profile(
     home: &Path,
     data_root: &Path,
@@ -169,17 +172,6 @@ pub fn delete_profile(
     scope: DeleteScope,
 ) -> Result<Value> {
     let (_metadata, paths) = load_profile(home, data_root, profile_name)?;
-    if paths.profile.exists() {
-        fs::remove_dir_all(&paths.profile).map_err(|err| {
-            DoudouError::new(
-                "IO_ERROR",
-                format!(
-                    "Failed deleting profile directory {}: {err}",
-                    paths.profile.display()
-                ),
-            )
-        })?;
-    }
     let deleted_message_dir = if scope == DeleteScope::ProfileAndMessages && paths.message.exists()
     {
         fs::remove_dir_all(&paths.message).map_err(|err| {
@@ -195,6 +187,17 @@ pub fn delete_profile(
     } else {
         false
     };
+    if paths.profile.exists() {
+        fs::remove_dir_all(&paths.profile).map_err(|err| {
+            DoudouError::new(
+                "IO_ERROR",
+                format!(
+                    "Failed deleting profile directory {}: {err}",
+                    paths.profile.display()
+                ),
+            )
+        })?;
+    }
     Ok(json!({
         "profile_id": paths.profile_id,
         "deleted_profile_dir": true,

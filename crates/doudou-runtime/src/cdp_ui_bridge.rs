@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+#[cfg(test)]
+use doudou_cdp::CapturedNetworkExchange;
 use doudou_cdp::{
-    AuthPolicy, CapturedNetworkExchange, CdpPage, CdpPageOps, ChromeSession, EvalWorld,
-    KeyEventSpec, KeyModifiers, LoadWait, MouseButton as CdpMouseButton, NetworkCaptureBuffer,
+    AuthPolicy, CdpPage, CdpPageOps, ChromeSession, EvalWorld, KeyEventSpec, KeyModifiers,
+    LoadWait, MouseButton as CdpMouseButton, NetworkCaptureBuffer,
 };
 use doudou_core::{DoudouError, Result};
 use doudou_ui::{

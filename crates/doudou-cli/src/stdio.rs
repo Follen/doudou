@@ -45,7 +45,10 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
         | Commands::PageDoctor(_)
         | Commands::Cli { .. } => true,
         Commands::Profile { command } => {
-            matches!(command, ProfileCommand::List | ProfileCommand::Status { .. })
+            matches!(
+                command,
+                ProfileCommand::List | ProfileCommand::Status { .. }
+            )
         }
         Commands::Broker { command } => matches!(
             command,
@@ -63,7 +66,7 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
     }
 }
 
-fn error_response(id: Value, command: Option<&str>, err: &DoudouError) -> Value {
+fn error_response(id: &Value, command: Option<&str>, err: &DoudouError) -> Value {
     let mut error_obj = json!({
         "code": err.code,
         "message": err.message,
@@ -100,7 +103,7 @@ pub async fn execute_stdio_request(
         Err(err) => {
             let mut doudou_err = DoudouError::new("INVALID_ARGUMENTS", err.to_string());
             doudou_err.exit_code = 2;
-            return error_response(id, None, &doudou_err);
+            return error_response(&id, None, &doudou_err);
         }
     };
 
@@ -112,7 +115,7 @@ pub async fn execute_stdio_request(
                 "Command `{cmd_name}` is not permitted in persistent `doudou stdio` mode; invoke write or lifecycle commands directly."
             ),
         );
-        return error_response(id, Some(cmd_name), &err);
+        return error_response(&id, Some(cmd_name), &err);
     }
 
     if let Commands::Cli { command } = &parsed.command {
@@ -132,7 +135,7 @@ pub async fn execute_stdio_request(
                             "JSON_SERIALIZE_ERROR",
                             format!("Failed serializing search output: {err}"),
                         );
-                        error_response(id, Some(cmd_name), &doudou_err)
+                        error_response(&id, Some(cmd_name), &doudou_err)
                     }
                 }
             }
@@ -144,7 +147,7 @@ pub async fn execute_stdio_request(
                     "exit_code": 0,
                     "result": result,
                 }),
-                Err(err) => error_response(id, Some(cmd_name), &err),
+                Err(err) => error_response(&id, Some(cmd_name), &err),
             },
         };
     }
@@ -173,7 +176,7 @@ pub async fn execute_stdio_request(
                 "result": result,
             })
         }
-        Err(err) => error_response(id, Some(cmd_name), &err),
+        Err(err) => error_response(&id, Some(cmd_name), &err),
     }
 }
 
@@ -196,7 +199,7 @@ pub async fn run_stdio_session(
             Err(err) => {
                 let doudou_err =
                     DoudouError::new("IO_ERROR", format!("Failed reading stdio request: {err}"));
-                let resp = error_response(Value::Null, None, &doudou_err);
+                let resp = error_response(&Value::Null, None, &doudou_err);
                 if let Ok(encoded) = serde_json::to_string(&resp) {
                     let _ = writeln!(writer, "{encoded}");
                     let _ = writer.flush();
@@ -218,7 +221,7 @@ pub async fn run_stdio_session(
                     format!("Failed parsing stdio NDJSON request: {err}"),
                 );
                 doudou_err.exit_code = 2;
-                error_response(Value::Null, None, &doudou_err)
+                error_response(&Value::Null, None, &doudou_err)
             }
         };
 
@@ -229,7 +232,7 @@ pub async fn run_stdio_session(
                     "JSON_SERIALIZE_ERROR",
                     format!("Failed serializing stdio response: {err}"),
                 );
-                serde_json::to_string(&error_response(Value::Null, None, &doudou_err))
+                serde_json::to_string(&error_response(&Value::Null, None, &doudou_err))
                     .unwrap_or_else(|_| {
                         r#"{"id":null,"ok":false,"exit_code":1,"error":{"code":"JSON_SERIALIZE_ERROR","message":"serialization failed"}}"#
                             .to_owned()
@@ -295,11 +298,7 @@ mod tests {
         let schema_resp = execute_stdio_request(
             StdioRequest {
                 id: json!(3),
-                args: vec![
-                    "cli".to_owned(),
-                    "search".to_owned(),
-                    "stdio".to_owned(),
-                ],
+                args: vec!["cli".to_owned(), "search".to_owned(), "stdio".to_owned()],
                 home: None,
                 data_root: None,
             },

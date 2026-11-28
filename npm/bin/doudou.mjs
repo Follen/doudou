@@ -38,8 +38,20 @@ async function main() {
   const target = resolveSkillDirectory({ explicit: options.skillDirectory });
   const doudouHome = resolveDoudouHome({ explicit: options.homeDirectory });
   const command = firstCommand(options.forwarded);
+  const nonHomeArgs = [];
+  for (let i = 0; i < options.forwarded.length; i += 1) {
+    const arg = options.forwarded[i];
+    if (arg === "--home" && options.forwarded[i + 1] && !options.forwarded[i + 1].startsWith("--")) {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--home=") && arg.length > "--home=".length) {
+      continue;
+    }
+    nonHomeArgs.push(arg);
+  }
 
-  if (options.forwarded.length === 1 && command === "uninstall") {
+  if (nonHomeArgs.length === 1 && command === "uninstall") {
     try {
       let cachedBin;
       try {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use doudou_core::{
     DoudouError, ProfilePaths, Result, absolutize_path, atomic_write_json, broker_registry_root,
-    profile_paths, read_json, sha256_str,
+    profile_paths, read_json, sha256_str, stored_profile_paths,
 };
 use serde_json::{Value, json};
 
@@ -190,9 +190,13 @@ pub async fn broker_status(home: &Path, data_root: &Path, profile_name: &str) ->
     }
 }
 
-/// Gracefully stop a running broker for `(data_root, profile_name)` via its `shutdown` control RPC.
-pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
-    let paths = profile_paths(home, data_root, profile_name)?;
+/// Gracefully shut down a running profile broker via its already-resolved [`ProfilePaths`].
+async fn stop_broker_with_paths(
+    home: &Path,
+    data_root: &Path,
+    paths: ProfilePaths,
+    client: BrokerClient,
+) -> Result<Value> {
     let descriptor = read_json(&paths.broker_descriptor, true)?;
     let Some(desc_val) = descriptor else {
         return Ok(json!({
@@ -213,7 +217,6 @@ pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> R
         }));
     }
 
-    let client = BrokerClient::new(home, data_root, profile_name)?;
     let _ = client
         .request_async(
             "shutdown",
@@ -233,6 +236,13 @@ pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> R
     }))
 }
 
+/// Gracefully shut down a running profile broker, cleaning stale runtime files if dead.
+pub async fn stop_broker(home: &Path, data_root: &Path, profile_name: &str) -> Result<Value> {
+    let paths = profile_paths(home, data_root, profile_name)?;
+    let client = BrokerClient::from_stored_profile_id(home, data_root, &paths.profile_id)?;
+    stop_broker_with_paths(home, data_root, paths, client).await
+}
+
 /// Gracefully stop every live broker registered under `<home>/brokers/`.
 pub async fn stop_all_brokers(home: &Path) -> Result<Value> {
     let brokers = list_brokers(home)?;
@@ -244,11 +254,21 @@ pub async fn stop_all_brokers(home: &Path) -> Result<Value> {
         let Some(data_root) = entry.get("data_root").and_then(Value::as_str) else {
             continue;
         };
-        let outcome = stop_broker(home, Path::new(data_root), profile_id).await?;
+        let root_path = Path::new(data_root);
+        let paths = stored_profile_paths(home, root_path, profile_id)?;
+        let client = BrokerClient::from_stored_profile_id(home, root_path, profile_id)?;
+        let outcome = stop_broker_with_paths(home, root_path, paths, client).await?;
         results.push(outcome);
     }
+    let stopped_count = results
+        .iter()
+        .filter(|r| {
+            r.get("stopped").and_then(Value::as_bool) == Some(true)
+                && r.get("was_running").and_then(Value::as_bool) == Some(true)
+        })
+        .count();
     Ok(json!({
-        "stopped_count": results.len(),
+        "stopped_count": stopped_count,
         "results": results,
     }))
 }

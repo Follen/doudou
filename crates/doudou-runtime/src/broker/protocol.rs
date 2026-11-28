@@ -165,6 +165,24 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
         "page.doctor" => 180.0,
         "videos.collect" => 600.0,
         "video.collect" => 900.0,
+        "chat.send.batch.execute" => {
+            let tasks = params
+                .get("task_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let interval = params
+                .get("interval_seconds")
+                .and_then(Value::as_f64)
+                .unwrap_or(5.0)
+                .max(5.0);
+            if tasks > 0 {
+                let budget =
+                    (tasks as f64) * 30.0 + (tasks.saturating_sub(1) as f64) * interval + 60.0;
+                budget.clamp(DEFAULT_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS)
+            } else {
+                600.0
+            }
+        }
         "login.wait" | "protocol.capture" | "session.auth.wait" => {
             let requested = params
                 .get("timeout_seconds")
@@ -260,6 +278,18 @@ mod tests {
             (command_timeout_seconds("messages.collect", &json!({})) - 90.0).abs() < f64::EPSILON
         );
         assert!((command_timeout_seconds("page.doctor", &json!({})) - 180.0).abs() < f64::EPSILON);
+        assert!(
+            (command_timeout_seconds("chat.send.batch.execute", &json!({})) - 600.0).abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (command_timeout_seconds(
+                "chat.send.batch.execute",
+                &json!({ "task_count": 20, "interval_seconds": 5.0 })
+            ) - 755.0)
+                .abs()
+                < f64::EPSILON
+        );
     }
 
     #[tokio::test]

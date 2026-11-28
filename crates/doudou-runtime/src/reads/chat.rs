@@ -800,12 +800,22 @@ pub async fn collect_messages(
             "has_more": has_more,
         }));
 
-        if !has_more
-            || next_cursor == anchor
-            || (lower_ms.is_some() && oldest.is_some_and(|old| old < lower_ms.unwrap_or(0)))
-        {
+        let reached_lower_bound =
+            lower_ms.is_some() && oldest.is_some_and(|old| old < lower_ms.unwrap_or(0));
+        if !has_more || reached_lower_bound {
             reached_end = true;
             break;
+        }
+        if next_cursor == anchor {
+            return Err(DoudouError::new(
+                "MESSAGE_CURSOR_STALLED",
+                "Douyin returned a repeated message pagination cursor while reporting more history.",
+            )
+            .with_details(json!({
+                "page": page_number,
+                "cursor": next_cursor.to_string(),
+                "collected_messages": messages_by_id.len(),
+            })));
         }
         anchor = next_cursor;
     }

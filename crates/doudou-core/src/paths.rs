@@ -340,10 +340,11 @@ pub fn assert_supported_identity_records(
     }
 
     let cache_path = paths.identities.join(IDENTITY_SCAN_CACHE_FILENAME);
-    let mut validated: std::collections::HashMap<String, [u64; 3]> = fs::read_to_string(&cache_path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let mut validated: std::collections::HashMap<String, [u64; 3]> =
+        fs::read_to_string(&cache_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
     let mut cache_dirty = false;
 
     let mut stack = vec![message_root.clone()];

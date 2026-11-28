@@ -84,8 +84,8 @@ async function main() {
   }
 
   if (
-    options.forwarded.length === 1 &&
-    new Set(["--version", "-V", "-v"]).has(options.forwarded[0])
+    commandArgs.length === 1 &&
+    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
   ) {
     process.stdout.write(`doudou ${packageVersion}\n`);
     return 0;

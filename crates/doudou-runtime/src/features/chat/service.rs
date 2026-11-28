@@ -327,6 +327,16 @@ pub fn plan_send_for_conversation(
     });
 
     if let Some(image_raw) = image {
+        if params
+            .get("reply")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Err(DoudouError::new(
+                "IMAGE_REPLY_UNSUPPORTED",
+                "Replying with an image is not supported; send a text reply or send the image without --reply.",
+            ));
+        }
         let source = absolutize_path(&expand_tilde(Path::new(image_raw)));
         if !source.is_file() {
             return Err(

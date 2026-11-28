@@ -483,7 +483,9 @@ pub fn merge_messages_with_existing(
                     continue;
                 }
                 if key == "images" {
-                    merged.insert(key.clone(), value.clone());
+                    if !is_empty_value(Some(value)) || is_empty_value(merged.get(key)) {
+                        merged.insert(key.clone(), value.clone());
+                    }
                     continue;
                 }
                 let next = merge_value(merged.get(key), value, &identity, key, &mut tracker);

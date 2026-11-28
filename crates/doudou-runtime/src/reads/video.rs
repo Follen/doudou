@@ -634,24 +634,33 @@ pub async fn collect_user_videos(
     }))
 }
 
-async fn collect_reply_thread(
+#[allow(clippy::too_many_arguments)]
+async fn collect_reply_thread<F>(
     session: &mut ChromeSession,
     reply_template: &str,
     aweme_id: &str,
     root_cid: &str,
     reported_reply_count: u64,
+    initial_cursor: &str,
+    completed_pages: usize,
     max_pages: usize,
-) -> Result<(Vec<Value>, Vec<Value>)> {
-    let mut cursor = "0".to_owned();
-    let mut pages = Vec::new();
-    let mut comments = Vec::new();
+    mut on_page: F,
+) -> Result<()>
+where
+    F: FnMut(&str, usize, Value, Vec<Value>) -> Result<()>,
+{
+    let mut cursor = if initial_cursor.is_empty() {
+        "0".to_owned()
+    } else {
+        initial_cursor.to_owned()
+    };
     let pacing = if session.mode() == doudou_cdp::SessionMode::Fake {
         Duration::from_millis(1)
     } else {
         Duration::from_secs(3)
     };
 
-    for page_number in 1..=max_pages {
+    for page_number in (completed_pages + 1)..=max_pages {
         tokio::time::sleep(pacing).await;
         let url = reply_url(
             reply_template,
@@ -706,27 +715,33 @@ async fn collect_reply_thread(
         let next_cursor_val = contract_value(&value, "comment_cursor").cloned();
         let next_cursor = value_as_string(next_cursor_val.as_ref());
         let has_more = value_as_bool(contract_value(&value, "has_more"));
-        for raw in batch {
-            comments.push(normalize_comment(raw, aweme_id));
-        }
-        pages.push(json!({
+        let page_comments: Vec<Value> = batch
+            .iter()
+            .map(|raw| normalize_comment(raw, aweme_id))
+            .collect();
+        let page_record = json!({
+            "kind": "reply",
+            "root_cid": root_cid,
             "page": page_number,
             "cursor_in": cursor,
             "cursor_out": next_cursor_val,
             "received": batch.len(),
             "has_more": has_more,
-        }));
+        });
 
         if !has_more {
-            return Ok((pages, comments));
+            on_page("", page_number, page_record, page_comments)?;
+            return Ok(());
         }
         if next_cursor == cursor {
+            on_page(&cursor, page_number, page_record, page_comments)?;
             return Err(DoudouError::new(
                 "COMMENT_CURSOR_STALLED",
                 "Reply comment cursor did not advance.",
             )
             .with_details(json!({ "root_cid": root_cid })));
         }
+        on_page(&next_cursor, page_number, page_record, page_comments)?;
         cursor = next_cursor;
     }
 
@@ -950,6 +965,24 @@ pub async fn collect_video(
                 .collect()
         })
         .unwrap_or_default();
+    let mut reply_cursors: BTreeMap<String, String> = checkpoint
+        .get("reply_cursors")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut reply_completed_pages: BTreeMap<String, usize> = checkpoint
+        .get("reply_completed_pages")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0) as usize))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut completed_root_pages = checkpoint
         .get("completed_root_pages")
         .and_then(Value::as_u64)
@@ -971,6 +1004,8 @@ pub async fn collect_video(
                    completed_reply_root_ids: &BTreeSet<String>,
                    next_reply_root_id: Option<&str>,
                    embedded_reply_counts: &BTreeMap<String, usize>,
+                   reply_cursors: &BTreeMap<String, String>,
+                   reply_completed_pages: &BTreeMap<String, usize>,
                    pages: &[Value],
                    error: Option<&DoudouError>,
                    records: &[Value]|
@@ -991,6 +1026,11 @@ pub async fn collect_video(
         record.insert(
             "embedded_reply_counts".to_owned(),
             json!(embedded_reply_counts),
+        );
+        record.insert("reply_cursors".to_owned(), json!(reply_cursors));
+        record.insert(
+            "reply_completed_pages".to_owned(),
+            json!(reply_completed_pages),
         );
         record.insert("pages".to_owned(), Value::Array(pages.to_vec()));
         if let Some(err) = error {
@@ -1071,6 +1111,8 @@ pub async fn collect_video(
                     &completed_reply_root_ids,
                     None,
                     &embedded_reply_counts,
+                    &reply_cursors,
+                    &reply_completed_pages,
                     &pages,
                     None,
                     &comments,
@@ -1148,38 +1190,61 @@ pub async fn collect_video(
         };
 
         for (root_cid, reported) in &reply_targets {
-            let (reply_pages, reply_comments) = match collect_reply_thread(
+            let start_cursor = reply_cursors
+                .get(root_cid)
+                .cloned()
+                .unwrap_or_else(|| "0".to_owned());
+            let start_pages = reply_completed_pages.get(root_cid).copied().unwrap_or(0);
+            let reply_outcome = collect_reply_thread(
                 session,
                 &reply_template,
                 aweme_id,
                 root_cid,
                 *reported,
+                &start_cursor,
+                start_pages,
                 max_pages,
+                |next_reply_cursor, page_number, page_record, page_comments| {
+                    comments.extend(page_comments);
+                    pages.push(page_record);
+                    if next_reply_cursor.is_empty() {
+                        reply_cursors.remove(root_cid);
+                        reply_completed_pages.remove(root_cid);
+                    } else {
+                        reply_cursors.insert(root_cid.clone(), next_reply_cursor.to_owned());
+                        reply_completed_pages.insert(root_cid.clone(), page_number);
+                    }
+                    persist(
+                        "running",
+                        &cursor,
+                        root_complete,
+                        completed_root_pages,
+                        &completed_reply_root_ids,
+                        Some(root_cid.as_str()),
+                        &embedded_reply_counts,
+                        &reply_cursors,
+                        &reply_completed_pages,
+                        &pages,
+                        None,
+                        &comments,
+                    )
+                },
             )
-            .await
-            {
-                Ok(res) => res,
-                Err(mut err) => {
-                    let mut details = err
-                        .details
-                        .as_ref()
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    details.insert("root_cid".to_owned(), json!(root_cid));
-                    err.details = Some(Value::Object(details));
-                    return Err(err);
-                }
-            };
-            comments.extend(reply_comments);
-            for mut rp in reply_pages {
-                if let Some(obj) = rp.as_object_mut() {
-                    obj.insert("kind".to_owned(), json!("reply"));
-                    obj.insert("root_cid".to_owned(), json!(root_cid));
-                }
-                pages.push(rp);
+            .await;
+            if let Err(mut err) = reply_outcome {
+                let mut details = err
+                    .details
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                details.insert("root_cid".to_owned(), json!(root_cid));
+                err.details = Some(Value::Object(details));
+                return Err(err);
             }
             completed_reply_root_ids.insert(root_cid.clone());
+            reply_cursors.remove(root_cid);
+            reply_completed_pages.remove(root_cid);
             let next_pending = reply_targets
                 .iter()
                 .find(|(cid, _)| !completed_reply_root_ids.contains(cid))
@@ -1192,6 +1257,8 @@ pub async fn collect_video(
                 &completed_reply_root_ids,
                 next_pending,
                 &embedded_reply_counts,
+                &reply_cursors,
+                &reply_completed_pages,
                 &pages,
                 None,
                 &comments,
@@ -1210,6 +1277,8 @@ pub async fn collect_video(
             &completed_reply_root_ids,
             None,
             &embedded_reply_counts,
+            &reply_cursors,
+            &reply_completed_pages,
             &pages,
             Some(&err),
             &comments,
@@ -1265,6 +1334,8 @@ pub async fn collect_video(
         &completed_reply_root_ids,
         None,
         &embedded_reply_counts,
+        &reply_cursors,
+        &reply_completed_pages,
         &pages,
         None,
         &enriched_current,

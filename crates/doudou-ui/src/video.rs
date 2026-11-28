@@ -144,7 +144,12 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
     }
     let editor = composer.insert_text(planned_text).await?;
     let actual_text = composer.composed_text(&editor).await?;
-    if actual_text != planned_text && strip_sentinels(&actual_text) != planned_text {
+    let planned_norm = planned_text.replace("\r\n", "\n");
+    let stripped = strip_sentinels(&actual_text);
+    let matches_plan = actual_text == planned_text
+        || stripped == planned_norm
+        || stripped == planned_norm.trim_end_matches('\n');
+    if !matches_plan {
         return Err(DoudouError::new(
             "COMPOSER_PLAN_MISMATCH",
             "The comment editor does not match the confirmed plan.",

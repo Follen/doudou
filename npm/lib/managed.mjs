@@ -140,12 +140,49 @@ function inspectManagedSkill(target) {
   try {
     const stamp = JSON.parse(fs.readFileSync(path.join(resolved, INSTALL_STAMP), "utf8"));
     if (stamp?.schema === INSTALL_STAMP_SCHEMA && stamp?.package_name === PACKAGE_NAME) {
-      return { target: resolved, status: "managed" };
+      return { target: resolved, status: "managed", stamp };
     }
   } catch {
     // Not a managed directory.
   }
   return { target: resolved, status: "preserved_unmanaged" };
+}
+
+function removeManagedSkillFiles(targetDir, stamp) {
+  const managedFiles = Array.isArray(stamp?.managed_files)
+    ? stamp.managed_files
+    : stamp?.file_stats && typeof stamp.file_stats === "object"
+      ? Object.keys(stamp.file_stats)
+      : ["SKILL.md", "agents/openai.yaml"];
+  const resolvedRoot = path.resolve(targetDir);
+  for (const rel of managedFiles) {
+    const abs = path.resolve(resolvedRoot, ...rel.split("/"));
+    if (!abs.startsWith(`${resolvedRoot}${path.sep}`)) continue;
+    fs.rmSync(abs, { force: true });
+    let parent = path.dirname(abs);
+    while (parent !== resolvedRoot && parent.startsWith(`${resolvedRoot}${path.sep}`)) {
+      try {
+        if (fs.readdirSync(parent).length === 0) {
+          fs.rmdirSync(parent);
+        } else {
+          break;
+        }
+      } catch {
+        break;
+      }
+      parent = path.dirname(parent);
+    }
+  }
+  fs.rmSync(path.join(resolvedRoot, INSTALL_STAMP), { force: true });
+  try {
+    if (fs.readdirSync(resolvedRoot).length === 0) {
+      fs.rmdirSync(resolvedRoot);
+      return "removed";
+    }
+  } catch {
+    return "removed";
+  }
+  return "removed_managed_files_only";
 }
 
 export function runUninstall({
@@ -172,8 +209,8 @@ export function runUninstall({
   for (const item of targets) {
     const inspection = inspectManagedSkill(item);
     if (inspection.status === "managed") {
-      fs.rmSync(inspection.target, { recursive: true, force: true });
-      skills.push({ target: inspection.target, status: "removed" });
+      const removalStatus = removeManagedSkillFiles(inspection.target, inspection.stamp);
+      skills.push({ target: inspection.target, status: removalStatus });
     } else {
       skills.push(inspection);
     }

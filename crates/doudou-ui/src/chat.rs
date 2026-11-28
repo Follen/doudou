@@ -239,6 +239,26 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                 )
                 .with_details(json!({ "path": image_path })));
             }
+            if let Some(expected_sha) = payload.pointer("/image/sha256").and_then(Value::as_str) {
+                let bytes = std::fs::read(source).map_err(|err| {
+                    DoudouError::new(
+                        "IO_ERROR",
+                        format!("Failed reading confirmed image {}: {err}", source.display()),
+                    )
+                })?;
+                let actual_sha = sha256_bytes(&bytes);
+                if actual_sha != expected_sha {
+                    return Err(DoudouError::new(
+                        "PLAN_DRIFTED",
+                        "The confirmed image file changed after the preview plan was created; preview again.",
+                    )
+                    .with_details(json!({
+                        "path": image_path,
+                        "expected_sha256": expected_sha,
+                        "actual_sha256": actual_sha,
+                    })));
+                }
+            }
             let mut image_preview = ImagePreviewComponent::new(page);
             dom_operations += image_preview.choose(source).await?;
             page.sleep_ms(1_000).await?;
@@ -261,7 +281,11 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
             let _ = composer.insert_text(planned_text).await?;
             dom_operations += 2;
             let actual_text = composer.text().await?;
-            if actual_text != planned_text {
+            let planned_norm = planned_text.replace("\r\n", "\n");
+            let matches_plan = actual_text == planned_text
+                || actual_text == planned_norm
+                || actual_text == planned_norm.trim_end_matches('\n');
+            if !matches_plan {
                 let _ = composer.clear().await;
                 return Err(DoudouError::new(
                     "COMPOSER_PLAN_MISMATCH",

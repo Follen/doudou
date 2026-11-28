@@ -69,12 +69,7 @@ export function loadDistribution(packageRoot) {
   };
 }
 
-export function verifySkill(root, manifest) {
-  const expected = manifest.files.map((entry) => entry.path);
-  const actual = normalizedFiles(root);
-  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
-    return { valid: false, reason: "file_inventory_mismatch" };
-  }
+export function verifyManagedFiles(root, manifest) {
   for (const entry of manifest.files) {
     const absolute = path.join(root, ...entry.path.split("/"));
     let content;
@@ -88,6 +83,15 @@ export function verifySkill(root, manifest) {
     }
   }
   return { valid: true };
+}
+
+export function verifySkill(root, manifest) {
+  const expected = manifest.files.map((entry) => entry.path);
+  const actual = normalizedFiles(root);
+  if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+    return { valid: false, reason: "file_inventory_mismatch" };
+  }
+  return verifyManagedFiles(root, manifest);
 }
 
 function managedStamp(target) {
@@ -142,11 +146,6 @@ function isFastPathCurrent(target, distribution) {
   ) {
     return false;
   }
-  const expected = distribution.manifest.files.map((entry) => entry.path);
-  const actual = normalizedFiles(target);
-  if (actual.length !== expected.length || actual.some((p, i) => p !== expected[i])) {
-    return false;
-  }
   return fileStatsMatch(target, distribution.manifest, stamp.file_stats);
 }
 
@@ -158,9 +157,55 @@ function installStamp(distribution, target, statsRoot = target) {
     skill_version: distribution.manifest.skill_version,
     tree_sha256: distribution.manifest.tree_sha256,
     target: path.resolve(target),
+    managed_files: distribution.manifest.files.map((entry) => entry.path),
     file_stats: captureFileStats(statsRoot, distribution.manifest),
     installed_at: new Date().toISOString(),
   };
+}
+
+function pruneEmptyParents(filePath, stopRoot) {
+  const resolvedRoot = path.resolve(stopRoot);
+  let dir = path.dirname(path.resolve(filePath));
+  while (dir !== resolvedRoot && dir.startsWith(`${resolvedRoot}${path.sep}`)) {
+    try {
+      if (fs.readdirSync(dir).length === 0) {
+        fs.rmdirSync(dir);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+    dir = path.dirname(dir);
+  }
+}
+
+function updateManagedFilesInPlace(sourceRoot, targetRoot, distribution, previousStamp) {
+  const nextPaths = new Set(distribution.manifest.files.map((entry) => entry.path));
+  for (const entry of distribution.manifest.files) {
+    const source = path.join(sourceRoot, ...entry.path.split("/"));
+    const destination = path.join(targetRoot, ...entry.path.split("/"));
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    const temp = `${destination}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(temp, canonicalContent(source, fs.readFileSync(source)));
+    fs.renameSync(temp, destination);
+  }
+  const previousFiles = Array.isArray(previousStamp?.managed_files)
+    ? previousStamp.managed_files
+    : previousStamp?.file_stats && typeof previousStamp.file_stats === "object"
+      ? Object.keys(previousStamp.file_stats)
+      : [];
+  for (const oldRel of previousFiles) {
+    if (nextPaths.has(oldRel)) continue;
+    const oldAbs = path.join(targetRoot, ...oldRel.split("/"));
+    fs.rmSync(oldAbs, { force: true });
+    pruneEmptyParents(oldAbs, targetRoot);
+  }
+  const check = verifyManagedFiles(targetRoot, distribution.manifest);
+  if (!check.valid) {
+    throw new Error(`The updated Skill failed validation: ${check.reason}.`);
+  }
+  writeJson(path.join(targetRoot, INSTALL_STAMP), installStamp(distribution, targetRoot));
 }
 
 function copyManifestFiles(sourceRoot, destinationRoot, manifest) {
@@ -219,28 +264,32 @@ export async function ensureSkill({ packageRoot, target }) {
   const lock = await acquireLock(target);
   try {
     const exists = fs.existsSync(target);
-    const targetCheck = exists
-      ? verifySkill(target, distribution.manifest)
-      : { valid: false, reason: "missing" };
     const stamp = exists ? managedStamp(target) : null;
-    if (targetCheck.valid) {
-      if (!stamp) {
-        writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
-        return { status: "adopted", target, distribution };
+    if (exists && stamp && stamp.package_name === distribution.packageRecord.name) {
+      const managedCheck = verifyManagedFiles(target, distribution.manifest);
+      if (managedCheck.valid) {
+        if (
+          stamp.target !== path.resolve(target) ||
+          stamp.package_version !== distribution.packageRecord.version ||
+          !Array.isArray(stamp.managed_files) ||
+          !fileStatsMatch(target, distribution.manifest, stamp.file_stats)
+        ) {
+          writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
+        }
+        return { status: "current", target, distribution };
       }
-      if (stamp.package_name !== distribution.packageRecord.name) {
+      updateManagedFilesInPlace(distribution.sourceSkill, target, distribution, stamp);
+      return { status: "updated", target, distribution };
+    }
+    if (exists) {
+      const targetCheck = verifySkill(target, distribution.manifest);
+      if (targetCheck.valid) {
+        if (!stamp) {
+          writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
+          return { status: "adopted", target, distribution };
+        }
         throw new Error(`The Skill target is managed by ${stamp.package_name}.`);
       }
-      if (
-        stamp.target !== path.resolve(target) ||
-        stamp.package_version !== distribution.packageRecord.version ||
-        !fileStatsMatch(target, distribution.manifest, stamp.file_stats)
-      ) {
-        writeJson(path.join(target, INSTALL_STAMP), installStamp(distribution, target));
-      }
-      return { status: "current", target, distribution };
-    }
-    if (exists && (!stamp || stamp.package_name !== distribution.packageRecord.name)) {
       throw new Error(
         `The Skill target already exists and is not a matching managed doudou Skill: ${target}`,
       );

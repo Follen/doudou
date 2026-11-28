@@ -224,11 +224,13 @@ pub fn normalize_video_detail(detail: &Value) -> Value {
     let video = detail.get("video");
     let hashtags: Vec<String> = detail
         .get("textExtra")
+        .or_else(|| detail.get("text_extra"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
                 .filter_map(|item| {
                     item.get("hashtagName")
+                        .or_else(|| item.get("hashtag_name"))
                         .and_then(Value::as_str)
                         .filter(|s| !s.is_empty())
                         .map(ToOwned::to_owned)

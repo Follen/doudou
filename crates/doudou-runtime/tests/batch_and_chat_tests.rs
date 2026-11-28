@@ -1840,4 +1840,41 @@ async fn auth_start_prioritizes_sms_challenge_over_stale_cached_qr_and_video_lik
     )
     .expect_err("whitespace-only comment text must fail");
     assert_eq!(blank_comment_err.code, "COMMENT_TEXT_REQUIRED");
+
+    // Whitespace-only chat send / reply / batch text must also fail closed.
+    let conv = json!({
+        "conversation_id": "c-blank",
+        "conversation_short_id": "c-blank",
+        "conversation_type": 2,
+        "display_name": "Alpha",
+    });
+    let blank_send_err = plan_send_for_conversation(
+        &home,
+        &root,
+        "sms-after-qr",
+        &conv,
+        &json!({ "text": "   \t\n" }),
+    )
+    .expect_err("whitespace-only send text must fail");
+    assert_eq!(blank_send_err.code, "SEND_PAYLOAD_INVALID");
+
+    let blank_batch_err = plan_batch_from_conversations(
+        &home,
+        &root,
+        "sms-after-qr",
+        std::slice::from_ref(&conv),
+        &json!({ "targets": ["Alpha"], "text": "   " }),
+    )
+    .expect_err("whitespace-only batch text must fail");
+    assert_eq!(blank_batch_err.code, "BATCH_PLAN_INVALID");
+
+    let padded_send = plan_send_for_conversation(
+        &home,
+        &root,
+        "sms-after-qr",
+        &conv,
+        &json!({ "text": " hello " }),
+    )
+    .expect("non-empty text with padding succeeds");
+    assert_eq!(padded_send["plan"]["payload"]["text"], " hello ");
 }

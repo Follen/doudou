@@ -238,4 +238,35 @@ mod tests {
         assert_eq!(found[0]["uid"], "123456789");
         assert_eq!(found[0]["nickname"], "Rurutia");
     }
+
+    #[test]
+    fn normalize_video_detail_extracts_camel_and_snake_case_hashtags() {
+        let ssr = json!({
+            "awemeId": "7001",
+            "itemTitle": "SSR Video",
+            "textExtra": [
+                { "hashtagName": "rust" },
+                { "hashtagName": "" },
+                { "hashtagName": "douyin" }
+            ]
+        });
+        assert_eq!(
+            normalize_video_detail(&ssr)["hashtags"],
+            json!(["rust", "douyin"])
+        );
+
+        let api = json!({
+            "aweme_id": "7002",
+            "desc": "API Video",
+            "text_extra": [
+                { "hashtag_name": "vlog" },
+                { "hashtag_name": "" },
+                { "hashtag_name": "cli" }
+            ]
+        });
+        assert_eq!(
+            normalize_video_detail(&api)["hashtags"],
+            json!(["vlog", "cli"])
+        );
+    }
 }

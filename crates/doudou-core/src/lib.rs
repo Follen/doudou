@@ -214,6 +214,13 @@ mod tests {
         let enriched = enrich_message_identities(&msgs, &reloaded, "chat", &[]);
         assert_eq!(enriched[0]["sender"]["unique_id"], "alice.id");
         assert_eq!(enriched[0]["mentioned_users"][0]["nickname"], "Alice");
+
+        // Fresh incoming nickname must take priority over stale cached nickname while
+        // still filling missing cached fields such as unique_id and sec_uid.
+        let renamed = reloaded.enrich(&json!({"uid": "10", "nickname": "Alice New"}), "video-list");
+        assert_eq!(renamed["nickname"], "Alice New");
+        assert_eq!(renamed["unique_id"], "alice.id");
+        assert_eq!(renamed["sec_uid"], "MS4w_test");
     }
 
     #[test]

@@ -602,15 +602,15 @@ pub async fn collect_user_videos(
     }
 
     let mut cache = IdentityCache::load(home, data_root, profile)?;
-    let mut ordered: Vec<Value> = videos
-        .into_values()
-        .map(|item| enrich_known_identities(&item, &cache, "video-list"))
-        .collect();
-    for item in &ordered {
+    for item in videos.values() {
         if let Some(author) = item.get("author") {
             let _ = cache.merge(author, "video-list");
         }
     }
+    let mut ordered: Vec<Value> = videos
+        .into_values()
+        .map(|item| enrich_known_identities(&item, &cache, "video-list"))
+        .collect();
     cache.save()?;
 
     ordered.sort_by(|left, right| {
@@ -797,7 +797,7 @@ fn merge_video_detail_author(base: &mut Value, supplement: &Value) {
     let Some(supp_author) = supplement.get("author") else {
         return;
     };
-    let merged_author = merge_identity(base.get("author"), Some(supp_author));
+    let merged_author = merge_identity(Some(supp_author), base.get("author"));
     if let Some(obj) = base.as_object_mut() {
         obj.insert("author".to_owned(), merged_author);
     }
@@ -1428,6 +1428,14 @@ pub async fn collect_video(
     };
 
     let mut cache = IdentityCache::load(home, data_root, profile)?;
+    if let Some(author) = normalized.get("author") {
+        let _ = cache.merge(author, "video-detail");
+    }
+    for comment in &current_comments {
+        if let Some(user) = comment.get("user") {
+            let _ = cache.merge(user, "comment");
+        }
+    }
     normalized = enrich_known_identities(&normalized, &cache, "video-detail");
     let enriched_current: Vec<Value> = current_comments
         .iter()
@@ -1436,14 +1444,6 @@ pub async fn collect_video(
     let existing = read_video_comments(home, data_root, profile, aweme_id)?;
     let mut merged_comments = merge_video_comments(&existing, &enriched_current);
     resolve_comment_parents(&mut merged_comments);
-    if let Some(author) = normalized.get("author") {
-        let _ = cache.merge(author, "video-detail");
-    }
-    for comment in &merged_comments {
-        if let Some(user) = comment.get("user") {
-            let _ = cache.merge(user, "comment");
-        }
-    }
     cache.save()?;
 
     let files = write_video(
@@ -1745,7 +1745,7 @@ mod tests {
         .expect_err("whitespace sec_uid must fail closed");
         assert_eq!(blank_err.code, "VIDEO_TARGET_REQUIRED");
 
-        // Supplementing missing author sec_uid preserves existing SSR title and hashtags.
+        // Supplementing missing author sec_uid preserves existing SSR title, hashtags, and nickname.
         let mut ssr = json!({
             "aweme_id": "7300123",
             "title": "SSR Title",
@@ -1756,7 +1756,7 @@ mod tests {
             "aweme_id": "7300123",
             "title": Value::Null,
             "hashtags": [],
-            "author": { "uid": "200", "sec_uid": "sec-author-B" },
+            "author": { "uid": "200", "sec_uid": "sec-author-B", "nickname": "API Nickname" },
         });
         merge_video_detail_author(&mut ssr, &api);
         assert_eq!(ssr["title"], "SSR Title");

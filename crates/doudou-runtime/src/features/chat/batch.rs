@@ -63,7 +63,7 @@ pub fn plan_batch_from_conversations(
         })
         .unwrap_or_default();
     let text = params.get("text").and_then(Value::as_str).unwrap_or("");
-    if targets.is_empty() || text.is_empty() {
+    if targets.is_empty() || text.trim().is_empty() {
         return Err(DoudouError::new(
             "BATCH_PLAN_INVALID",
             "Batch send requires at least one target and non-empty text.",

@@ -423,11 +423,11 @@ pub fn plan_send_for_conversation(
     let text = params
         .get("text")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
     let image = params
         .get("image")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.trim().is_empty());
     if text.is_some() == image.is_some() {
         return Err(DoudouError::new(
             "SEND_PAYLOAD_INVALID",

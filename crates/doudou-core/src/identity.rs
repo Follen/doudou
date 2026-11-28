@@ -308,7 +308,7 @@ impl IdentityCache {
     pub fn enrich(&self, value: &Value, source: &str) -> Value {
         let candidate = normalize_identity(Some(value), source);
         if let Some(idx) = self.find_matching_index(&candidate) {
-            return merge_identity(Some(&candidate), Some(&self.records[idx]));
+            return merge_identity(Some(&self.records[idx]), Some(&candidate));
         }
         candidate
     }

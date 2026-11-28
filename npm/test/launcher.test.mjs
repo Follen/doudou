@@ -372,3 +372,28 @@ test("uninstall keeps binaries when a broker registration file is corrupt", () =
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("ensureSkill removes deprecated managed files when upgrading even if remaining files are unchanged", async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-skill-prune-"));
+  try {
+    const target = path.join(temp, "skill");
+    const first = await ensureSkill({ packageRoot, target });
+    assert.equal(first.status, "installed");
+
+    // Simulate an older version that managed an extra file now removed in the newer manifest.
+    const oldManagedFile = path.join(target, "references", "deprecated-note.md");
+    fs.mkdirSync(path.dirname(oldManagedFile), { recursive: true });
+    fs.writeFileSync(oldManagedFile, "old managed doc\n", "utf8");
+    const stampPath = path.join(target, INSTALL_STAMP);
+    const stamp = JSON.parse(fs.readFileSync(stampPath, "utf8"));
+    stamp.package_version = "0.0.1";
+    stamp.managed_files = [...stamp.managed_files, "references/deprecated-note.md"];
+    fs.writeFileSync(stampPath, JSON.stringify(stamp, null, 2), "utf8");
+
+    const upgraded = await ensureSkill({ packageRoot, target });
+    assert.equal(upgraded.status, "updated");
+    assert.equal(fs.existsSync(oldManagedFile), false);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

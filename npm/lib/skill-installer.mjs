@@ -266,8 +266,12 @@ export async function ensureSkill({ packageRoot, target }) {
     const exists = fs.existsSync(target);
     const stamp = exists ? managedStamp(target) : null;
     if (exists && stamp && stamp.package_name === distribution.packageRecord.name) {
+      const currentManaged = new Set(distribution.manifest.files.map((entry) => entry.path));
+      const removedManagedFiles = Array.isArray(stamp.managed_files)
+        ? stamp.managed_files.filter((relPath) => !currentManaged.has(relPath))
+        : [];
       const managedCheck = verifyManagedFiles(target, distribution.manifest);
-      if (managedCheck.valid) {
+      if (managedCheck.valid && removedManagedFiles.length === 0) {
         if (
           stamp.target !== path.resolve(target) ||
           stamp.package_version !== distribution.packageRecord.version ||

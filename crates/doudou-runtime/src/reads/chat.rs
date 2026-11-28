@@ -424,13 +424,23 @@ pub async fn refresh_session_index(
     }
 
     let _login = session.ensure_authenticated(AuthPolicy::FailFast).await?;
-    let (init_request, init_response) = session.captured_im_init().ok_or_else(|| {
-        DoudouError::new(
-            "IM_INITIALIZATION_MISSING",
-            "IM initialization request or response envelope is missing.",
-        )
-    })?;
+    let (init_request, init_response) = if force {
+        session.refresh_im_init().await?
+    } else {
+        session.captured_im_init().ok_or_else(|| {
+            DoudouError::new(
+                "IM_INITIALIZATION_MISSING",
+                "IM initialization request or response envelope is missing.",
+            )
+        })?
+    };
 
+    if init_response.is_empty() || doudou_protocol::decode_fields(&init_response).is_err() {
+        return Err(DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "IM initialization response could not be decoded as a valid Protobuf envelope.",
+        ));
+    }
     let mut conversations = find_conversations(&init_response);
 
     // Fetch stranger message requests via cmd 1001; merge only after every page succeeds so
@@ -528,12 +538,6 @@ pub async fn refresh_session_index(
     }
 
     conversations.extend(stranger_by_id.into_values());
-    if conversations.is_empty() {
-        return Err(DoudouError::new(
-            "IM_INITIALIZATION_EMPTY",
-            "IM initialization and stranger inbox returned no conversations.",
-        ));
-    }
 
     enrich_conversation_identities(session, home, data_root, profile, &mut conversations).await?;
     let index = write_conversation_index(home, data_root, profile, &conversations)?;

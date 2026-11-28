@@ -718,6 +718,44 @@ impl ChromeSession {
         self.capture_buffer.clone()
     }
 
+    /// Clear stale captured IM init responses, reload `/chat`, and wait for a fresh
+    /// `get_by_user_init` Protobuf exchange so `--force` refreshes observe newly joined chats.
+    pub async fn refresh_im_init(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
+        if self.fake_backend {
+            return self.captured_im_init().ok_or_else(|| {
+                DoudouError::new(
+                    "IM_INITIALIZATION_MISSING",
+                    "IM initialization request or response envelope is missing.",
+                )
+            });
+        }
+        self.capture_buffer.clear();
+        let _ = self.navigate_douyin("/chat").await?;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Some(pair) = self.captured_im_init() {
+                return Ok(pair);
+            }
+            if let Ok(Some(kind)) = self.detect_verification_kind().await {
+                let code = match kind {
+                    VerificationKind::QrLogin => "LOGIN_REQUIRED",
+                    _ => "VERIFICATION_REQUIRED",
+                };
+                return Err(DoudouError::new(
+                    code,
+                    "The Profile requires login or verification during IM refresh.",
+                ));
+            }
+            self.capture_buffer
+                .wait_change(Duration::from_millis(300))
+                .await;
+        }
+        Err(DoudouError::new(
+            "IM_INITIALIZATION_MISSING",
+            "Timed out waiting for a fresh IM initialization response after reloading /chat.",
+        ))
+    }
+
     /// Return the latest captured binary IM init `(request_body, response_body)` if valid Protobuf.
     pub fn captured_im_init(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         self.capture_buffer.find_rev_map(|ex| {

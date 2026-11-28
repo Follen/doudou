@@ -677,6 +677,32 @@ async fn handle_broker(home: &Path, data_root: &Path, command: &BrokerCommand) -
     }
 }
 
+fn normalize_conversation_snapshot_result(result: &mut Value, kind: &str, inbox: &str) {
+    if kind == "all" && inbox == "all" {
+        return;
+    }
+    let Some(ts) = result
+        .get("refreshed_at")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+    else {
+        return;
+    };
+    let (base, parsed_kind, parsed_inbox) =
+        doudou_runtime::reads::chat::parse_conversation_snapshot(&ts);
+    if parsed_kind == "all"
+        && parsed_inbox == "all"
+        && let Some(obj) = result.as_object_mut()
+    {
+        obj.insert(
+            "refreshed_at".to_owned(),
+            json!(doudou_runtime::reads::chat::encode_conversation_snapshot(
+                base, kind, inbox
+            )),
+        );
+    }
+}
+
 async fn handle_conversations(
     home: &Path,
     data_root: &Path,
@@ -703,7 +729,9 @@ async fn handle_conversations(
                     true,
                 )
                 .await?;
-            Ok(broker_result(&resp))
+            let mut result = broker_result(&resp);
+            normalize_conversation_snapshot_result(&mut result, kind.as_str(), inbox.as_str());
+            Ok(result)
         }
         ConversationsCommand::Resolve { profile, target } => {
             let client = build_broker_client(home, data_root, profile, false)?;
@@ -753,7 +781,8 @@ async fn handle_conversations(
                     true,
                 )
                 .await?;
-            let result = broker_result(&resp);
+            let mut result = broker_result(&resp);
+            normalize_conversation_snapshot_result(&mut result, kind, inbox);
             if result.get("refreshed_at").and_then(Value::as_str) != Some(refreshed_at.as_str()) {
                 return Err(DoudouError::new(
                     "CONVERSATION_SNAPSHOT_DRIFTED",

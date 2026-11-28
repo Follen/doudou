@@ -126,6 +126,8 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const SYNCHRONIZE: u32 = 0x0010_0000;
     const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
 
     #[repr(C)]
     #[derive(Default)]
@@ -137,7 +139,9 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetLastError() -> u32;
         fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: isize, lp_exit_code: *mut u32) -> i32;
         fn GetProcessTimes(
             h_process: isize,
             lp_creation_time: *mut FileTime,
@@ -150,11 +154,30 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
 
     // SAFETY: Standard Win32 kernel32 calls with null-checked handle closed unconditionally.
     unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        let mut has_sync = true;
+        let mut handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if handle == 0 && GetLastError() == ERROR_ACCESS_DENIED {
+            has_sync = false;
+            handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle == 0 && GetLastError() == ERROR_ACCESS_DENIED {
+                // Process exists at a higher integrity level; fail closed as live to avoid
+                // reclaiming an active lock or descriptor across UAC boundaries.
+                return Some(ProcessIdentity {
+                    pid,
+                    start: None,
+                    command: None,
+                });
+            }
+        }
         if handle == 0 {
             return None;
         }
-        let still_running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        let still_running = if has_sync {
+            WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        } else {
+            let mut exit_code: u32 = 0;
+            GetExitCodeProcess(handle, &raw mut exit_code) != 0 && exit_code == STILL_ACTIVE
+        };
         if !still_running {
             let _ = CloseHandle(handle);
             return None;

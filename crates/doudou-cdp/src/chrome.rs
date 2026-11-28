@@ -619,6 +619,8 @@ fn query_windows_registry_default(key: &str) -> Option<PathBuf> {
     const RRF_RT_REG_SZ: u32 = 0x0000_0002;
     const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
     const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
+    const MAX_REG_BYTES: u32 = 65_536;
 
     #[link(name = "advapi32")]
     unsafe extern "system" {
@@ -648,8 +650,8 @@ fn query_windows_registry_default(key: &str) -> Option<PathBuf> {
     let mut byte_len = u32::try_from(buf.len() * 2).ok()?;
 
     // SAFETY: Standard Win32 advapi32 RegGetValueW reading a NUL-terminated UTF-16 string
-    // into a stack/heap buffer sized by `byte_len`.
-    let status = unsafe {
+    // into a buffer sized by `byte_len`, retrying once if the value requires a larger buffer.
+    let mut status = unsafe {
         RegGetValueW(
             root,
             subkey_wide.as_ptr(),
@@ -660,6 +662,22 @@ fn query_windows_registry_default(key: &str) -> Option<PathBuf> {
             &raw mut byte_len,
         )
     };
+    if status == ERROR_MORE_DATA && byte_len > 0 && byte_len <= MAX_REG_BYTES {
+        buf.resize((byte_len as usize).div_ceil(2), 0);
+        byte_len = u32::try_from(buf.len() * 2).ok()?;
+        // SAFETY: `buf` has been resized to at least the required `byte_len`.
+        status = unsafe {
+            RegGetValueW(
+                root,
+                subkey_wide.as_ptr(),
+                std::ptr::null(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &raw mut byte_len,
+            )
+        };
+    }
     if status != ERROR_SUCCESS || byte_len < 2 {
         return None;
     }
@@ -708,10 +726,10 @@ pub fn parse_reg_query_default_value(stdout: &str) -> Option<String> {
 pub fn probe_chrome_version(path: &Path) -> Option<String> {
     #[cfg(windows)]
     {
-        if let Some(version) = probe_sibling_version_dir(path) {
+        if let Some(version) = probe_pe_version_from_file(path) {
             return Some(version);
         }
-        if let Some(version) = probe_pe_version_from_file(path) {
+        if let Some(version) = probe_sibling_version_dir(path) {
             return Some(version);
         }
         None
@@ -765,23 +783,31 @@ fn probe_pe_version_from_file(path: &Path) -> Option<String> {
 }
 
 #[cfg(windows)]
+fn parse_dotted_quad(text: &str) -> Option<(u32, u32, u32, u32)> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    let build = parts.next()?.parse::<u32>().ok()?;
+    let revision = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, build, revision))
+}
+
+#[cfg(windows)]
 fn probe_sibling_version_dir(path: &Path) -> Option<String> {
     let parent = path.parent()?;
     let entries = fs::read_dir(parent).ok()?;
-    let mut versions: Vec<String> = entries
+    entries
         .flatten()
         .filter(|entry| entry.path().is_dir())
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_dotted_quad_version(&name) {
-                Some(name)
-            } else {
-                None
-            }
+            parse_dotted_quad(&name).map(|key| (key, name))
         })
-        .collect();
-    versions.sort();
-    versions.pop()
+        .max_by_key(|(key, _)| *key)
+        .map(|(_, name)| name)
 }
 
 /// Extract the `Major.Minor.Build.Revision` version from a Windows PE `VS_FIXEDFILEINFO` block.
@@ -1246,6 +1272,21 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.ex
         assert_eq!(
             endpoint.browser_version.as_deref(),
             Some("Chrome/131.0.6778.85")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sibling_version_dir_uses_numeric_tuple_ordering() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let fake_exe = dir.path().join("chrome.exe");
+        fs::write(&fake_exe, b"stub").expect("write stub");
+        fs::create_dir(dir.path().join("99.0.4844.84")).expect("dir 99");
+        fs::create_dir(dir.path().join("131.0.6778.9")).expect("dir 131.9");
+        fs::create_dir(dir.path().join("131.0.6778.85")).expect("dir 131.85");
+        assert_eq!(
+            probe_sibling_version_dir(&fake_exe).as_deref(),
+            Some("131.0.6778.85")
         );
     }
 }

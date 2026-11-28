@@ -166,27 +166,6 @@ pub fn verify_like_readback(payload: &Value, messages: &[Value]) -> Value {
     })
 }
 
-pub(crate) async fn collect_readback(
-    session: &Arc<AsyncMutex<ChromeSession>>,
-    home: &Path,
-    data_root: &Path,
-    profile: &str,
-    conversation: &Value,
-    since_ms: Option<i64>,
-) -> Result<(Value, Vec<Value>)> {
-    collect_readback_for_message(
-        session,
-        home,
-        data_root,
-        profile,
-        conversation,
-        since_ms,
-        None,
-        None,
-    )
-    .await
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect_readback_for_message(
     session: &Arc<AsyncMutex<ChromeSession>>,
@@ -273,6 +252,14 @@ pub(crate) async fn collect_readback_for_message(
             .await?
         }
     };
+    if target_mid.is_some()
+        && !run
+            .get("target_message_found")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    {
+        return Ok((run, Vec::new()));
+    }
     let stored = read_messages(home, data_root, profile, conversation)?;
     Ok((run, stored))
 }
@@ -714,28 +701,31 @@ pub async fn execute_send(
     let root_buf = data_root.to_path_buf();
     let profile_str = profile.to_owned();
 
-    execute_send_with_readback(
-        home,
-        data_root,
-        profile,
-        plan_id,
-        move |plan| async move {
-            let ui_session = CdpUiSession::from_session(send_session, AuthPolicy::FailFast).await?;
-            let plan_json = serde_json::to_value(&plan).unwrap_or(Value::Null);
-            send_message(&ui_session, &plan_json).await
-        },
-        move |plan| async move {
-            collect_readback(
+    execute_send_with(home, data_root, profile, plan_id, move |plan| async move {
+        let ui_session = CdpUiSession::from_session(send_session, AuthPolicy::FailFast).await?;
+        let plan_json = serde_json::to_value(&plan).unwrap_or(Value::Null);
+        let result = send_message(&ui_session, &plan_json).await?;
+        let plan_id = plan.plan_id.clone();
+        let payload = plan.payload.clone();
+        let server_mid = value_as_string(result.pointer("/verification/server_message_id"));
+        let target_mid = (!server_mid.trim().is_empty()).then_some(server_mid);
+        run_send_readback(
+            Some(&plan_id),
+            &payload,
+            result,
+            collect_readback_for_message(
                 &readback_session,
                 &home_buf,
                 &root_buf,
                 &profile_str,
-                &plan.payload["conversation"],
+                &payload["conversation"],
                 None,
-            )
-            .await
-        },
-    )
+                target_mid.as_deref(),
+                None,
+            ),
+        )
+        .await
+    })
     .await
 }
 

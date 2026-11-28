@@ -410,6 +410,32 @@ mod tests {
         assert_eq!(final_msg[0]["text"], "protocol text");
         assert_eq!(final_msg[0]["images"], json!([{"source": "protocol"}]));
         assert_eq!(final_msg[0]["collection_source"], "stranger-protocol");
+
+        // 4. Full protocol refresh replaces property_list wholesale (including clearing likes to {})
+        let liked_msg = json!({
+            "schema": "doudou.message.v2",
+            "message_id": "20",
+            "create_time_ms": 20,
+            "text": "hello",
+            "property_list": {
+                "e:heart": { "items": [{ "uid": "1001" }] }
+            },
+        });
+        let unliked_msg = json!({
+            "schema": "doudou.message.v2",
+            "message_id": "20",
+            "create_time_ms": 20,
+            "text": "hello",
+            "property_list": {},
+        });
+        merge_messages(&home, &data_root, "work", &id_conv, &[liked_msg]).unwrap();
+        merge_messages(&home, &data_root, "work", &id_conv, &[unliked_msg]).unwrap();
+        let after_unlike = read_messages(&home, &data_root, "work", &id_conv).unwrap();
+        let msg20 = after_unlike
+            .iter()
+            .find(|m| m["message_id"] == "20")
+            .expect("msg 20");
+        assert_eq!(msg20["property_list"], json!({}));
     }
 
     #[test]

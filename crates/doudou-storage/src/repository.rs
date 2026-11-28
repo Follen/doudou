@@ -539,6 +539,10 @@ pub fn merge_messages_with_existing(
                     merged.insert(key.clone(), merged_images);
                     continue;
                 }
+                if key == "property_list" && value.is_object() {
+                    merged.insert(key.clone(), value.clone());
+                    continue;
+                }
                 let next = merge_value(merged.get(key), value, &identity, key, &mut tracker);
                 merged.insert(key.clone(), next);
             }

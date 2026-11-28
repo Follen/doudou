@@ -18,7 +18,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cdp_ui_bridge::CdpUiSession;
 use crate::features::chat::service::{
-    PlanExecutionGuard, annotate_display_name_duplicates, collect_readback, run_send_readback,
+    PlanExecutionGuard, annotate_display_name_duplicates, collect_readback_for_message,
+    run_send_readback,
 };
 use crate::reads::chat::refresh_session_index;
 
@@ -351,16 +352,25 @@ pub async fn execute_batch(
                     CdpUiSession::from_session(Arc::clone(&session), AuthPolicy::FailFast).await?;
                 let result = send_message(&ui_session, &subplan).await?;
                 let payload = &subplan["payload"];
+                let target_mid = result
+                    .pointer("/verification/server_message_id")
+                    .and_then(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    });
                 run_send_readback(
                     None,
                     payload,
                     result,
-                    collect_readback(
+                    collect_readback_for_message(
                         &session,
                         &home_buf,
                         &root_buf,
                         &profile_str,
                         &payload["conversation"],
+                        None,
+                        target_mid.as_deref(),
                         None,
                     ),
                 )

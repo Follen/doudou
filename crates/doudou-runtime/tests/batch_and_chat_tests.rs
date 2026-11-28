@@ -1661,4 +1661,47 @@ async fn targeted_message_like_readback_handles_deep_group_history_and_anchor_ju
     .expect("deep targeted readback succeeds on page 12");
     assert_eq!(deep_run["target_message_found"], true);
     assert_eq!(deep_run["pages"].as_array().expect("pages").len(), 12);
+
+    // 3. Targeted send readback stops on page 1 when the just-sent server_message_id appears,
+    //    even if has_more=true and page 1 is still well inside the 10-minute window.
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let paths3 = profile_paths(&home, &root, "active-group").expect("paths3");
+    let fake3 = FakeBrowserSession::authenticated(paths3);
+    fake3
+        .fake_page()
+        .push_captured_exchange(CapturedNetworkExchange {
+            request_id: "init-active-3".to_owned(),
+            url: "https://imapi.douyin.com/v1/message/get_message_by_init".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(encode_fields(&[varint_field(1, 200)])),
+            response_body: Some(vec![8, 1]),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+    fake3.fake_page().push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(encode_cmd301_page(888_777, 2000, now_ms, 1999, true)),
+    );
+    let mut session3 = fake3.into_chrome_session();
+    let send_run = doudou_runtime::reads::chat::collect_messages_for_target(
+        &mut session3,
+        &home,
+        &root,
+        "active-group",
+        "group:active",
+        Some(&(chrono::Utc::now() - chrono::Duration::minutes(10)).to_rfc3339()),
+        Some(&(chrono::Utc::now() + chrono::Duration::minutes(2)).to_rfc3339()),
+        100,
+        false,
+        Some("888777"),
+        None,
+    )
+    .await
+    .expect("targeted send readback stops on page 1");
+    assert_eq!(send_run["target_message_found"], true);
+    assert_eq!(send_run["pages"].as_array().expect("pages").len(), 1);
 }

@@ -171,7 +171,11 @@ pub async fn dispatch_with_roots(
 }
 
 async fn handle_doctor(home: &Path, data_root: &Path, args: &DoctorArgs) -> Result<Value> {
-    initialize_roots(home, data_root)?;
+    if let Err(err) = initialize_roots(home, data_root)
+        && err.code == "LEGACY_UNSUPPORTED"
+    {
+        return Err(err);
+    }
     let mut options = DoctorOptions::new().with_launch_probe(args.launch_probe);
     if let Some(binary) = &args.chrome_binary {
         options = options.with_chrome_binary(binary.clone());

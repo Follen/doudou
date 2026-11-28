@@ -108,14 +108,18 @@ pub fn list_brokers(home: &Path) -> Result<Vec<Value>> {
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let Ok(Some(raw)) = read_json(&path, true) else {
-            let _ = fs::remove_file(&path);
+        let Some(raw) = read_json(&path, true)? else {
             continue;
         };
-        let Ok(reg) = serde_json::from_value::<BrokerRegistration>(raw) else {
-            let _ = fs::remove_file(&path);
-            continue;
-        };
+        let reg = serde_json::from_value::<BrokerRegistration>(raw).map_err(|err| {
+            DoudouError::new(
+                "INVALID_BROKER_REGISTRATION",
+                format!(
+                    "Failed parsing broker registration {}: {err}",
+                    path.display()
+                ),
+            )
+        })?;
         let expected = ProcessIdentity::new(reg.pid, reg.process_start.clone(), None);
         let actual = process_identity(reg.pid);
         if !same_process(Some(&expected), actual.as_ref()) {

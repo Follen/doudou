@@ -174,9 +174,26 @@ pub fn default_message_window(clock: DateTime<FixedOffset>) -> (String, String) 
     (start.to_rfc3339(), clock.to_rfc3339())
 }
 
-/// Default collection window using the current local clock.
+/// Default collection window using the current local clock, resolving local midnight in the
+/// local timezone so DST transitions on the current date keep the exact midnight boundary.
 pub fn default_local_message_window() -> (String, String) {
-    default_message_window(Local::now().fixed_offset())
+    let now = Local::now();
+    let midnight_naive = now
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .expect("00:00:00 is always a valid NaiveTime");
+    let start = match chrono::TimeZone::from_local_datetime(&Local, &midnight_naive) {
+        chrono::LocalResult::Single(dt) => dt.fixed_offset(),
+        chrono::LocalResult::Ambiguous(earliest, _) => earliest.fixed_offset(),
+        chrono::LocalResult::None => (1..=3)
+            .find_map(|hour| {
+                now.date_naive().and_hms_opt(hour, 0, 0).and_then(|naive| {
+                    chrono::TimeZone::from_local_datetime(&Local, &naive).earliest()
+                })
+            })
+            .map_or_else(|| now.fixed_offset(), |dt| dt.fixed_offset()),
+    };
+    (start.to_rfc3339(), now.fixed_offset().to_rfc3339())
 }
 
 /// Infer the logged-in account's `uid` as the uniquely most frequent participant across direct chats.

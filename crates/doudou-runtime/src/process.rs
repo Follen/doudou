@@ -1,5 +1,6 @@
 //! Cross-platform process identity and liveness inspection.
 
+#[cfg(not(windows))]
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -111,22 +112,79 @@ pub fn process_identity(pid: u32) -> Option<ProcessIdentity> {
     query_process_identity_uncached(pid)
 }
 
+/// Convert a Windows `FILETIME` (100-nanosecond ticks since `1601-01-01T00:00:00Z`) to UTC RFC 3339.
+pub fn filetime_ticks_to_rfc3339(ticks: u64) -> Option<String> {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: u64 = 116_444_736_000_000_000;
+    let unix_ticks = ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_TICKS)?;
+    let secs = i64::try_from(unix_ticks / 10_000_000).ok()?;
+    let nanos = u32::try_from((unix_ticks % 10_000_000) * 100).ok()?;
+    DateTime::<Utc>::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
+}
+
 #[cfg(windows)]
 fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
-    let script = windows_process_query_script(pid);
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low_date_time: u32,
+        high_date_time: u32,
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_windows_process_json(&stdout)
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+        fn GetProcessTimes(
+            h_process: isize,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    // SAFETY: Standard Win32 kernel32 calls with null-checked handle closed unconditionally.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+        if handle == 0 {
+            return None;
+        }
+        let still_running = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
+        if !still_running {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        let mut creation = FileTime::default();
+        let mut exit_t = FileTime::default();
+        let mut kernel_t = FileTime::default();
+        let mut user_t = FileTime::default();
+        let got_times = GetProcessTimes(
+            handle,
+            &raw mut creation,
+            &raw mut exit_t,
+            &raw mut kernel_t,
+            &raw mut user_t,
+        );
+        let _ = CloseHandle(handle);
+
+        let start = if got_times != 0 {
+            let ticks =
+                (u64::from(creation.high_date_time) << 32) | u64::from(creation.low_date_time);
+            filetime_ticks_to_rfc3339(ticks)
+        } else {
+            None
+        };
+        Some(ProcessIdentity {
+            pid,
+            start,
+            command: None,
+        })
+    }
 }
 
 /// Parse `LC_ALL=C TZ=UTC ps -p <pid> -o state=,lstart=` output into `(is_zombie, utc_rfc3339_start)`.
@@ -305,5 +363,18 @@ mod tests {
             Some((true, Some("2026-11-25T18:07:25+00:00".to_owned())))
         );
         assert_eq!(parse_ps_state_lstart("   \n"), None);
+    }
+
+    #[test]
+    fn filetime_ticks_convert_to_exact_utc_rfc3339() {
+        assert_eq!(
+            filetime_ticks_to_rfc3339(116_444_736_000_000_000).as_deref(),
+            Some("1970-01-01T00:00:00+00:00")
+        );
+        assert!(filetime_ticks_to_rfc3339(100).is_none());
+        let me = current_process_identity();
+        assert_eq!(me.pid, std::process::id());
+        assert!(me.start.is_some());
+        assert!(is_recorded_process_live(me.pid, me.start.as_deref()));
     }
 }

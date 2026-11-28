@@ -64,10 +64,17 @@ pub fn validate_comment_request(
     if actual_aweme != Some(aweme_id) {
         mismatches.push("aweme_id");
     }
-    if let Some(expected_text) = text
-        && actual_text != Some(expected_text)
-    {
-        mismatches.push("text");
+    if let Some(expected_text) = text {
+        let expected_norm = expected_text.replace("\r\n", "\n");
+        let text_ok = actual_text.is_some_and(|actual| {
+            let actual_norm = actual.replace("\r\n", "\n");
+            actual == expected_text
+                || actual_norm == expected_norm
+                || actual_norm == expected_norm.trim_end_matches('\n')
+        });
+        if !text_ok {
+            mismatches.push("text");
+        }
     }
     if let Some(expected_cid) = comment_id
         && actual_comment != Some(expected_cid)

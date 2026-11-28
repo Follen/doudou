@@ -182,6 +182,16 @@ function removeManagedSkillFiles(targetDir, stamp) {
   } catch {
     return "removed";
   }
+  // Preserve a minimal marker so reinstalling into this directory recognizes it as previously
+  // managed by Doudou while keeping user-added files intact.
+  atomicWriteJson(path.join(resolvedRoot, INSTALL_STAMP), {
+    schema: INSTALL_STAMP_SCHEMA,
+    package_name: PACKAGE_NAME,
+    target: resolvedRoot,
+    managed_files: [],
+    uninstalled: true,
+    uninstalled_at: new Date().toISOString(),
+  });
   return "removed_managed_files_only";
 }
 

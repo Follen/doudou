@@ -579,7 +579,10 @@ impl<'a> ChatComposerComponent<'a> {
     pub async fn send(&self) -> Result<usize> {
         let _ = self.send_control().await?;
         let editor = self.editor().await?;
-        self.page.press_element_key(&editor, "Enter", 5_000).await?;
+        self.page
+            .press_element_key(&editor, "Enter", 5_000)
+            .await
+            .map_err(DoudouError::mark_write_started)?;
         Ok(1)
     }
 

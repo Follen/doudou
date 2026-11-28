@@ -385,6 +385,58 @@ fn merge_value(
     existing_val.clone()
 }
 
+fn image_record_key(entry: &Value) -> Option<String> {
+    for field in ["md5", "uri", "url", "oid"] {
+        if let Some(val) = entry
+            .get(field)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(format!("{field}:{val}"));
+        }
+    }
+    None
+}
+
+fn is_downloaded_image(entry: &Value) -> bool {
+    entry.get("status").and_then(Value::as_str) == Some("downloaded")
+}
+
+/// Merge incoming `images` arrays while preserving previously downloaded local image records
+/// when a later re-collection skipped images (`[]`) or encountered a transient download failure.
+fn merge_image_records(previous: Option<&Value>, incoming: &Value) -> Value {
+    let Some(inc_arr) = incoming.as_array() else {
+        return previous.cloned().unwrap_or_else(|| incoming.clone());
+    };
+    let Some(prev_arr) = previous.and_then(Value::as_array) else {
+        return incoming.clone();
+    };
+    if inc_arr.is_empty() {
+        return Value::Array(prev_arr.clone());
+    }
+    if prev_arr.is_empty() {
+        return incoming.clone();
+    }
+    let mut out = Vec::with_capacity(inc_arr.len());
+    for (idx, inc) in inc_arr.iter().enumerate() {
+        if is_downloaded_image(inc) {
+            out.push(inc.clone());
+            continue;
+        }
+        let inc_key = image_record_key(inc);
+        let prev_downloaded = prev_arr
+            .iter()
+            .find(|p| is_downloaded_image(p) && inc_key.is_some() && image_record_key(p) == inc_key)
+            .or_else(|| prev_arr.get(idx).filter(|p| is_downloaded_image(p)));
+        if let Some(kept) = prev_downloaded {
+            out.push(kept.clone());
+        } else {
+            out.push(inc.clone());
+        }
+    }
+    Value::Array(out)
+}
+
 /// Merge incoming messages into a conversation's `messages.jsonl`, deduplicating and logging conflicts.
 pub fn merge_messages(
     home: &Path,
@@ -483,9 +535,8 @@ pub fn merge_messages_with_existing(
                     continue;
                 }
                 if key == "images" {
-                    if !is_empty_value(Some(value)) || is_empty_value(merged.get(key)) {
-                        merged.insert(key.clone(), value.clone());
-                    }
+                    let merged_images = merge_image_records(merged.get(key), value);
+                    merged.insert(key.clone(), merged_images);
                     continue;
                 }
                 let next = merge_value(merged.get(key), value, &identity, key, &mut tracker);

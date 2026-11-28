@@ -111,7 +111,16 @@ pub fn verify_send_capture(capture: &NetworkCaptureSnapshot, plan: &Value) -> Va
             awe_ok && oid_ok && skey_ok
         });
 
-    let text_match = expected_text.is_none() || actual_text == expected_text;
+    let text_match = match expected_text {
+        None => true,
+        Some(expected) => actual_text.is_some_and(|actual| {
+            let actual_norm = actual.replace("\r\n", "\n");
+            let expected_norm = expected.replace("\r\n", "\n");
+            actual == expected
+                || actual_norm == expected_norm
+                || actual_norm == expected_norm.trim_end_matches('\n')
+        }),
+    };
 
     let expected_conv_id = value_as_string(conversation.get("conversation_id"));
     let expected_short_id = value_as_string(conversation.get("conversation_short_id"));
@@ -277,6 +286,13 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                 .and_then(Value::as_str)
                 .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing text in send plan."))?;
             let composer = ChatComposerComponent::new(page);
+            let existing_draft = composer.text().await?;
+            if !existing_draft.trim().is_empty() {
+                return Err(DoudouError::new(
+                    "CHAT_COMPOSER_NOT_EMPTY",
+                    "The chat composer already contains an unsent draft; clear or send it first before confirming CLI send.",
+                ));
+            }
             let _ = composer.clear().await?;
             let _ = composer.insert_text(planned_text).await?;
             dom_operations += 2;
@@ -301,7 +317,7 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                     dom_operations += ops;
                     write_started = true;
                 }
-                Err(_) => {
+                Err(err) if err.is_write_started() => {
                     return Err(DoudouError::new(
                         "WRITE_RESULT_UNKNOWN",
                         "The chat send control was invoked but its result is uncertain.",
@@ -309,8 +325,10 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                     .with_details(json!({
                         "plan_id": plan_id,
                         "write_started": true,
+                        "cause_code": err.code,
                     })));
                 }
+                Err(err) => return Err(err),
             }
         }
 

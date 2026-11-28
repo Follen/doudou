@@ -135,7 +135,7 @@ function fileStatsMatch(root, manifest, recordedStats) {
 
 function isFastPathCurrent(target, distribution) {
   const stamp = managedStamp(target);
-  if (!stamp || !stamp.file_stats || typeof stamp.file_stats !== "object") {
+  if (!stamp || stamp.uninstalled || !stamp.file_stats || typeof stamp.file_stats !== "object") {
     return false;
   }
   if (

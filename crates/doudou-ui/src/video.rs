@@ -240,7 +240,12 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
         .and_then(|c| c.get("text"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if created.is_none() || created_text != planned_text || created_cid.is_empty() {
+    let created_norm = created_text.replace("\r\n", "\n");
+    let planned_norm = planned_text.replace("\r\n", "\n");
+    let created_text_ok = created_text == planned_text
+        || created_norm == planned_norm
+        || created_norm == planned_norm.trim_end_matches('\n');
+    if created.is_none() || !created_text_ok || created_cid.is_empty() {
         return Err(DoudouError::new(
             "WRITE_RESULT_UNKNOWN",
             "The successful page response did not contain the confirmed comment.",

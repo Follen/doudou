@@ -20,7 +20,7 @@ import {
   resolveDoudouHome,
   resolveSkillDirectory,
 } from "../lib/options.mjs";
-import { runUninstall } from "../lib/managed.mjs";
+import { compareSemver, runUninstall } from "../lib/managed.mjs";
 import { ensureSkill, INSTALL_STAMP } from "../lib/skill-installer.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -300,4 +300,11 @@ test("uninstall keeps binaries when a registered broker stays alive", () => {
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }
+});
+
+test("compareSemver orders prereleases below their corresponding stable release", () => {
+  assert.ok(compareSemver("1.2.3", "1.2.3-rc.1") > 0);
+  assert.ok(compareSemver("1.2.3-rc.1", "1.2.3") < 0);
+  assert.ok(compareSemver("1.2.3-rc.10", "1.2.3-rc.2") > 0);
+  assert.equal(compareSemver("1.2.3+build.1", "1.2.3+build.2"), 0);
 });

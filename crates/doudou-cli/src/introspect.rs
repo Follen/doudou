@@ -1169,7 +1169,7 @@ pub fn search_cli(query: &str, limit: usize) -> SearchResponse {
             .then_with(|| left.path.cmp(&right.path))
     });
     let total_matches = matches.len();
-    matches.truncate(limit.max(1));
+    matches.truncate(limit);
 
     let query_lc = query.trim().to_lowercase();
     let matched_error_codes: Vec<ErrorCodeDoc> = error_code_catalog()

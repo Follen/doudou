@@ -398,8 +398,8 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
         .unwrap_or(0);
 
     let (like_control, live_liked) = component.like_control_and_state(&item, digg_count).await?;
-    match (planned_already_liked, live_liked) {
-        (true, Some(true)) => {
+    match live_liked {
+        Some(true) => {
             return Ok(json!({
                 "status": "already_liked",
                 "plan_id": plan_id,
@@ -408,34 +408,23 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
                     "passed": true,
                     "already_liked": true,
                     "live_state_confirmed": true,
+                    "planned_already_liked": planned_already_liked,
                 },
             }));
         }
-        (true, None) => {
+        None => {
             return Err(DoudouError::new(
                 "COMMENT_LIKE_STATE_UNKNOWN",
-                "The stored plan marked this comment as liked, but the current page like state could not be confirmed; re-collect the video comments and preview again.",
+                "The current page like state could not be confirmed; refusing to click a toggle button that might undo an existing like. Re-collect or inspect the comment on the page first.",
             )
             .with_details(json!({
                 "plan_id": plan_id,
                 "comment_id": comment_cid,
+                "planned_already_liked": planned_already_liked,
             })));
         }
-        (false, Some(true)) => {
-            return Err(DoudouError::new(
-                "PAGE_ADAPTER_DRIFTED",
-                "The page like state contradicts the unliked protocol plan.",
-            )
-            .with_details(json!({
-                "component": CommentItemComponent::NAME,
-                "component_version": CommentItemComponent::VERSION,
-                "capability": "video.comment.like",
-                "geometry_reason": "state_mismatch",
-            })));
-        }
-        // Live button is confirmed unliked (including when user unliked it on another device
-        // after collecting), or unliked plan without aria-pressed: proceed to like.
-        (true, Some(false)) | (false, Some(false) | None) => {}
+        // Only click when the live page control explicitly confirms the comment is unliked.
+        Some(false) => {}
     }
 
     let digg_path = web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg/");

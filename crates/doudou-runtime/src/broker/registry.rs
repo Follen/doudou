@@ -240,6 +240,7 @@ async fn stop_broker_with_paths(
             unregister_broker(Some(&registration_path(home, data_root, &paths.profile_id)));
         }
         return Ok(json!({
+            "status": "stopped",
             "stopped": true,
             "was_running": false,
             "stale_cleaned": matches_profile,
@@ -260,6 +261,7 @@ async fn stop_broker_with_paths(
         .wait_stopped(std::time::Duration::from_secs(10))
         .await;
     Ok(json!({
+        "status": if stopped { "stopped" } else { "failed" },
         "stopped": stopped,
         "was_running": true,
         "profile_id": paths.profile_id,
@@ -298,7 +300,11 @@ pub async fn stop_all_brokers(home: &Path) -> Result<Value> {
                 && r.get("was_running").and_then(Value::as_bool) == Some(true)
         })
         .count();
+    let all_stopped = results
+        .iter()
+        .all(|r| r.get("stopped").and_then(Value::as_bool) != Some(false));
     Ok(json!({
+        "status": if all_stopped { "stopped" } else { "failed" },
         "stopped_count": stopped_count,
         "results": results,
     }))

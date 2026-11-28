@@ -1296,7 +1296,7 @@ impl<'a> CommentItemComponent<'a> {
         }
     }
 
-    async fn click_expand_replies(&self, parent_item: &ElementId) -> Result<bool> {
+    async fn visible_expand_button(&self, parent_item: &ElementId) -> Result<Option<ElementId>> {
         let raw_buttons = self
             .page
             .query_all(
@@ -1314,14 +1314,132 @@ impl<'a> CommentItemComponent<'a> {
             if !REPLY_EXPAND_LABEL_RE.is_match(label.trim()) {
                 continue;
             }
-            self.page.scroll_into_view(&button, 5_000).await?;
-            self.page
-                .click_element(&button, MouseButton::Left, 10_000)
-                .await?;
-            self.page.sleep_ms(300).await?;
-            return Ok(true);
+            return Ok(Some(button));
         }
-        Ok(false)
+        Ok(None)
+    }
+
+    async fn click_expand_replies(&self, parent_item: &ElementId) -> Result<bool> {
+        let Some(button) = self.visible_expand_button(parent_item).await? else {
+            return Ok(false);
+        };
+        self.page.scroll_into_view(&button, 5_000).await?;
+        self.page
+            .click_element(&button, MouseButton::Left, 10_000)
+            .await?;
+        Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_nested_candidate(
+        &self,
+        list: &ElementId,
+        parent_item: &ElementId,
+        visible_reply_text: &str,
+        reply_author: Option<&str>,
+        target_reply_cid: Option<&str>,
+        reply_ambiguous: bool,
+        expand_ops: usize,
+        pre_expand_ids: &std::collections::BTreeSet<String>,
+        saw_ambiguous_unconfirmed: &mut bool,
+    ) -> Result<Option<ElementId>> {
+        // 1. Prefer candidates scoped directly inside the confirmed parent thread container.
+        let (scoped_raw, _, scoped_ambiguous) = self
+            .find_visible_matches(
+                parent_item,
+                visible_reply_text,
+                reply_author,
+                target_reply_cid,
+                reply_ambiguous,
+            )
+            .await?;
+        if scoped_ambiguous {
+            *saw_ambiguous_unconfirmed = true;
+        }
+        let scoped: Vec<ElementId> = scoped_raw
+            .into_iter()
+            .filter(|id| id != parent_item)
+            .collect();
+        if scoped.len() == 1 {
+            let resolved = require_target(
+                self.page,
+                &scoped,
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.target",
+                    "parent comment container -> nested reply item",
+                ),
+                &TargetOptions::default().scope(list),
+            )
+            .await?;
+            return Ok(Some(resolved));
+        }
+        if scoped.len() > 1 {
+            return Err(drift_error(
+                "The protocol-selected comment is ambiguous.",
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.target",
+                    "parent comment container -> nested reply item",
+                ),
+                json!({ "candidate_count": scoped.len() }),
+            ));
+        }
+
+        // 2. Also inspect the comment list for exact DOM ID matches, or (after clicking expand)
+        //    newly revealed sibling reply items that were not present before expanding `parent_item`.
+        let (list_found, list_by_id, list_ambiguous) = self
+            .find_visible_matches(
+                list,
+                visible_reply_text,
+                reply_author,
+                target_reply_cid,
+                reply_ambiguous,
+            )
+            .await?;
+        if list_ambiguous {
+            *saw_ambiguous_unconfirmed = true;
+        }
+        let eligible: Vec<ElementId> = if list_by_id {
+            list_found
+        } else if expand_ops > 0 {
+            list_found
+                .into_iter()
+                .filter(|id| id != parent_item && !pre_expand_ids.contains(id.as_str()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if eligible.len() == 1 {
+            let resolved = require_target(
+                self.page,
+                &eligible,
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.target",
+                    "expanded parent comment -> nested reply item",
+                ),
+                &TargetOptions::default().scope(list),
+            )
+            .await?;
+            return Ok(Some(resolved));
+        }
+        if eligible.len() > 1 {
+            return Err(drift_error(
+                "The protocol-selected comment is ambiguous.",
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.target",
+                    "expanded parent comment -> nested reply item",
+                ),
+                json!({ "candidate_count": eligible.len() }),
+            ));
+        }
+        Ok(None)
     }
 
     /// Locate a unique comment item matching protocol `text` (and optional `author_name`) via bounded scroll.
@@ -1400,108 +1518,57 @@ impl<'a> CommentItemComponent<'a> {
 
         let mut expand_ops = 0usize;
         let mut saw_ambiguous_unconfirmed = false;
+        if let Some(resolved) = self
+            .resolve_nested_candidate(
+                &list,
+                &parent_item,
+                &visible_reply_text,
+                reply_author,
+                target_reply_cid,
+                reply_ambiguous,
+                expand_ops,
+                &pre_expand_ids,
+                &mut saw_ambiguous_unconfirmed,
+            )
+            .await?
+        {
+            return Ok((resolved, expand_ops));
+        }
+
         for _ in 0..15 {
-            // 1. Prefer candidates scoped directly inside the confirmed parent thread container.
-            let (scoped_raw, _, scoped_ambiguous) = self
-                .find_visible_matches(
-                    &parent_item,
-                    &visible_reply_text,
-                    reply_author,
-                    target_reply_cid,
-                    reply_ambiguous,
-                )
-                .await?;
-            if scoped_ambiguous {
-                saw_ambiguous_unconfirmed = true;
-            }
-            let scoped: Vec<ElementId> = scoped_raw
-                .into_iter()
-                .filter(|id| id != &parent_item)
-                .collect();
-            if scoped.len() == 1 {
-                let resolved = require_target(
-                    self.page,
-                    &scoped,
-                    &ComponentContext::new(
-                        Self::NAME,
-                        Self::VERSION,
-                        "video.comment.target",
-                        "parent comment container -> nested reply item",
-                    ),
-                    &TargetOptions::default().scope(&list),
-                )
-                .await?;
-                return Ok((resolved, expand_ops));
-            }
-            if scoped.len() > 1 {
-                return Err(drift_error(
-                    "The protocol-selected comment is ambiguous.",
-                    &ComponentContext::new(
-                        Self::NAME,
-                        Self::VERSION,
-                        "video.comment.target",
-                        "parent comment container -> nested reply item",
-                    ),
-                    json!({ "candidate_count": scoped.len() }),
-                ));
-            }
-
-            // 2. Also inspect the comment list for exact DOM ID matches, or (after clicking expand)
-            //    newly revealed sibling reply items that were not present before expanding `parent_item`.
-            let (list_found, list_by_id, list_ambiguous) = self
-                .find_visible_matches(
-                    &list,
-                    &visible_reply_text,
-                    reply_author,
-                    target_reply_cid,
-                    reply_ambiguous,
-                )
-                .await?;
-            if list_ambiguous {
-                saw_ambiguous_unconfirmed = true;
-            }
-            let eligible: Vec<ElementId> = if list_by_id {
-                list_found
-            } else if expand_ops > 0 {
-                list_found
-                    .into_iter()
-                    .filter(|id| id != &parent_item && !pre_expand_ids.contains(id.as_str()))
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if eligible.len() == 1 {
-                let resolved = require_target(
-                    self.page,
-                    &eligible,
-                    &ComponentContext::new(
-                        Self::NAME,
-                        Self::VERSION,
-                        "video.comment.target",
-                        "expanded parent comment -> nested reply item",
-                    ),
-                    &TargetOptions::default().scope(&list),
-                )
-                .await?;
-                return Ok((resolved, expand_ops));
-            }
-            if eligible.len() > 1 {
-                return Err(drift_error(
-                    "The protocol-selected comment is ambiguous.",
-                    &ComponentContext::new(
-                        Self::NAME,
-                        Self::VERSION,
-                        "video.comment.target",
-                        "expanded parent comment -> nested reply item",
-                    ),
-                    json!({ "candidate_count": eligible.len() }),
-                ));
-            }
-
             if !self.click_expand_replies(&parent_item).await? {
                 break;
             }
             expand_ops += 1;
+
+            let started = self.page.now_ms();
+            let wait_deadline = started.saturating_add(3_000);
+            loop {
+                if let Some(resolved) = self
+                    .resolve_nested_candidate(
+                        &list,
+                        &parent_item,
+                        &visible_reply_text,
+                        reply_author,
+                        target_reply_cid,
+                        reply_ambiguous,
+                        expand_ops,
+                        &pre_expand_ids,
+                        &mut saw_ambiguous_unconfirmed,
+                    )
+                    .await?
+                {
+                    return Ok((resolved, expand_ops));
+                }
+                let elapsed = self.page.now_ms().saturating_sub(started);
+                if elapsed >= 300 && self.visible_expand_button(&parent_item).await?.is_some() {
+                    break;
+                }
+                if self.page.now_ms() >= wait_deadline {
+                    break;
+                }
+                self.page.sleep_ms(150).await?;
+            }
         }
 
         if reply_ambiguous && saw_ambiguous_unconfirmed {

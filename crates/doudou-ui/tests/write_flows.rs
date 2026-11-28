@@ -1802,3 +1802,90 @@ async fn like_comment_handles_live_count_drift_and_stale_user_digged() {
         .expect("live unliked button with drifted count must succeed");
     assert_eq!(res["status"], "liked");
 }
+
+#[tokio::test]
+async fn like_comment_refuses_to_click_when_live_like_state_is_unknown() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.url = "https://www.douyin.com/video/777".to_owned();
+        s.add_element(MockElement::new(
+            "comment-list",
+            "DIV",
+            Some(bbox(700.0, 80.0, 520.0, 680.0)),
+        ));
+        s.add_element(
+            MockElement::new("c-item", "DIV", Some(bbox(710.0, 120.0, 500.0, 120.0)))
+                .with_parent("comment-list"),
+        );
+        s.add_element(
+            MockElement::new("c-text", "SPAN", Some(bbox(720.0, 130.0, 300.0, 24.0)))
+                .with_parent("c-item")
+                .with_text("目标评论"),
+        );
+        s.add_element(
+            MockElement::new("c-author", "SPAN", Some(bbox(720.0, 120.0, 120.0, 18.0)))
+                .with_parent("c-item")
+                .with_text("作者A"),
+        );
+        s.add_element(
+            MockElement::new("c-stats", "DIV", Some(bbox(715.0, 180.0, 200.0, 30.0)))
+                .with_parent("c-item"),
+        );
+        // No aria-pressed and no liked/unliked state marker.
+        s.add_element(
+            MockElement::new("c-like-btn", "BUTTON", Some(bbox(720.0, 182.0, 60.0, 24.0)))
+                .with_parent("c-stats"),
+        );
+        s.add_element(
+            MockElement::new("c-like-count", "P", Some(bbox(740.0, 184.0, 30.0, 20.0)))
+                .with_parent("c-like-btn")
+                .with_text("12"),
+        );
+        s.add_element(
+            MockElement::new("c-like-svg", "SVG", Some(bbox(722.0, 184.0, 16.0, 16.0)))
+                .with_parent("c-like-btn"),
+        );
+        s.bind_css(None, r#"[data-e2e="comment-list"]"#, ["comment-list"]);
+        s.bind_xpath(Some("c-text"), CommentItemComponent::ITEM_XPATH, ["c-item"]);
+        s.bind_css(
+            Some("c-item"),
+            CommentItemComponent::STATS_SELECTOR,
+            ["c-stats"],
+        );
+        s.bind_xpath(
+            Some("c-like-count"),
+            CommentItemComponent::LIKE_CONTROL_XPATH,
+            ["c-like-btn"],
+        );
+        s.bind_css(
+            Some("c-like-btn"),
+            CommentItemComponent::LIKE_EVIDENCE_SELECTOR,
+            ["c-like-svg"],
+        );
+    });
+    let session = MockUiSession::new(page);
+    let plan = json!({
+        "plan_id": "plan-like-unknown-state",
+        "operation": "video.comment.like",
+        "payload": {
+            "aweme_id": "777",
+            "comment": {
+                "cid": "c-1",
+                "text": "目标评论",
+                "digg_count": 12,
+                "user_digged": false,
+                "user": { "nickname": "作者A" },
+            },
+        },
+    });
+    let err = like_comment(&session, &plan)
+        .await
+        .expect_err("unknown live like state must not click toggle button");
+    assert_eq!(err.code, "COMMENT_LIKE_STATE_UNKNOWN");
+    assert_eq!(
+        session
+            .page
+            .with_state(|s| s.elements[&ElementId::from("c-like-btn")].click_calls),
+        0
+    );
+}

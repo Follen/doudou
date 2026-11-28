@@ -77,11 +77,39 @@ function isGlobalNpmInstall(packageRoot, platform = process.platform) {
   return normPkg === normGlobal || normPkg.startsWith(`${normGlobal}${path.sep}`);
 }
 
-function compareSemver(a, b) {
-  const pa = a.split("-")[0].split(".").map(Number);
-  const pb = b.split("-")[0].split(".").map(Number);
+export function compareSemver(a, b) {
+  const split = (raw) => {
+    const withoutBuild = String(raw || "").trim().replace(/^v/, "").split("+")[0];
+    const dash = withoutBuild.indexOf("-");
+    const coreStr = dash === -1 ? withoutBuild : withoutBuild.slice(0, dash);
+    const preStr = dash === -1 ? "" : withoutBuild.slice(dash + 1);
+    const core = coreStr.split(".").map((part) => Number(part) || 0);
+    const pre = preStr ? preStr.split(".") : [];
+    return { core, pre };
+  };
+  const va = split(a);
+  const vb = split(b);
   for (let i = 0; i < 3; i += 1) {
-    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+    if ((va.core[i] || 0) !== (vb.core[i] || 0)) {
+      return (va.core[i] || 0) - (vb.core[i] || 0);
+    }
+  }
+  if (va.pre.length === 0 && vb.pre.length === 0) return 0;
+  if (va.pre.length === 0) return 1;
+  if (vb.pre.length === 0) return -1;
+  const maxLen = Math.max(va.pre.length, vb.pre.length);
+  for (let i = 0; i < maxLen; i += 1) {
+    if (i >= va.pre.length) return -1;
+    if (i >= vb.pre.length) return 1;
+    const ia = va.pre[i];
+    const ib = vb.pre[i];
+    if (ia === ib) continue;
+    const na = /^\d+$/.test(ia);
+    const nb = /^\d+$/.test(ib);
+    if (na && nb) return Number(ia) - Number(ib);
+    if (na) return -1;
+    if (nb) return 1;
+    return ia < ib ? -1 : 1;
   }
   return 0;
 }

@@ -611,22 +611,71 @@ fn find_on_path(executable: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn query_windows_registry_default(key: &str) -> Option<PathBuf> {
-    use std::os::windows::process::CommandExt as _;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 
-    let output = std::process::Command::new("reg")
-        .args(["query", key, "/ve"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
+    const HKEY_CURRENT_USER: isize = 0x8000_0001_u32 as i32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x8000_0002_u32 as i32 as isize;
+    const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+    const RRF_RT_REG_EXPAND_SZ: u32 = 0x0000_0004;
+    const ERROR_SUCCESS: i32 = 0;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            lp_value: *const u16,
+            dw_flags: u32,
+            pdw_type: *mut u32,
+            pv_data: *mut u8,
+            pcb_data: *mut u32,
+        ) -> i32;
+    }
+
+    let (root, subkey) = if let Some(rest) = key.strip_prefix(r"HKCU\") {
+        (HKEY_CURRENT_USER, rest)
+    } else {
+        (HKEY_LOCAL_MACHINE, key.strip_prefix(r"HKLM\")?)
+    };
+
+    let subkey_wide: Vec<u16> = OsStr::new(subkey)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    let mut buf = vec![0u16; 512];
+    let mut byte_len = u32::try_from(buf.len() * 2).ok()?;
+
+    // SAFETY: Standard Win32 advapi32 RegGetValueW reading a NUL-terminated UTF-16 string
+    // into a stack/heap buffer sized by `byte_len`.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            subkey_wide.as_ptr(),
+            std::ptr::null(),
+            flags,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &raw mut byte_len,
+        )
+    };
+    if status != ERROR_SUCCESS || byte_len < 2 {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_reg_query_default_value(&stdout).map(PathBuf::from)
+    let char_len = (byte_len as usize / 2).min(buf.len());
+    let slice = &buf[..char_len];
+    let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    let raw = OsString::from_wide(&slice[..trimmed_len])
+        .to_string_lossy()
+        .trim()
+        .trim_matches('"')
+        .to_owned();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
 }
 
 /// Parse the default `(Default)` string value from Windows `reg query <key> /ve` output.
@@ -659,10 +708,10 @@ pub fn parse_reg_query_default_value(stdout: &str) -> Option<String> {
 pub fn probe_chrome_version(path: &Path) -> Option<String> {
     #[cfg(windows)]
     {
-        if let Some(version) = probe_pe_version_from_file(path) {
+        if let Some(version) = probe_sibling_version_dir(path) {
             return Some(version);
         }
-        if let Some(version) = probe_sibling_version_dir(path) {
+        if let Some(version) = probe_pe_version_from_file(path) {
             return Some(version);
         }
         None

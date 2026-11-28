@@ -23,6 +23,45 @@ pub use introspect::{
     build_schema, error_code_catalog, format_search_text, search_cli,
 };
 
+/// Execute the `doudou` CLI synchronously, avoiding Tokio multi-thread pool startup for
+/// `--version`, `--help`, `cli search`/`cli schema`, and single-flight CLI commands.
+pub fn run_sync() -> i32 {
+    disable_std_handle_inheritance();
+    let cli = Cli::parse();
+    if let Commands::Cli { command } = &cli.command {
+        return run_meta(command);
+    }
+
+    let is_broker_serve = matches!(
+        &cli.command,
+        Commands::Broker {
+            command: BrokerCommand::Serve { .. }
+        }
+    );
+    let runtime = if is_broker_serve {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    };
+
+    match runtime {
+        Ok(rt) => rt.block_on(run_parsed(&cli)),
+        Err(err) => {
+            let error = doudou_core::DoudouError::new(
+                "RUNTIME_INIT_FAILED",
+                format!("Failed initializing async runtime: {err}"),
+            );
+            emit(&error.as_event());
+            error.exit_code
+        }
+    }
+}
+
 /// Execute the `doudou` CLI from process arguments and return the POSIX/Windows exit code.
 pub async fn run() -> i32 {
     disable_std_handle_inheritance();

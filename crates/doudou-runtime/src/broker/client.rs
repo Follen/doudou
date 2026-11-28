@@ -295,11 +295,13 @@ impl BrokerClient {
             .expect("launcher_process_identity lock poisoned") = process_identity(child.id());
 
         let deadline = Instant::now() + self.start_timeout;
+        let mut poll_ms = 5u64;
         while Instant::now() < deadline {
             if let Some(desc) = self.descriptor() {
                 return Ok(desc);
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+            poll_ms = (poll_ms * 2).min(100);
         }
 
         let tail = fs::read_to_string(&self.paths.broker_stderr)

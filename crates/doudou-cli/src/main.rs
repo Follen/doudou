@@ -2,8 +2,7 @@
 
 use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    let code = doudou_cli::run().await;
+fn main() -> ExitCode {
+    let code = doudou_cli::run_sync();
     u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from)
 }

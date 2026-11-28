@@ -708,8 +708,9 @@ pub async fn auth_start(
                 persist_qr_png(home, data_root, profile_name, &png_bytes)?;
             let page_url = page.current_url().await.unwrap_or_default();
             let terminal_qr = panel.qr_matrix.as_deref().and_then(render_qr_terminal);
+            let qr_expired = panel.qr_expired || telemetry.qr_status.as_deref() == Some("expired");
             let payload = json!({
-                "status": if panel.qr_expired { "qr_expired" } else { "qr_ready" },
+                "status": if qr_expired { "qr_expired" } else { "qr_ready" },
                 "profile_id": profile_name,
                 "qr_image_path": versioned.display().to_string(),
                 "qr_latest_path": latest.display().to_string(),

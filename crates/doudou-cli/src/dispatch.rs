@@ -532,29 +532,40 @@ async fn handle_session_auth(
     }
 }
 
+fn format_terminal_qr_notice(payload: &Value) -> Option<String> {
+    let qr = payload
+        .get("qr_terminal")
+        .and_then(Value::as_str)
+        .or_else(|| payload.get("qr_text").and_then(Value::as_str))
+        .filter(|s| !s.trim().is_empty());
+    let path = payload
+        .get("qr_latest_path")
+        .or_else(|| payload.get("qr_image_path"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (qr, path) {
+        (Some(matrix), Some(png)) => Some(format!(
+            "\n{matrix}\n\n请用手机抖音扫码登录（约 60 秒有效） | PNG: {png}"
+        )),
+        (Some(matrix), None) => Some(format!(
+            "\n{matrix}\n\n请用手机抖音扫码登录（约 60 秒有效）"
+        )),
+        (None, Some(png)) => Some(format!(
+            "终端二维码暂不可绘制，请打开以下 PNG 图片并用手机抖音扫码登录（约 60 秒有效）：{png}"
+        )),
+        (None, None) => None,
+    }
+}
+
 fn maybe_print_terminal_qr(payload: &Value, force: bool, auto_on_tty: bool) {
     use std::io::IsTerminal as _;
     let should_print = force || (auto_on_tty && std::io::stderr().is_terminal());
     if !should_print {
         return;
     }
-    let Some(qr) = payload
-        .get("qr_terminal")
-        .and_then(Value::as_str)
-        .or_else(|| payload.get("qr_text").and_then(Value::as_str))
-    else {
-        return;
-    };
-    let path = payload
-        .get("qr_latest_path")
-        .or_else(|| payload.get("qr_image_path"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    eprintln!("\n{qr}\n");
-    if path.is_empty() {
-        eprintln!("请用手机抖音扫码登录（约 60 秒有效）");
-    } else {
-        eprintln!("请用手机抖音扫码登录（约 60 秒有效） | PNG: {path}");
+    if let Some(notice) = format_terminal_qr_notice(payload) {
+        eprintln!("{notice}");
     }
 }
 
@@ -604,14 +615,26 @@ async fn run_headless_login(
             true,
         )
         .await?;
-    let started = broker_result(&start_resp);
+    let mut started = broker_result(&start_resp);
+    if started.get("status").and_then(Value::as_str) == Some("qr_expired") {
+        let refreshed_resp = client
+            .request_async(
+                "session.auth.refresh_qr",
+                json!({}),
+                CommandSemantics::Control,
+                None,
+                true,
+            )
+            .await?;
+        started = broker_result(&refreshed_resp);
+    }
     let state = started
         .get("status")
         .and_then(Value::as_str)
         .unwrap_or_default();
     if matches!(
         state,
-        "authenticated" | "sms_required" | "verification_required"
+        "authenticated" | "sms_required" | "verification_required" | "qr_expired"
     ) {
         return finalize_headless_login_result(started);
     }
@@ -1340,4 +1363,46 @@ async fn handle_page_doctor(home: &Path, data_root: &Path, args: &PageDoctorArgs
         )
         .await?;
     Ok(broker_result(&resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+    use serde_json::json;
+
+    use super::{Cli, finalize_headless_login_result, format_terminal_qr_notice};
+
+    #[test]
+    fn session_logout_alias_is_removed_and_session_close_parses() {
+        assert!(Cli::try_parse_from(["doudou", "session", "logout", "--profile", "work"]).is_err());
+        assert!(Cli::try_parse_from(["doudou", "session", "close", "--profile", "work"]).is_ok());
+    }
+
+    #[test]
+    fn format_terminal_qr_notice_falls_back_to_png_path_when_matrix_absent() {
+        let png_only = json!({
+            "qr_terminal": null,
+            "qr_text": null,
+            "qr_latest_path": "/tmp/latest-qr.png",
+        });
+        let notice = format_terminal_qr_notice(&png_only).expect("png notice");
+        assert!(notice.contains("/tmp/latest-qr.png"));
+
+        let matrix_and_png = json!({
+            "qr_terminal": "##\n##",
+            "qr_latest_path": "/tmp/latest-qr.png",
+        });
+        let combined = format_terminal_qr_notice(&matrix_and_png).expect("combined notice");
+        assert!(combined.contains("##\n##"));
+        assert!(combined.contains("/tmp/latest-qr.png"));
+
+        assert!(format_terminal_qr_notice(&json!({})).is_none());
+    }
+
+    #[test]
+    fn finalize_headless_login_rejects_qr_expired() {
+        let err = finalize_headless_login_result(json!({ "status": "qr_expired" }))
+            .expect_err("qr_expired must fail");
+        assert_eq!(err.code, "AUTH_LOGIN_TIMEOUT");
+    }
 }

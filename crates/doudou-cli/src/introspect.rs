@@ -267,7 +267,7 @@ fn command_contract(path: &str) -> CommandContract {
             broker_command: Some("shutdown"),
             two_phase_write: false,
             error_codes: &["PROFILE_NOT_FOUND", "BROKER_STOP_TIMEOUT"],
-            keywords: &["logout", "stop", "shutdown", "chrome"],
+            keywords: &["close", "stop", "shutdown", "chrome"],
         },
         "broker list" => CommandContract {
             semantics: "local",

@@ -323,10 +323,7 @@ pub enum SessionCommand {
     },
 
     /// Gracefully close the profile's active browser session and stop its broker process.
-    #[command(
-        visible_alias = "logout",
-        after_help = "EXAMPLE:\n  doudou session close --profile work"
-    )]
+    #[command(after_help = "EXAMPLE:\n  doudou session close --profile work")]
     Close {
         /// Profile name.
         #[arg(long, value_name = "NAME")]

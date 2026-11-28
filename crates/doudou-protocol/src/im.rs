@@ -709,6 +709,7 @@ pub fn normalize_message(data: &[u8], expected_conversation: &str) -> Option<Val
     Some(json!({
         "schema": "doudou.message.v2",
         "message_id": message_id.to_string(),
+        "index_in_conversation": get_field(&fields, 4, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
         "conversation_id": conversation_id,
         "conversation_type": get_field(&fields, 2, Some(0)).and_then(Field::as_varint),
         "conversation_short_id": get_field(&fields, 5, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),

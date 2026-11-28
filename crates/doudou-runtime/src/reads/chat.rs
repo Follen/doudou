@@ -846,6 +846,38 @@ pub async fn collect_messages(
     max_pages: usize,
     download_images: bool,
 ) -> Result<Value> {
+    collect_messages_for_target(
+        session,
+        home,
+        data_root,
+        profile,
+        target,
+        from_time,
+        to_time,
+        max_pages,
+        download_images,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Collect messages for `target` conversation with optional targeted early-stop on
+/// `stop_at_message_id` and optional starting `start_anchor` cursor for historical readback.
+#[allow(clippy::too_many_arguments)]
+pub async fn collect_messages_for_target(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    target: &str,
+    from_time: Option<&str>,
+    to_time: Option<&str>,
+    max_pages: usize,
+    download_images: bool,
+    stop_at_message_id: Option<&str>,
+    start_anchor: Option<u64>,
+) -> Result<Value> {
     let lower_ms = from_time.map(parse_rfc3339_ms).transpose()?;
     let upper_ms = to_time.map(parse_rfc3339_ms).transpose()?;
     if let (Some(lower), Some(upper)) = (lower_ms, upper_ms)
@@ -884,8 +916,11 @@ pub async fn collect_messages(
 
     let mut messages_by_id: HashMap<String, Value> = HashMap::new();
     let mut pages: Vec<Value> = Vec::new();
-    let mut anchor: i64 = 0;
+    let mut anchor: i64 = start_anchor
+        .and_then(|value| i64::try_from(value).ok())
+        .unwrap_or(0);
     let mut reached_end = false;
+    let mut found_target = false;
 
     for page_number in 1..=max_pages {
         let (endpoint, command, request_bytes) = if is_request {
@@ -988,11 +1023,15 @@ pub async fn collect_messages(
         for item in &batch {
             let created = value_as_i64(item.get("create_time_ms"));
             oldest = Some(oldest.map_or(created, |cur| cur.min(created)));
+            let mid = value_as_non_empty_str(item.get("message_id"));
+            let is_target = stop_at_message_id.is_some() && mid.as_deref() == stop_at_message_id;
+            if is_target {
+                found_target = true;
+            }
             let in_lower = lower_ms.is_none_or(|lo| created >= lo);
             let in_upper = upper_ms.is_none_or(|hi| created <= hi);
-            if in_lower
-                && in_upper
-                && let Some(mid) = value_as_non_empty_str(item.get("message_id"))
+            if (is_target || (in_lower && in_upper))
+                && let Some(mid) = mid
             {
                 messages_by_id.insert(mid, item.clone());
             }
@@ -1028,7 +1067,7 @@ pub async fn collect_messages(
 
         let reached_lower_bound =
             lower_ms.is_some() && oldest.is_some_and(|old| old < lower_ms.unwrap_or(0));
-        if !has_more || reached_lower_bound {
+        if found_target || !has_more || reached_lower_bound {
             reached_end = true;
             break;
         }
@@ -1168,6 +1207,7 @@ pub async fn collect_messages(
         "conversation": conversation,
         "pages": pages,
         "message_count": ordered.len(),
+        "target_message_found": found_target,
         "unknown_field_inventory": inventory,
         "images": {
             "attempted": attempted,

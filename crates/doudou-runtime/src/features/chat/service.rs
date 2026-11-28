@@ -23,7 +23,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cdp_ui_bridge::CdpUiSession;
 use crate::reads::chat::{
-    collect_messages, list_conversations, refresh_session_index, resolve_session_self_uid,
+    collect_messages, collect_messages_for_target, list_conversations, refresh_session_index,
+    resolve_session_self_uid,
 };
 
 /// RAII drop guard ensuring an [`doudou_storage::PlanStatus::Executing`] plan is transitioned
@@ -173,6 +174,30 @@ pub(crate) async fn collect_readback(
     conversation: &Value,
     since_ms: Option<i64>,
 ) -> Result<(Value, Vec<Value>)> {
+    collect_readback_for_message(
+        session,
+        home,
+        data_root,
+        profile,
+        conversation,
+        since_ms,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn collect_readback_for_message(
+    session: &Arc<AsyncMutex<ChromeSession>>,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversation: &Value,
+    since_ms: Option<i64>,
+    target_message_id: Option<&str>,
+    target_index: Option<u64>,
+) -> Result<(Value, Vec<Value>)> {
     let now = Utc::now();
     let lower = match since_ms {
         Some(ms) if ms > 0 => DateTime::from_timestamp_millis(ms).map_or_else(
@@ -182,21 +207,71 @@ pub(crate) async fn collect_readback(
         _ => now - ChronoDuration::minutes(10),
     };
     let upper = now + ChronoDuration::minutes(2);
+    let lower_rfc3339 = lower.to_rfc3339();
+    let upper_rfc3339 = upper.to_rfc3339();
     let conv_id = value_as_string(conversation.get("conversation_id"));
+    let target_mid = target_message_id.map(str::trim).filter(|s| !s.is_empty());
+
     let run = {
         let mut guard = session.lock().await;
-        collect_messages(
-            &mut guard,
-            home,
-            data_root,
-            profile,
-            &conv_id,
-            Some(&lower.to_rfc3339()),
-            Some(&upper.to_rfc3339()),
-            10,
-            false,
-        )
-        .await?
+        if let (Some(mid), Some(idx)) = (target_mid, target_index.filter(|v| *v > 0)) {
+            let anchored = collect_messages_for_target(
+                &mut guard,
+                home,
+                data_root,
+                profile,
+                &conv_id,
+                Some(&lower_rfc3339),
+                Some(&upper_rfc3339),
+                3,
+                false,
+                Some(mid),
+                Some(idx.saturating_add(1)),
+            )
+            .await;
+            match anchored {
+                Ok(run)
+                    if run
+                        .get("target_message_found")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false) =>
+                {
+                    run
+                }
+                _ => {
+                    collect_messages_for_target(
+                        &mut guard,
+                        home,
+                        data_root,
+                        profile,
+                        &conv_id,
+                        Some(&lower_rfc3339),
+                        Some(&upper_rfc3339),
+                        100,
+                        false,
+                        Some(mid),
+                        None,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            let max_pages = if target_mid.is_some() { 100 } else { 10 };
+            collect_messages_for_target(
+                &mut guard,
+                home,
+                data_root,
+                profile,
+                &conv_id,
+                Some(&lower_rfc3339),
+                Some(&upper_rfc3339),
+                max_pages,
+                false,
+                target_mid,
+                None,
+            )
+            .await?
+        }
     };
     let stored = read_messages(home, data_root, profile, conversation)?;
     Ok((run, stored))
@@ -772,6 +847,7 @@ pub fn plan_like_for_conversation(
             "conversation": annotated_conversation,
             "message": {
                 "message_id": message.get("message_id").cloned().unwrap_or(Value::Null),
+                "index_in_conversation": message.get("index_in_conversation").cloned().unwrap_or(Value::Null),
                 "text": message.get("text").cloned().unwrap_or(Value::Null),
                 "text_duplicate_count": text_duplicate_count,
                 "property_list": message.get("property_list").cloned().unwrap_or(Value::Null),
@@ -954,13 +1030,32 @@ pub async fn execute_like(
             like_message(&ui_session, &plan_json).await
         },
         move |confirmed, since_ms| async move {
-            collect_readback(
+            let target_mid =
+                confirmed
+                    .payload
+                    .pointer("/message/message_id")
+                    .and_then(|v| match v {
+                        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+                        Value::Number(n) => Some(n.to_string()),
+                        _ => None,
+                    });
+            let target_index = confirmed
+                .payload
+                .pointer("/message/index_in_conversation")
+                .and_then(|v| match v {
+                    Value::Number(n) => n.as_u64(),
+                    Value::String(s) => s.trim().parse::<u64>().ok(),
+                    _ => None,
+                });
+            collect_readback_for_message(
                 &readback_session,
                 &home_buf,
                 &root_buf,
                 &profile_str,
                 &confirmed.payload["conversation"],
                 since_ms,
+                target_mid.as_deref(),
+                target_index,
             )
             .await
         },

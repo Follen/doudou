@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    BrokerCommand, Cli, CliMetaCommand, Commands, ProfileCommand, SessionAuthCommand,
+    BrokerCommand, ChatCommand, Cli, CliMetaCommand, Commands, ProfileCommand, SessionAuthCommand,
     SessionCommand, VideoCommand,
 };
 use crate::dispatch::{command_name, dispatch_with_roots};
@@ -62,7 +62,8 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
                 }
         ),
         Commands::Video { command } => matches!(command, VideoCommand::Collect { .. }),
-        Commands::Protocol { .. } | Commands::Chat { .. } | Commands::Stdio => false,
+        Commands::Chat { command } => matches!(command, ChatCommand::Diagnose(_)),
+        Commands::Protocol { .. } | Commands::Stdio => false,
     }
 }
 
@@ -355,5 +356,23 @@ mod tests {
                 .unwrap_or("")
                 .starts_with("doudou ")
         );
+
+        let diagnose_cli = Cli::try_parse_from(["doudou", "chat", "diagnose", "--profile", "work"])
+            .expect("parse chat diagnose");
+        assert!(is_stdio_read_only(&diagnose_cli.command));
+
+        let send_cli = Cli::try_parse_from([
+            "doudou",
+            "chat",
+            "send",
+            "--profile",
+            "work",
+            "--recipient",
+            "Alpha",
+            "--text",
+            "hi",
+        ])
+        .expect("parse chat send");
+        assert!(!is_stdio_read_only(&send_cli.command));
     }
 }

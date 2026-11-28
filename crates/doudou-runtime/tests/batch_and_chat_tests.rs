@@ -1479,3 +1479,186 @@ async fn single_direct_chat_like_and_exact_id_send_work_via_session_account_uid(
     .expect_err("target_by_id must reject display_name match");
     assert_eq!(send_err.code, "RECIPIENT_NOT_FOUND");
 }
+
+#[tokio::test]
+async fn targeted_message_like_readback_handles_deep_group_history_and_anchor_jump() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "active-group", None).expect("profile");
+
+    let conversation = json!({
+        "conversation_id": "group:active",
+        "conversation_short_id": "777",
+        "conversation_type": 2,
+        "kind": "group",
+        "inbox": "established",
+        "display_name": "活跃大群",
+    });
+    write_conversation_index(
+        &home,
+        &root,
+        "active-group",
+        std::slice::from_ref(&conversation),
+    )
+    .expect("write index");
+    doudou_storage::write_session_index_snapshot(
+        &home,
+        &root,
+        "active-group",
+        &json!({
+            "schema": "doudou.session-index-snapshot.v1",
+            "profile_id": "active-group",
+            "completed_at": doudou_core::utc_now(),
+            "conversation_count": 1,
+            "direct_count": 0,
+            "group_count": 1,
+            "inbox_count": 0,
+            "browser_initialization_count": 1,
+        }),
+    )
+    .expect("write snapshot");
+
+    let encode_cmd301_page =
+        |msg_id: u64, index_in_conv: u64, create_ms: u64, next_cursor: u64, has_more: bool| {
+            let msg = encode_fields(&[
+                string_field(1, "group:active"),
+                varint_field(2, 2),
+                varint_field(3, msg_id),
+                varint_field(4, index_in_conv),
+                varint_field(5, 777),
+                varint_field(6, 7),
+                varint_field(7, 500),
+                string_field(8, r#"{"text":"old message"}"#),
+                varint_field(10, create_ms),
+            ]);
+            let body = encode_fields(&[
+                bytes_field(1, msg),
+                varint_field(2, next_cursor),
+                varint_field(3, u64::from(has_more)),
+            ]);
+            let resp = encode_fields(&[
+                varint_field(1, 301),
+                varint_field(3, 0),
+                string_field(4, "OK"),
+                bytes_field(6, encode_fields(&[bytes_field(301, body)])),
+            ]);
+            CdpFetchResponse {
+                status: 200,
+                ok: true,
+                headers: BTreeMap::new(),
+                body_text: None,
+                body_base64: Some(base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    resp,
+                )),
+            }
+        };
+
+    let paths = profile_paths(&home, &root, "active-group").expect("paths");
+    let fake = FakeBrowserSession::authenticated(paths);
+    fake.fake_page()
+        .push_captured_exchange(CapturedNetworkExchange {
+            request_id: "init-active".to_owned(),
+            url: "https://imapi.douyin.com/v1/message/get_message_by_init".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(encode_fields(&[varint_field(1, 200)])),
+            response_body: Some(vec![8, 1]),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+
+    // 1. Anchored lookup finds old message on page 1 (anchor = 101) even though has_more=true.
+    fake.fake_page().push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(encode_cmd301_page(
+            999_001,
+            100,
+            1_700_000_000_000,
+            99,
+            true,
+        )),
+    );
+    let mut session = fake.into_chrome_session();
+    let anchored_run = doudou_runtime::reads::chat::collect_messages_for_target(
+        &mut session,
+        &home,
+        &root,
+        "active-group",
+        "group:active",
+        Some("2023-11-14T22:12:20Z"),
+        Some("2026-11-28T23:59:59Z"),
+        3,
+        false,
+        Some("999001"),
+        Some(101),
+    )
+    .await
+    .expect("anchored readback succeeds in 1 page");
+    assert_eq!(anchored_run["target_message_found"], true);
+    assert_eq!(anchored_run["pages"].as_array().expect("pages").len(), 1);
+    assert_eq!(anchored_run["pages"][0]["anchor_in"], "101");
+
+    // 2. Without an anchor, scanning 12 pages (> old 10-page cap) succeeds and stops immediately on page 12.
+    let paths2 = profile_paths(&home, &root, "active-group").expect("paths2");
+    let fake2 = FakeBrowserSession::authenticated(paths2);
+    fake2
+        .fake_page()
+        .push_captured_exchange(CapturedNetworkExchange {
+            request_id: "init-active-2".to_owned(),
+            url: "https://imapi.douyin.com/v1/message/get_message_by_init".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(encode_fields(&[varint_field(1, 200)])),
+            response_body: Some(vec![8, 1]),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+    for page_idx in 1..=11u64 {
+        fake2.fake_page().push_fetch_result(
+            doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+            Ok(encode_cmd301_page(
+                999_900 - page_idx,
+                1000 - page_idx,
+                1_700_010_000_000 - page_idx * 1000,
+                1000 - page_idx,
+                true,
+            )),
+        );
+    }
+    fake2.fake_page().push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(encode_cmd301_page(
+            999_001,
+            100,
+            1_700_000_000_000,
+            99,
+            true,
+        )),
+    );
+    let mut session2 = fake2.into_chrome_session();
+    let deep_run = doudou_runtime::reads::chat::collect_messages_for_target(
+        &mut session2,
+        &home,
+        &root,
+        "active-group",
+        "group:active",
+        Some("2023-11-14T22:12:20Z"),
+        Some("2026-11-28T23:59:59Z"),
+        100,
+        false,
+        Some("999001"),
+        None,
+    )
+    .await
+    .expect("deep targeted readback succeeds on page 12");
+    assert_eq!(deep_run["target_message_found"], true);
+    assert_eq!(deep_run["pages"].as_array().expect("pages").len(), 12);
+}

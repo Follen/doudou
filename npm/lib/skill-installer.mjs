@@ -290,6 +290,7 @@ export async function ensureSkill({ packageRoot, target }) {
       updateManagedFilesInPlace(distribution.sourceSkill, target, distribution, stamp);
       return { status: "updated", target, distribution };
     }
+    let preCreatedEmptyDir = false;
     if (exists) {
       const targetCheck = verifySkill(target, distribution.manifest);
       if (targetCheck.valid) {
@@ -299,9 +300,15 @@ export async function ensureSkill({ packageRoot, target }) {
         }
         throw new Error(`The Skill target is managed by ${stamp.package_name}.`);
       }
-      throw new Error(
-        `The Skill target already exists and is not a matching managed doudou Skill: ${target}`,
-      );
+      preCreatedEmptyDir =
+        !stamp &&
+        fs.lstatSync(target).isDirectory() &&
+        fs.readdirSync(target).length === 0;
+      if (!preCreatedEmptyDir) {
+        throw new Error(
+          `The Skill target already exists and is not a matching managed doudou Skill: ${target}`,
+        );
+      }
     }
 
     const parent = path.dirname(target);
@@ -332,7 +339,11 @@ export async function ensureSkill({ packageRoot, target }) {
       if (movedOld) {
         fs.rmSync(backup, { recursive: true, force: true });
       }
-      return { status: exists ? "upgraded" : "installed", target, distribution };
+      return {
+        status: exists && !preCreatedEmptyDir ? "upgraded" : "installed",
+        target,
+        distribution,
+      };
     } finally {
       fs.rmSync(staging, { recursive: true, force: true });
       if (movedOld && fs.existsSync(backup) && !fs.existsSync(target)) {

@@ -478,3 +478,24 @@ test("launcher CLI rejects missing --data-root value before uninstall and prints
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("ensureSkill installs into a pre-created empty directory but still rejects non-empty unmanaged directories", async () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-empty-skill-dir-"));
+  try {
+    const emptyTarget = path.join(temp, "precreated-empty");
+    fs.mkdirSync(emptyTarget, { recursive: true });
+    const installed = await ensureSkill({ packageRoot, target: emptyTarget });
+    assert.equal(installed.status, "installed");
+    assert.ok(fs.existsSync(path.join(emptyTarget, "SKILL.md")));
+
+    const nonEmptyTarget = path.join(temp, "non-empty-unmanaged");
+    fs.mkdirSync(nonEmptyTarget, { recursive: true });
+    fs.writeFileSync(path.join(nonEmptyTarget, "notes.txt"), "keep me", "utf8");
+    await assert.rejects(
+      () => ensureSkill({ packageRoot, target: nonEmptyTarget }),
+      /not a matching managed doudou Skill/,
+    );
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

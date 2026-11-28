@@ -26,7 +26,7 @@ pub use paths::{
 pub use records::{Conversation, ConversationKind, Identity, conversation_kind};
 pub use resolver::{
     default_local_message_window, default_message_window, infer_self_uid, parse_selection,
-    resolve_conversation, resolve_message,
+    resolve_conversation, resolve_conversation_by_id, resolve_message,
 };
 
 #[cfg(test)]
@@ -124,6 +124,28 @@ mod tests {
         );
         assert_eq!(
             resolve_conversation(&convs, "missing").unwrap_err().code,
+            "RECIPIENT_NOT_FOUND"
+        );
+    }
+
+    #[test]
+    fn resolve_conversation_by_id_never_falls_back_to_display_name() {
+        let convs = vec![
+            json!({"conversation_id": "20269999", "display_name": "2026"}),
+            json!({"conversation_id": "0:1:10:20", "display_name": "Alice"}),
+        ];
+        assert_eq!(
+            resolve_conversation_by_id(&convs, "20269999").unwrap()["display_name"],
+            "2026"
+        );
+        assert_eq!(
+            resolve_conversation_by_id(&convs, "2026").unwrap_err().code,
+            "RECIPIENT_NOT_FOUND"
+        );
+        assert_eq!(
+            resolve_conversation_by_id(&convs, "Alice")
+                .unwrap_err()
+                .code,
             "RECIPIENT_NOT_FOUND"
         );
     }

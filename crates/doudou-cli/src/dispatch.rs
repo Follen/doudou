@@ -41,13 +41,22 @@ fn require_target(
     conversation_id: Option<&str>,
     recipient: Option<&str>,
     conversation: Option<&str>,
-) -> Result<String> {
-    conversation_id
-        .or(recipient)
+) -> Result<(String, bool)> {
+    if let Some(id) = conversation_id {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return Err(DoudouError::new(
+                "MISSING_ARGUMENT",
+                "A non-empty conversation ID is required.",
+            ));
+        }
+        return Ok((trimmed.to_owned(), true));
+    }
+    recipient
         .or(conversation)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
+        .map(|value| (value.to_owned(), false))
         .ok_or_else(|| {
             DoudouError::new(
                 "MISSING_ARGUMENT",
@@ -896,7 +905,7 @@ async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<V
             .await?;
         return Ok(broker_result(&resp));
     }
-    let target = require_target(
+    let (target, target_by_id) = require_target(
         args.conversation_id.as_deref(),
         args.recipient.as_deref(),
         None,
@@ -911,6 +920,7 @@ async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<V
             "chat.send.preview",
             json!({
                 "target": target,
+                "target_by_id": target_by_id,
                 "text": args.text,
                 "image": image,
                 "reply": args.reply,
@@ -955,11 +965,12 @@ async fn handle_send_batch(home: &Path, data_root: &Path, args: &SendBatchArgs) 
             .await?;
         return Ok(broker_result(&resp));
     }
-    let raw_targets = args
-        .conversation_ids
-        .as_deref()
-        .or(args.recipients.as_deref())
-        .unwrap_or("");
+    let targets_by_id = args.conversation_ids.is_some();
+    let raw_targets = if targets_by_id {
+        args.conversation_ids.as_deref().unwrap_or("")
+    } else {
+        args.recipients.as_deref().unwrap_or("")
+    };
     let targets: Vec<String> = raw_targets
         .split(',')
         .map(str::trim)
@@ -971,6 +982,7 @@ async fn handle_send_batch(home: &Path, data_root: &Path, args: &SendBatchArgs) 
             "chat.send.batch.preview",
             json!({
                 "targets": targets,
+                "targets_by_id": targets_by_id,
                 "text": args.text,
             }),
             CommandSemantics::Read,
@@ -996,7 +1008,7 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
             .await?;
         return Ok(broker_result(&resp));
     }
-    let target = require_target(
+    let (target, target_by_id) = require_target(
         args.conversation_id.as_deref(),
         args.recipient.as_deref(),
         None,
@@ -1006,6 +1018,7 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
             "chat.send.preview",
             json!({
                 "target": target,
+                "target_by_id": target_by_id,
                 "text": args.text,
                 "reply": args.message,
                 "at": [],

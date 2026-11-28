@@ -256,13 +256,121 @@ pub async fn resolve_user_identities(
     Ok(identities)
 }
 
+/// Douyin web Passport endpoint returning the logged-in account's numeric `user_id_str`.
+pub const ACCOUNT_INFO_ENDPOINT: &str = "https://www.douyin.com/passport/web/account/info/";
+
+/// Douyin web self-profile endpoint returning the logged-in account's `user.uid`.
+pub const SELF_PROFILE_ENDPOINT: &str = "https://www.douyin.com/aweme/v1/web/user/profile/self/";
+
+fn valid_numeric_uid(value: Option<&Value>) -> Option<String> {
+    let text = value_as_non_empty_str(value)?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "0" || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+/// Extract the logged-in account's numeric UID from a Douyin `/passport/web/account/info/`
+/// or `/aweme/v1/web/user/profile/self/` JSON response.
+pub fn extract_self_uid_from_account_payload(root: &Value) -> Option<String> {
+    if !root.is_object() {
+        return None;
+    }
+    if let Some(status_code) = root.get("status_code").and_then(Value::as_i64)
+        && status_code != 0
+    {
+        return None;
+    }
+    if let Some(message) = root.get("message").and_then(Value::as_str)
+        && !message.eq_ignore_ascii_case("success")
+        && root.get("error_code").and_then(Value::as_i64) != Some(0)
+    {
+        return None;
+    }
+    for pointer in [
+        "/data/user_id_str",
+        "/data/user_id",
+        "/data/uid",
+        "/user/uid",
+        "/user/user_id_str",
+        "/user/user_id",
+        "/user_info/uid",
+        "/user_info/user_id_str",
+        "/user_info/user_id",
+    ] {
+        if let Some(uid) = valid_numeric_uid(root.pointer(pointer)) {
+            return Some(uid);
+        }
+    }
+    None
+}
+
+/// Resolve the logged-in account's numeric UID from captured account/profile responses or live
+/// Douyin web account endpoints, returning `None` if unavailable so callers can fall back to
+/// conversation-index inference.
+pub async fn resolve_session_self_uid(session: &mut ChromeSession) -> Option<String> {
+    for ex in session.captured_exchanges().into_iter().rev() {
+        if ex.status != Some(200) {
+            continue;
+        }
+        let is_account_endpoint = ex.url.contains("/passport/web/account/info")
+            || ex.url.contains("/aweme/v1/web/user/profile/self");
+        if !is_account_endpoint {
+            continue;
+        }
+        let Some(body) = ex.response_body.as_deref() else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_slice::<Value>(body)
+            && let Some(uid) = extract_self_uid_from_account_payload(&parsed)
+        {
+            return Some(uid);
+        }
+    }
+
+    for endpoint in [ACCOUNT_INFO_ENDPOINT, SELF_PROFILE_ENDPOINT] {
+        let req = FetchRequest::get_text(endpoint).with_timeout_ms(8_000);
+        let Ok(resp) = session.page_fetch(&req).await else {
+            continue;
+        };
+        if resp.status != 200 {
+            continue;
+        }
+        let Ok(bytes) = resp.decode_bytes() else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_slice::<Value>(&bytes)
+            && let Some(uid) = extract_self_uid_from_account_payload(&parsed)
+        {
+            return Some(uid);
+        }
+    }
+
+    None
+}
+
 /// Apply pre-resolved identities onto `conversations`, deriving direct-chat `display_name`
 /// from the counterparty only when `self_uid` is unambiguously known.
 pub fn apply_conversation_identities<S: std::hash::BuildHasher>(
     conversations: &mut [Value],
     identities: &HashMap<String, Value, S>,
 ) {
-    let self_uid = infer_self_uid(conversations);
+    apply_conversation_identities_with_self_uid(conversations, identities, None);
+}
+
+/// Apply pre-resolved identities onto `conversations`, preferring an explicit logged-in
+/// `known_self_uid` before falling back to [`infer_self_uid`].
+pub fn apply_conversation_identities_with_self_uid<S: std::hash::BuildHasher>(
+    conversations: &mut [Value],
+    identities: &HashMap<String, Value, S>,
+    known_self_uid: Option<&str>,
+) {
+    let self_uid = known_self_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToOwned::to_owned)
+        .or_else(|| infer_self_uid(conversations));
 
     for conversation in conversations.iter_mut() {
         if let Some(participants) = conversation
@@ -378,7 +486,12 @@ pub async fn enrich_conversation_identities(
         }
     }
     let identities = resolve_user_identities(session, home, data_root, profile, &targets).await?;
-    apply_conversation_identities(conversations, &identities);
+    let known_self_uid = resolve_session_self_uid(session).await;
+    apply_conversation_identities_with_self_uid(
+        conversations,
+        &identities,
+        known_self_uid.as_deref(),
+    );
     Ok(())
 }
 

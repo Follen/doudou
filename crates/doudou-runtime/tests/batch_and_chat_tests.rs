@@ -1292,3 +1292,190 @@ async fn headless_auth_captcha_cooldown_and_unconfirmed_sms_fail_closed() {
     .expect_err("unconfirmed sms_send must fail closed");
     assert_eq!(err.code, "AUTH_SMS_SEND_FAILED");
 }
+
+#[test]
+fn batch_plan_deduplicates_targets_by_conversation_id_and_enforces_exact_id_mode() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+
+    let conversations = vec![
+        json!({
+            "conversation_id": "20269999",
+            "conversation_short_id": "20269999",
+            "conversation_type": 2,
+            "kind": "group",
+            "inbox": "established",
+            "display_name": "2026",
+        }),
+        json!({
+            "conversation_id": "0:1:10:20",
+            "conversation_short_id": "88",
+            "conversation_type": 1,
+            "kind": "direct",
+            "inbox": "established",
+            "display_name": "家人群",
+        }),
+    ];
+
+    // Duplicate recipient names and name+ID aliases collapse to one task in first-seen order.
+    let preview = plan_batch_from_conversations(
+        &home,
+        &root,
+        "work",
+        &conversations,
+        &json!({
+            "targets": ["家人群", "家人群", "0:1:10:20", "2026", "20269999"],
+            "text": "新年好",
+        }),
+    )
+    .expect("deduplicated batch plan succeeds");
+    let tasks = preview["plan"]["payload"]["tasks"]
+        .as_array()
+        .expect("tasks array");
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0]["conversation"]["conversation_id"], "0:1:10:20");
+    assert_eq!(tasks[1]["conversation"]["conversation_id"], "20269999");
+
+    // Explicit conversation_ids mode (`targets_by_id: true`) refuses display_name fallback.
+    let err = plan_batch_from_conversations(
+        &home,
+        &root,
+        "work",
+        &conversations,
+        &json!({
+            "targets": ["2026"],
+            "targets_by_id": true,
+            "text": "新年好",
+        }),
+    )
+    .expect_err("partial id matching display_name must be rejected in id-only mode");
+    assert_eq!(err.code, "RECIPIENT_NOT_FOUND");
+}
+
+#[tokio::test]
+async fn single_direct_chat_like_and_exact_id_send_work_via_session_account_uid() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "single-direct", None).expect("profile");
+
+    let conversation = json!({
+        "conversation_id": "0:1:1001:2002",
+        "conversation_short_id": "9001",
+        "conversation_type": 1,
+        "kind": "direct",
+        "inbox": "established",
+        "display_name": "2026",
+        "participants": {
+            "participants": [
+                { "uid": "1001", "sec_uid": "sec-self" },
+                { "uid": "2002", "sec_uid": "sec-peer" }
+            ]
+        }
+    });
+    write_conversation_index(
+        &home,
+        &root,
+        "single-direct",
+        std::slice::from_ref(&conversation),
+    )
+    .expect("write index");
+    doudou_storage::write_session_index_snapshot(
+        &home,
+        &root,
+        "single-direct",
+        &json!({
+            "schema": "doudou.session-index-snapshot.v1",
+            "profile_id": "single-direct",
+            "completed_at": doudou_core::utc_now(),
+            "conversation_count": 1,
+            "direct_count": 1,
+            "group_count": 0,
+            "inbox_count": 0,
+            "browser_initialization_count": 1,
+        }),
+    )
+    .expect("write snapshot");
+    doudou_storage::merge_messages_with_existing(
+        &home,
+        &root,
+        "single-direct",
+        &conversation,
+        &[json!({
+            "message_id": "m-77",
+            "conversation_id": "0:1:1001:2002",
+            "text": "hello",
+            "create_time_ms": 1_700_000_000_000_i64,
+            "property_list": {},
+        })],
+        None,
+    )
+    .expect("write message");
+
+    let paths = profile_paths(&home, &root, "single-direct").expect("paths");
+    let fake = FakeBrowserSession::authenticated(paths);
+    fake.fake_page()
+        .push_captured_exchange(CapturedNetworkExchange {
+            request_id: "init-1".to_owned(),
+            url: "https://imapi.douyin.com/v1/message/get_message_by_init".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(vec![8, 1]),
+            response_body: Some(vec![8, 1]),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+    fake.fake_page().push_fetch_result(
+        "https://www.douyin.com/passport/web/account/info/",
+        Ok(CdpFetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: Some(
+                r#"{"message":"success","data":{"user_id_str":"1001","sec_user_id":"sec-self"}}"#
+                    .to_owned(),
+            ),
+            body_base64: None,
+        }),
+    );
+    let session = Arc::new(tokio::sync::Mutex::new(fake.into_chrome_session()));
+
+    // Single direct chat has tied participant counts (1 vs 1), so infer_self_uid() is None,
+    // yet plan_like resolves the logged-in account UID from /passport/web/account/info/.
+    let like_preview = doudou_runtime::features::chat::plan_like(
+        &session,
+        &home,
+        &root,
+        "single-direct",
+        &json!({
+            "target": "0:1:1001:2002",
+            "message": "m-77",
+        }),
+    )
+    .await
+    .expect("plan_like succeeds for single-direct-chat account");
+    assert_eq!(like_preview["status"], "confirmation_required");
+    assert_eq!(like_preview["plan"]["payload"]["self_uid"], "1001");
+    assert_eq!(like_preview["plan"]["payload"]["already_liked"], false);
+
+    // Explicit --conversation-id mode (`target_by_id: true`) refuses display_name "2026".
+    let send_err = doudou_runtime::features::chat::plan_send(
+        &session,
+        &home,
+        &root,
+        "single-direct",
+        &json!({
+            "target": "2026",
+            "target_by_id": true,
+            "text": "hi",
+        }),
+    )
+    .await
+    .expect_err("target_by_id must reject display_name match");
+    assert_eq!(send_err.code, "RECIPIENT_NOT_FOUND");
+}

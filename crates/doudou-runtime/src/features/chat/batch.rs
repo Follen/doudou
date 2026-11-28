@@ -1,12 +1,13 @@
 //! Sequential batch chat send planning and fail-closed execution.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use doudou_cdp::{AuthPolicy, ChromeSession};
-use doudou_core::{DoudouError, Result, resolve_conversation};
+use doudou_core::{DoudouError, Result, resolve_conversation, resolve_conversation_by_id};
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, complete_plan, confirm_plan,
     create_plan, load_plan, write_receipt,
@@ -67,8 +68,47 @@ pub fn plan_batch_from_conversations(
             "Batch send requires at least one target and non-empty text.",
         ));
     }
+    let targets_by_id = params
+        .get("targets_by_id")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut tasks = Vec::with_capacity(targets.len());
+    let mut seen_conversation_ids = HashSet::with_capacity(targets.len());
+    for target in &targets {
+        let mut conv = if targets_by_id {
+            resolve_conversation_by_id(conversations, target)?
+        } else {
+            resolve_conversation(conversations, target)?
+        };
+        if conv.get("inbox").and_then(Value::as_str) == Some("request") {
+            return Err(DoudouError::new(
+                "STRANGER_WRITE_UNSUPPORTED",
+                "Message requests are read-only and cannot be used for send plans.",
+            ));
+        }
+        let conv_id = conv
+            .get("conversation_id")
+            .and_then(|value| match value {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .filter(|id| !id.is_empty());
+        if let Some(id) = conv_id
+            && !seen_conversation_ids.insert(id)
+        {
+            continue;
+        }
+        annotate_display_name_duplicates(&mut conv, conversations);
+        tasks.push(json!({
+            "conversation": conv,
+            "mode": "text",
+            "text": text,
+        }));
+    }
+
     let estimated_seconds = crate::broker::protocol::batch_timeout_budget_seconds(
-        targets.len(),
+        tasks.len(),
         MIN_BATCH_INTERVAL_SECONDS,
     );
     if estimated_seconds > crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS {
@@ -78,33 +118,16 @@ pub fn plan_batch_from_conversations(
             "BATCH_TOO_LARGE",
             format!(
                 "Batch send with {} targets exceeds the {:.0}s broker execution limit; split into batches of at most {max_tasks} targets.",
-                targets.len(),
+                tasks.len(),
                 crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS,
             ),
         )
         .with_details(json!({
-            "target_count": targets.len(),
+            "target_count": tasks.len(),
             "max_targets": max_tasks,
             "estimated_timeout_seconds": estimated_seconds,
             "max_command_timeout_seconds": crate::broker::protocol::MAX_COMMAND_TIMEOUT_SECONDS,
         })));
-    }
-
-    let mut tasks = Vec::with_capacity(targets.len());
-    for target in &targets {
-        let mut conv = resolve_conversation(conversations, target)?;
-        if conv.get("inbox").and_then(Value::as_str) == Some("request") {
-            return Err(DoudouError::new(
-                "STRANGER_WRITE_UNSUPPORTED",
-                "Message requests are read-only and cannot be used for send plans.",
-            ));
-        }
-        annotate_display_name_duplicates(&mut conv, conversations);
-        tasks.push(json!({
-            "conversation": conv,
-            "mode": "text",
-            "text": text,
-        }));
     }
 
     let plan = create_plan(

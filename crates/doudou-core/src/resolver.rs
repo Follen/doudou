@@ -8,6 +8,32 @@ use serde_json::{Map, Value, json};
 use crate::error::{DoudouError, Result};
 use crate::io::normalize_lookup;
 
+/// Resolve a conversation by exact `conversation_id` only (never falling back to display names).
+pub fn resolve_conversation_by_id(conversations: &[Value], id: &str) -> Result<Value> {
+    let raw = id.trim();
+    if raw.is_empty() {
+        return Err(DoudouError::new(
+            "MISSING_ARGUMENT",
+            "Missing a conversation id.",
+        ));
+    }
+    for item in conversations {
+        if item
+            .get("conversation_id")
+            .and_then(value_as_string)
+            .as_deref()
+            == Some(raw)
+        {
+            return Ok(item.clone());
+        }
+    }
+    Err(DoudouError::new(
+        "RECIPIENT_NOT_FOUND",
+        format!("No existing conversation matches id: {raw}."),
+    )
+    .with_details(json!({ "target": raw, "candidates": [] })))
+}
+
 /// Resolve a conversation by exact `conversation_id` or unique normalized `display_name` substring.
 pub fn resolve_conversation(conversations: &[Value], target: &str) -> Result<Value> {
     let raw = target.trim();

@@ -9,7 +9,8 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use doudou_cdp::{AuthPolicy, ChromeSession};
 use doudou_core::{
     DoudouError, Result, absolutize_path, default_local_message_window, expand_tilde,
-    infer_self_uid, resolve_conversation, resolve_message, sha256_bytes,
+    infer_self_uid, resolve_conversation, resolve_conversation_by_id, resolve_message,
+    sha256_bytes,
 };
 use doudou_protocol::property_has_user;
 use doudou_storage::{
@@ -21,7 +22,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::cdp_ui_bridge::CdpUiSession;
-use crate::reads::chat::{collect_messages, list_conversations, refresh_session_index};
+use crate::reads::chat::{
+    collect_messages, list_conversations, refresh_session_index, resolve_session_self_uid,
+};
 
 /// RAII drop guard ensuring an [`doudou_storage::PlanStatus::Executing`] plan is transitioned
 /// to [`TerminalPlanStatus::Unknown`] if the enclosing async future is cancelled/dropped mid-flight.
@@ -328,7 +331,15 @@ pub async fn plan_send(
         .get("target")
         .and_then(Value::as_str)
         .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing target conversation."))?;
-    let mut conversation = resolve_conversation(convs, target)?;
+    let target_by_id = params
+        .get("target_by_id")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut conversation = if target_by_id {
+        resolve_conversation_by_id(convs, target)?
+    } else {
+        resolve_conversation(convs, target)?
+    };
     annotate_display_name_duplicates(&mut conversation, convs);
     plan_send_for_conversation(home, data_root, profile, &conversation, params)
 }
@@ -661,9 +672,11 @@ pub async fn plan_like(
     profile: &str,
     params: &Value,
 ) -> Result<Value> {
-    let refreshed = {
+    let (refreshed, session_self_uid) = {
         let mut guard = session.lock().await;
-        refresh_session_index(&mut guard, home, data_root, profile, false).await?
+        let refreshed = refresh_session_index(&mut guard, home, data_root, profile, false).await?;
+        let self_uid = resolve_session_self_uid(&mut guard).await;
+        (refreshed, self_uid)
     };
     let convs = refreshed
         .pointer("/index/conversations")
@@ -673,8 +686,35 @@ pub async fn plan_like(
         .get("target")
         .and_then(Value::as_str)
         .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing target conversation."))?;
-    let conversation = resolve_conversation(convs, target)?;
-    plan_like_for_conversation(home, data_root, profile, convs, &conversation, params)
+    let target_by_id = params
+        .get("target_by_id")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let conversation = if target_by_id {
+        resolve_conversation_by_id(convs, target)?
+    } else {
+        resolve_conversation(convs, target)?
+    };
+    let mut effective_params = params.clone();
+    let has_explicit_self_uid = effective_params
+        .get("self_uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty() && s != "0");
+    if !has_explicit_self_uid
+        && let Some(uid) = session_self_uid
+        && let Some(obj) = effective_params.as_object_mut()
+    {
+        obj.insert("self_uid".to_owned(), json!(uid));
+    }
+    plan_like_for_conversation(
+        home,
+        data_root,
+        profile,
+        convs,
+        &conversation,
+        &effective_params,
+    )
 }
 
 /// Create a message-like plan given an already-resolved conversation index and target conversation.
@@ -698,12 +738,19 @@ pub fn plan_like_for_conversation(
         .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing message selector."))?;
     let messages = read_messages(home, data_root, profile, conversation)?;
     let message = resolve_message(&messages, query)?;
-    let self_uid = infer_self_uid(all_conversations).ok_or_else(|| {
-        DoudouError::new(
-            "SELF_IDENTITY_UNRESOLVED",
-            "The current account UID could not be derived from the IM protocol index.",
-        )
-    })?;
+    let self_uid = params
+        .get("self_uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToOwned::to_owned)
+        .or_else(|| infer_self_uid(all_conversations))
+        .ok_or_else(|| {
+            DoudouError::new(
+                "SELF_IDENTITY_UNRESOLVED",
+                "The current account UID could not be derived from the active session or IM protocol index.",
+            )
+        })?;
     let already_liked = property_has_user(message.get("property_list"), &self_uid);
 
     let text_duplicate_count = message.get("text").and_then(Value::as_str).map_or(0, |t| {

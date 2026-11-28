@@ -388,20 +388,54 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
     .await?;
     operations += expand_ops;
 
-    if payload["comment"]
+    let planned_already_liked = payload["comment"]
         .get("user_digged")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Ok(json!({
-            "status": "already_liked",
-            "plan_id": plan_id,
-            "dom_operations": operations,
-            "verification": {
-                "passed": true,
-                "already_liked": true,
-            },
-        }));
+        .unwrap_or(false);
+    let digg_count = payload["comment"]
+        .get("digg_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+
+    let (like_control, live_liked) = component.like_control_and_state(&item, digg_count).await?;
+    match (planned_already_liked, live_liked) {
+        (true, Some(true)) => {
+            return Ok(json!({
+                "status": "already_liked",
+                "plan_id": plan_id,
+                "dom_operations": operations,
+                "verification": {
+                    "passed": true,
+                    "already_liked": true,
+                    "live_state_confirmed": true,
+                },
+            }));
+        }
+        (true, None) => {
+            return Err(DoudouError::new(
+                "COMMENT_LIKE_STATE_UNKNOWN",
+                "The stored plan marked this comment as liked, but the current page like state could not be confirmed; re-collect the video comments and preview again.",
+            )
+            .with_details(json!({
+                "plan_id": plan_id,
+                "comment_id": comment_cid,
+            })));
+        }
+        (false, Some(true)) => {
+            return Err(DoudouError::new(
+                "PAGE_ADAPTER_DRIFTED",
+                "The page like state contradicts the unliked protocol plan.",
+            )
+            .with_details(json!({
+                "component": CommentItemComponent::NAME,
+                "component_version": CommentItemComponent::VERSION,
+                "capability": "video.comment.like",
+                "geometry_reason": "state_mismatch",
+            })));
+        }
+        // Live button is confirmed unliked (including when user unliked it on another device
+        // after collecting), or unliked plan without aria-pressed: proceed to like.
+        (true, Some(false)) | (false, Some(false) | None) => {}
     }
 
     let digg_path = web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg/");
@@ -409,14 +443,9 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
         .start_network_capture(CaptureFilter::exact([digg_path]))
         .await?;
 
-    let digg_count = payload["comment"]
-        .get("digg_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-
     let mut write_started = false;
     let like_result: Result<()> = async {
-        operations += component.like(&item, digg_count).await?;
+        operations += component.click_like_control(&like_control).await?;
         write_started = true;
         for _ in 0..200 {
             let snap = capture_handle

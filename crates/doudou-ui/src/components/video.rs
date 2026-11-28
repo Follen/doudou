@@ -40,6 +40,20 @@ const COMMENT_ITEM_ID_JS: &str = r"element => {
   return null;
 }";
 
+const COMMENT_LIKE_STATE_JS: &str = r"element => {
+  const pressed = element.getAttribute('aria-pressed');
+  if (pressed === 'true') return true;
+  if (pressed === 'false') return false;
+  for (const attr of ['data-liked', 'data-digged', 'data-is-liked']) {
+    const val = element.getAttribute(attr);
+    if (val === 'true' || val === '1') return true;
+    if (val === 'false' || val === '0') return false;
+  }
+  const cls = typeof element.className === 'string' ? element.className : '';
+  if (/(?:^|[\s_-])(liked|digged|is-liked|active-like)(?:$|[\s_-])/i.test(cls)) return true;
+  return null;
+}";
+
 const PROFILE_SCROLL_TO_END_JS: &str = "element => { const before=element.scrollTop; element.scrollTop=element.scrollHeight; return element.scrollTop !== before; }";
 
 const COMMENT_SCROLL_TOWARD_END_JS: &str = r"element => {
@@ -1149,6 +1163,7 @@ impl<'a> CommentItemComponent<'a> {
     pub const STATS_SELECTOR: &'static str = ".comment-item-stats-container";
     pub const LIKE_CONTROL_XPATH: &'static str =
         "ancestor-or-self::*[self::button or @role='button' or .//*[name()='svg']][1]";
+    pub const LIKE_BUTTON_SELECTOR: &'static str = r#"button[aria-pressed], [role="button"][aria-pressed], [data-e2e*="digg" i], button[aria-label*="赞"], [role="button"][aria-label*="赞"]"#;
     pub const LIKE_EVIDENCE_SELECTOR: &'static str =
         "svg, [aria-label*='赞'], [data-e2e*='digg' i]";
 
@@ -1221,7 +1236,7 @@ impl<'a> CommentItemComponent<'a> {
         author_name: Option<&str>,
         target_cid: Option<&str>,
         is_ambiguous: bool,
-    ) -> Result<(Vec<ElementId>, bool)> {
+    ) -> Result<(Vec<ElementId>, bool, bool)> {
         let matches = self
             .page
             .query_all(
@@ -1273,11 +1288,11 @@ impl<'a> CommentItemComponent<'a> {
             }
         }
         if !id_matched.is_empty() {
-            Ok((id_matched, false))
+            Ok((id_matched, true, false))
         } else if is_ambiguous {
-            Ok((Vec::new(), !items.is_empty()))
+            Ok((Vec::new(), false, !items.is_empty()))
         } else {
-            Ok((items, false))
+            Ok((items, false, false))
         }
     }
 
@@ -1321,7 +1336,7 @@ impl<'a> CommentItemComponent<'a> {
     }
 
     /// Locate a unique nested reply by first locating its root comment, expanding its collapsed
-    /// replies if needed, and then resolving the target reply with identity verification.
+    /// replies if needed, and then resolving the target reply within that thread (or by exact DOM ID).
     #[allow(clippy::too_many_arguments)]
     pub async fn target_nested_reply(
         &self,
@@ -1339,7 +1354,9 @@ impl<'a> CommentItemComponent<'a> {
         let visible_reply_text = visible_comment_text(reply_text);
         let target_reply_cid = reply_cid.map(str::trim).filter(|s| !s.is_empty());
 
-        let (initial, _) = self
+        // Only allow a full-list shortcut before locating the parent thread when the DOM
+        // explicitly confirms the exact target comment ID.
+        let (initial, initial_by_id, _) = self
             .find_visible_matches(
                 &list,
                 &visible_reply_text,
@@ -1348,7 +1365,7 @@ impl<'a> CommentItemComponent<'a> {
                 reply_ambiguous,
             )
             .await?;
-        if initial.len() == 1 {
+        if initial_by_id && initial.len() == 1 {
             let resolved = require_target(
                 self.page,
                 &initial,
@@ -1356,7 +1373,7 @@ impl<'a> CommentItemComponent<'a> {
                     Self::NAME,
                     Self::VERSION,
                     "video.comment.target",
-                    "comment-list exact text plus author -> local item",
+                    "comment-list exact comment cid -> local item",
                 ),
                 &TargetOptions::default().scope(&list),
             )
@@ -1367,9 +1384,71 @@ impl<'a> CommentItemComponent<'a> {
         let parent_item = self
             .target_with_identity(root_text, root_author, root_cid, root_ambiguous, attempts)
             .await?;
+        let (pre_expand_list, _, _) = self
+            .find_visible_matches(
+                &list,
+                &visible_reply_text,
+                reply_author,
+                target_reply_cid,
+                false,
+            )
+            .await?;
+        let pre_expand_ids: std::collections::BTreeSet<String> = pre_expand_list
+            .iter()
+            .map(|id| id.as_str().to_owned())
+            .collect();
+
         let mut expand_ops = 0usize;
+        let mut saw_ambiguous_unconfirmed = false;
         for _ in 0..15 {
-            let (found, _) = self
+            // 1. Prefer candidates scoped directly inside the confirmed parent thread container.
+            let (scoped_raw, _, scoped_ambiguous) = self
+                .find_visible_matches(
+                    &parent_item,
+                    &visible_reply_text,
+                    reply_author,
+                    target_reply_cid,
+                    reply_ambiguous,
+                )
+                .await?;
+            if scoped_ambiguous {
+                saw_ambiguous_unconfirmed = true;
+            }
+            let scoped: Vec<ElementId> = scoped_raw
+                .into_iter()
+                .filter(|id| id != &parent_item)
+                .collect();
+            if scoped.len() == 1 {
+                let resolved = require_target(
+                    self.page,
+                    &scoped,
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.target",
+                        "parent comment container -> nested reply item",
+                    ),
+                    &TargetOptions::default().scope(&list),
+                )
+                .await?;
+                return Ok((resolved, expand_ops));
+            }
+            if scoped.len() > 1 {
+                return Err(drift_error(
+                    "The protocol-selected comment is ambiguous.",
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.target",
+                        "parent comment container -> nested reply item",
+                    ),
+                    json!({ "candidate_count": scoped.len() }),
+                ));
+            }
+
+            // 2. Also inspect the comment list for exact DOM ID matches, or (after clicking expand)
+            //    newly revealed sibling reply items that were not present before expanding `parent_item`.
+            let (list_found, list_by_id, list_ambiguous) = self
                 .find_visible_matches(
                     &list,
                     &visible_reply_text,
@@ -1378,10 +1457,23 @@ impl<'a> CommentItemComponent<'a> {
                     reply_ambiguous,
                 )
                 .await?;
-            if found.len() == 1 {
+            if list_ambiguous {
+                saw_ambiguous_unconfirmed = true;
+            }
+            let eligible: Vec<ElementId> = if list_by_id {
+                list_found
+            } else if expand_ops > 0 {
+                list_found
+                    .into_iter()
+                    .filter(|id| id != &parent_item && !pre_expand_ids.contains(id.as_str()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if eligible.len() == 1 {
                 let resolved = require_target(
                     self.page,
-                    &found,
+                    &eligible,
                     &ComponentContext::new(
                         Self::NAME,
                         Self::VERSION,
@@ -1393,34 +1485,50 @@ impl<'a> CommentItemComponent<'a> {
                 .await?;
                 return Ok((resolved, expand_ops));
             }
-            if found.len() > 1 {
+            if eligible.len() > 1 {
                 return Err(drift_error(
                     "The protocol-selected comment is ambiguous.",
                     &ComponentContext::new(
                         Self::NAME,
                         Self::VERSION,
                         "video.comment.target",
-                        "comment-list text plus author",
+                        "expanded parent comment -> nested reply item",
                     ),
-                    json!({ "candidate_count": found.len() }),
+                    json!({ "candidate_count": eligible.len() }),
                 ));
             }
+
             if !self.click_expand_replies(&parent_item).await? {
                 break;
             }
             expand_ops += 1;
         }
 
-        let resolved = self
-            .target_with_identity(
-                reply_text,
-                reply_author,
-                reply_cid,
-                reply_ambiguous,
-                attempts,
+        if reply_ambiguous && saw_ambiguous_unconfirmed {
+            return Err(DoudouError::new(
+                "COMMENT_TARGET_AMBIGUOUS",
+                "Multiple comments share the same text and author and the page DOM does not confirm the target comment cid; cannot safely select the target.",
             )
-            .await?;
-        Ok((resolved, expand_ops))
+            .with_details(json!({
+                "component": Self::NAME,
+                "component_version": Self::VERSION,
+                "capability": "video.comment.target",
+                "expected_cid": target_reply_cid,
+                "expand_ops": expand_ops,
+            })));
+        }
+
+        Err(DoudouError::new(
+            "COMMENT_TARGET_NOT_VISIBLE",
+            "The protocol-selected nested reply was not found inside its expanded parent thread.",
+        )
+        .with_details(json!({
+            "component": Self::NAME,
+            "component_version": Self::VERSION,
+            "capability": "video.comment.target",
+            "expected_cid": target_reply_cid,
+            "expand_ops": expand_ops,
+        })))
     }
 
     /// Locate a unique comment item matching protocol `text` and `author_name`, verifying
@@ -1439,7 +1547,7 @@ impl<'a> CommentItemComponent<'a> {
         let target_cid = expected_cid.map(str::trim).filter(|s| !s.is_empty());
         let mut saw_ambiguous_unconfirmed = false;
         for _ in 0..attempts {
-            let (resolved_items, saw_unconfirmed) = self
+            let (resolved_items, _, saw_unconfirmed) = self
                 .find_visible_matches(&root, &visible_text, author_name, target_cid, is_ambiguous)
                 .await?;
             if saw_unconfirmed {
@@ -1617,8 +1725,13 @@ impl<'a> CommentItemComponent<'a> {
         ))
     }
 
-    /// Resolve and verify the like button for `item` matching protocol `count` and unliked state.
-    pub async fn like_control(&self, item: &ElementId, count: u64) -> Result<ElementId> {
+    /// Resolve and verify the like button for `item` and read its live liked state without
+    /// breaking when another user increments the visible like count between preview and confirm.
+    pub async fn like_control_and_state(
+        &self,
+        item: &ElementId,
+        planned_count: u64,
+    ) -> Result<(ElementId, Option<bool>)> {
         let stats_candidates = self
             .page
             .query_all(
@@ -1640,48 +1753,135 @@ impl<'a> CommentItemComponent<'a> {
         )
         .await?;
 
-        let count_text = count.to_string();
-        let count_labels = self
+        // 1. Prefer semantic like controls inside the confirmed stats container so live
+        //    like-count changes (e.g. 42 -> 43) do not break confirmed like plans.
+        let mut resolved_control: Option<ElementId> = None;
+        let semantic_buttons = self
             .page
             .query_all(
                 Some(&stats),
-                &SelectorQuery::text(&count_text, TextMatchMode::Exact),
+                &SelectorQuery::css(Self::LIKE_BUTTON_SELECTOR),
                 DEFAULT_CANDIDATE_LIMIT,
             )
             .await?;
-        let count_label = require_target(
-            self.page,
-            &count_labels,
-            &ComponentContext::new(
-                Self::NAME,
-                Self::VERSION,
-                "video.comment.like",
-                "stats-local exact protocol count label",
-            ),
-            &TargetOptions::default().scope(&stats),
-        )
-        .await?;
+        let visible_semantic =
+            visible_candidates(self.page, &semantic_buttons, DEFAULT_CANDIDATE_LIMIT).await?;
+        if visible_semantic.len() == 1 {
+            resolved_control = Some(
+                require_target(
+                    self.page,
+                    &visible_semantic,
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.like",
+                        "stats-local semantic like button",
+                    ),
+                    &TargetOptions::default().require_enabled().scope(&stats),
+                )
+                .await?,
+            );
+        }
 
-        let controls = self
-            .page
-            .query_all(
-                Some(&count_label),
-                &SelectorQuery::xpath(Self::LIKE_CONTROL_XPATH),
-                DEFAULT_CANDIDATE_LIMIT,
+        // 2. Fallback: exact planned count label -> local button/icon ancestor.
+        if resolved_control.is_none() {
+            let count_text = planned_count.to_string();
+            let count_labels = self
+                .page
+                .query_all(
+                    Some(&stats),
+                    &SelectorQuery::text(&count_text, TextMatchMode::Exact),
+                    DEFAULT_CANDIDATE_LIMIT,
+                )
+                .await?;
+            let visible_counts =
+                visible_candidates(self.page, &count_labels, DEFAULT_CANDIDATE_LIMIT).await?;
+            if visible_counts.len() == 1 {
+                let count_label = require_target(
+                    self.page,
+                    &visible_counts,
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.like",
+                        "stats-local exact protocol count label",
+                    ),
+                    &TargetOptions::default().scope(&stats),
+                )
+                .await?;
+                let controls = self
+                    .page
+                    .query_all(
+                        Some(&count_label),
+                        &SelectorQuery::xpath(Self::LIKE_CONTROL_XPATH),
+                        DEFAULT_CANDIDATE_LIMIT,
+                    )
+                    .await?;
+                resolved_control = Some(
+                    require_target(
+                        self.page,
+                        &controls,
+                        &ComponentContext::new(
+                            Self::NAME,
+                            Self::VERSION,
+                            "video.comment.like",
+                            "protocol count label -> local icon/button action",
+                        ),
+                        &TargetOptions::default().require_enabled().scope(&stats),
+                    )
+                    .await?,
+                );
+            }
+        }
+
+        // 3. Fallback when count drifted and aria-pressed/digg selector was absent: locate unique
+        //    non-reply/non-share like control via local icon/semantic evidence inside `stats`.
+        let control = if let Some(ctrl) = resolved_control {
+            ctrl
+        } else {
+            let evidence_nodes = self
+                .page
+                .query_all(
+                    Some(&stats),
+                    &SelectorQuery::css(Self::LIKE_EVIDENCE_SELECTOR),
+                    DEFAULT_CANDIDATE_LIMIT,
+                )
+                .await?;
+            let mut dedup = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for node in
+                visible_candidates(self.page, &evidence_nodes, DEFAULT_CANDIDATE_LIMIT).await?
+            {
+                let ancestors = self
+                    .page
+                    .query_all(
+                        Some(&node),
+                        &SelectorQuery::xpath(Self::LIKE_CONTROL_XPATH),
+                        5,
+                    )
+                    .await?;
+                if ancestors.len() == 1 && seen.insert(ancestors[0].as_str().to_owned()) {
+                    let label = self.page.inner_text(&ancestors[0], 2_000).await?;
+                    let trimmed = label.trim();
+                    if matches!(trimmed, "回复" | "分享" | "踩" | "不感兴趣") {
+                        continue;
+                    }
+                    dedup.push(ancestors[0].clone());
+                }
+            }
+            require_target(
+                self.page,
+                &dedup,
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.like",
+                    "stats-local like icon/evidence -> unique like action",
+                ),
+                &TargetOptions::default().require_enabled().scope(&stats),
             )
-            .await?;
-        let control = require_target(
-            self.page,
-            &controls,
-            &ComponentContext::new(
-                Self::NAME,
-                Self::VERSION,
-                "video.comment.like",
-                "protocol count label -> local icon/button action",
-            ),
-            &TargetOptions::default().require_enabled().scope(&stats),
-        )
-        .await?;
+            .await?
+        };
 
         let evidence = self
             .page
@@ -1705,7 +1905,23 @@ impl<'a> CommentItemComponent<'a> {
         .await?;
 
         let pressed = self.page.get_attribute(&control, "aria-pressed").await?;
-        if pressed.as_deref() == Some("true") {
+        let live_liked = match pressed.as_deref() {
+            Some("true") => Some(true),
+            Some("false") => Some(false),
+            _ => self
+                .page
+                .eval_on_element(&control, COMMENT_LIKE_STATE_JS, None)
+                .await?
+                .as_bool(),
+        };
+
+        Ok((control, live_liked))
+    }
+
+    /// Resolve and verify the like button for `item` and confirm it is not already liked.
+    pub async fn like_control(&self, item: &ElementId, count: u64) -> Result<ElementId> {
+        let (control, live_liked) = self.like_control_and_state(item, count).await?;
+        if live_liked == Some(true) {
             return Err(drift_error(
                 "The page like state contradicts the unliked protocol plan.",
                 &ComponentContext::new(
@@ -1717,17 +1933,21 @@ impl<'a> CommentItemComponent<'a> {
                 json!({ "geometry_reason": "state_mismatch" }),
             ));
         }
-
         Ok(control)
+    }
+
+    /// Click an already-verified like button `control`.
+    pub async fn click_like_control(&self, control: &ElementId) -> Result<usize> {
+        self.page
+            .click_element(control, MouseButton::Left, 10_000)
+            .await
+            .map_err(DoudouError::mark_write_started)?;
+        Ok(1)
     }
 
     /// Click the verified like button on `item`.
     pub async fn like(&self, item: &ElementId, count: u64) -> Result<usize> {
         let control = self.like_control(item, count).await?;
-        self.page
-            .click_element(&control, MouseButton::Left, 10_000)
-            .await
-            .map_err(DoudouError::mark_write_started)?;
-        Ok(1)
+        self.click_like_control(&control).await
     }
 }

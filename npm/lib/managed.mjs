@@ -279,6 +279,30 @@ function collectStopCandidateBinaries(doudouHome, cachedBin, liveBrokers) {
   return candidates;
 }
 
+function parseStopAllReportedStopped(stdout) {
+  const lines = String(stdout || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  let sawResult = false;
+  for (const line of lines) {
+    let parsed;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const payload = parsed?.event === "result" && parsed?.result ? parsed.result : parsed;
+    if (Array.isArray(payload?.results)) {
+      sawResult = true;
+      if (!payload.results.every((item) => item?.stopped !== false)) {
+        return false;
+      }
+    }
+  }
+  return sawResult;
+}
+
 export function runUninstall({
   doudouHome,
   target,
@@ -294,20 +318,11 @@ export function runUninstall({
       encoding: "utf8",
       windowsHide: true,
     });
-    if (stop.status === 0) {
-      let allReportedStopped = true;
-      try {
-        const parsed = JSON.parse((stop.stdout || "").trim() || "{}");
-        if (Array.isArray(parsed.results)) {
-          allReportedStopped = parsed.results.every((item) => item?.stopped !== false);
-        }
-      } catch {
-        // Non-JSON output: rely on exit code + live broker PID verification below.
-      }
-      if (allReportedStopped) {
-        brokersStopped = true;
-        break;
-      }
+    const reportedStopped = parseStopAllReportedStopped(stop.stdout);
+    const stillLive = listLiveRegisteredBrokers(doudouHome);
+    if (stop.status === 0 && stillLive.length === 0 && (reportedStopped || initialLiveBrokers.length === 0)) {
+      brokersStopped = true;
+      break;
     }
   }
   const remainingLiveBrokers = listLiveRegisteredBrokers(doudouHome);

@@ -1567,3 +1567,238 @@ async fn nested_comment_target_expands_root_replies_before_locating_child() {
     assert_eq!(resolved.as_str(), "child-item");
     assert_eq!(expand_ops, 1);
 }
+
+#[tokio::test]
+async fn nested_reply_does_not_pick_other_thread_same_text_before_expanding_root() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new(
+                "comment-list",
+                "DIV",
+                Some(bbox(700.0, 100.0, 400.0, 600.0)),
+            )
+            .with_parent("body"),
+        );
+        // Another thread's already-visible reply with identical text & author, no data-cid.
+        s.add_element(
+            MockElement::new("other-reply", "DIV", Some(bbox(710.0, 120.0, 360.0, 60.0)))
+                .with_parent("comment-list"),
+        );
+        s.add_element(
+            MockElement::new("other-text", "SPAN", Some(bbox(715.0, 130.0, 200.0, 24.0)))
+                .with_parent("other-reply")
+                .with_text("谢谢"),
+        );
+        s.add_element(
+            MockElement::new(
+                "other-author",
+                "SPAN",
+                Some(bbox(715.0, 115.0, 100.0, 18.0)),
+            )
+            .with_parent("other-reply")
+            .with_text("作者B"),
+        );
+        // Planned root comment with collapsed replies.
+        s.add_element(
+            MockElement::new("root-item", "DIV", Some(bbox(710.0, 220.0, 360.0, 120.0)))
+                .with_parent("comment-list"),
+        );
+        s.add_element(
+            MockElement::new("root-text", "SPAN", Some(bbox(715.0, 230.0, 200.0, 24.0)))
+                .with_parent("root-item")
+                .with_text("目标主评"),
+        );
+        s.add_element(
+            MockElement::new("root-author", "SPAN", Some(bbox(715.0, 215.0, 100.0, 18.0)))
+                .with_parent("root-item")
+                .with_text("作者A"),
+        );
+        s.add_element(
+            MockElement::new(
+                "expand-btn",
+                "BUTTON",
+                Some(bbox(720.0, 260.0, 120.0, 24.0)),
+            )
+            .with_parent("root-item")
+            .with_text("展开1条回复"),
+        );
+        s.add_element(
+            MockElement::new("target-reply", "DIV", Some(bbox(730.0, 290.0, 320.0, 60.0)))
+                .with_parent("root-item")
+                .with_visible(false),
+        );
+        s.add_element(
+            MockElement::new("target-text", "SPAN", Some(bbox(735.0, 300.0, 200.0, 24.0)))
+                .with_parent("target-reply")
+                .with_text("谢谢")
+                .with_visible(false),
+        );
+        s.add_element(
+            MockElement::new(
+                "target-author",
+                "SPAN",
+                Some(bbox(735.0, 285.0, 100.0, 18.0)),
+            )
+            .with_parent("target-reply")
+            .with_text("作者B")
+            .with_visible(false),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(None, r#"[data-e2e="comment-list"]"#, ["comment-list"]);
+        s.bind_xpath(
+            Some("other-text"),
+            CommentItemComponent::ITEM_XPATH,
+            ["other-reply"],
+        );
+        s.bind_xpath(
+            Some("root-text"),
+            CommentItemComponent::ITEM_XPATH,
+            ["root-item"],
+        );
+        s.bind_xpath(
+            Some("target-text"),
+            CommentItemComponent::ITEM_XPATH,
+            ["target-reply"],
+        );
+        s.bind_css(
+            Some("root-item"),
+            doudou_ui::VideoCommentsPanelComponent::REPLY_EXPAND_SELECTOR,
+            ["expand-btn"],
+        );
+    });
+    page.set_click_hook(|s, elem, _btn| {
+        if elem.as_str() == "expand-btn" {
+            for id in ["target-reply", "target-text", "target-author"] {
+                if let Some(el) = s.elements.get_mut(&ElementId::new(id)) {
+                    el.visible = true;
+                }
+            }
+            if let Some(btn) = s.elements.get_mut(&ElementId::new("expand-btn")) {
+                btn.visible = false;
+            }
+        }
+        Ok(())
+    });
+    let comp = CommentItemComponent::new(&page);
+    let (resolved, expand_ops) = comp
+        .target_nested_reply(
+            "目标主评",
+            Some("作者A"),
+            Some("cid-root"),
+            false,
+            "谢谢",
+            Some("作者B"),
+            Some("cid-target"),
+            false,
+            2,
+        )
+        .await
+        .expect("must expand planned root thread and pick target-reply, not other-reply");
+    assert_eq!(resolved.as_str(), "target-reply");
+    assert_eq!(expand_ops, 1);
+}
+
+#[tokio::test]
+async fn like_comment_handles_live_count_drift_and_stale_user_digged() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.url = "https://www.douyin.com/video/777".to_owned();
+        s.add_element(MockElement::new(
+            "comment-list",
+            "DIV",
+            Some(bbox(700.0, 80.0, 520.0, 680.0)),
+        ));
+        s.add_element(
+            MockElement::new("c-item", "DIV", Some(bbox(710.0, 120.0, 500.0, 120.0)))
+                .with_parent("comment-list"),
+        );
+        s.add_element(
+            MockElement::new("c-text", "SPAN", Some(bbox(720.0, 130.0, 300.0, 24.0)))
+                .with_parent("c-item")
+                .with_text("目标评论"),
+        );
+        s.add_element(
+            MockElement::new("c-author", "SPAN", Some(bbox(720.0, 120.0, 120.0, 18.0)))
+                .with_parent("c-item")
+                .with_text("作者A"),
+        );
+        s.add_element(
+            MockElement::new("c-stats", "DIV", Some(bbox(715.0, 180.0, 200.0, 30.0)))
+                .with_parent("c-item"),
+        );
+        s.add_element(
+            MockElement::new("c-like-btn", "BUTTON", Some(bbox(720.0, 182.0, 60.0, 24.0)))
+                .with_parent("c-stats")
+                .with_attr("aria-pressed", "false"),
+        );
+        // Live count drifted from 42 to 43 after preview.
+        s.add_element(
+            MockElement::new("c-like-count", "P", Some(bbox(740.0, 184.0, 30.0, 20.0)))
+                .with_parent("c-like-btn")
+                .with_text("43"),
+        );
+        s.add_element(
+            MockElement::new("c-like-svg", "SVG", Some(bbox(722.0, 184.0, 16.0, 16.0)))
+                .with_parent("c-like-btn"),
+        );
+        s.bind_css(None, r#"[data-e2e="comment-list"]"#, ["comment-list"]);
+        s.bind_xpath(Some("c-text"), CommentItemComponent::ITEM_XPATH, ["c-item"]);
+        s.bind_css(
+            Some("c-item"),
+            CommentItemComponent::STATS_SELECTOR,
+            ["c-stats"],
+        );
+        s.bind_css(
+            Some("c-stats"),
+            CommentItemComponent::LIKE_BUTTON_SELECTOR,
+            ["c-like-btn"],
+        );
+        s.bind_css(
+            Some("c-like-btn"),
+            CommentItemComponent::LIKE_EVIDENCE_SELECTOR,
+            ["c-like-svg"],
+        );
+    });
+    page.set_click_hook(|s, elem, _btn| {
+        if elem.as_str() == "c-like-btn" {
+            let req = CapturedRequest::new(
+                "POST",
+                "https://www.douyin.com/aweme/v1/web/comment/digg/?aweme_id=777&cid=c-1&digg_type=1",
+                vec![],
+            );
+            let resp = CapturedResponse::new(
+                "https://www.douyin.com/aweme/v1/web/comment/digg/?aweme_id=777&cid=c-1&digg_type=1",
+                200,
+                br#"{"status_code":0}"#.to_vec(),
+            );
+            s.emit_network(Some(&req), Some(&resp));
+        }
+        Ok(())
+    });
+    let session = MockUiSession::new(page);
+    // Stored snapshot had user_digged: true (before user unliked on phone) and digg_count: 42.
+    let plan = json!({
+        "plan_id": "plan-like-drift",
+        "operation": "video.comment.like",
+        "payload": {
+            "aweme_id": "777",
+            "comment": {
+                "cid": "c-1",
+                "text": "目标评论",
+                "digg_count": 42,
+                "user_digged": true,
+                "user": { "nickname": "作者A" },
+            },
+        },
+    });
+    let res = like_comment(&session, &plan)
+        .await
+        .expect("live unliked button with drifted count must succeed");
+    assert_eq!(res["status"], "liked");
+}

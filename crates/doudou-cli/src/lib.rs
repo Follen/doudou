@@ -128,12 +128,15 @@ pub async fn run_parsed(cli: &Cli) -> i32 {
 
     match dispatch_with_roots(&cli.command, &home, &data_root).await {
         Ok(result) => {
-            let failed = result.get("status").and_then(Value::as_str) == Some("failed");
+            let non_ok = matches!(
+                result.get("status").and_then(Value::as_str),
+                Some("failed" | "unknown")
+            );
             emit(&json!({
                 "event": "result",
                 "result": result,
             }));
-            i32::from(failed)
+            i32::from(non_ok)
         }
         Err(err) => {
             emit(&err.as_event());

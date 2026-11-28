@@ -338,14 +338,7 @@ pub async fn ui_probe(
 
     let baseline_param = params.get("baseline").and_then(Value::as_str);
     let previous = load_baseline_report(baseline_param, &report_root)?;
-    let previous_sha = previous
-        .as_ref()
-        .and_then(|p| {
-            p.get("script_set_sha256")
-                .or_else(|| p.pointer("/result/script_set_sha256"))
-        })
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let previous_sha = previous.as_ref().and_then(extract_report_script_sha);
 
     let mut component_reports: Vec<Value> = Vec::new();
     let _ = atomic_write_json(
@@ -673,13 +666,17 @@ pub async fn protocol_capture(
     }))
 }
 
-fn extract_report_script_sha(report: &Value) -> Option<&str> {
-    report
+fn extract_report_script_sha(report: &Value) -> Option<String> {
+    let raw = report
         .get("script_set_sha256")
         .or_else(|| report.pointer("/result/script_set_sha256"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .map(str::trim)?;
+    if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(raw.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Option<Value>> {
@@ -746,19 +743,27 @@ mod tests {
 
         let report_a = older_dir.join("report.json");
         let report_b = newer_dir.join("report.json");
-        fs::write(&report_a, r#"{"script_set_sha256":"sha-A"}"#).expect("write a");
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+        fs::write(&report_a, format!(r#"{{"script_set_sha256":"{sha_a}"}}"#)).expect("write a");
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(&report_b, r#"{"script_set_sha256":"sha-B"}"#).expect("write b");
+        fs::write(&report_b, format!(r#"{{"script_set_sha256":"{sha_b}"}}"#)).expect("write b");
 
         let latest = load_baseline_report(None, &report_root)
             .expect("latest baseline")
             .expect("report");
-        assert_eq!(latest["script_set_sha256"], "sha-B");
+        assert_eq!(
+            extract_report_script_sha(&latest).as_deref(),
+            Some(sha_b.as_str())
+        );
 
         let explicit = load_baseline_report(Some(&report_a.display().to_string()), &report_root)
             .expect("explicit baseline")
             .expect("report");
-        assert_eq!(explicit["script_set_sha256"], "sha-A");
+        assert_eq!(
+            extract_report_script_sha(&explicit).as_deref(),
+            Some(sha_a.as_str())
+        );
 
         let missing = dir.path().join("missing.json");
         let err = load_baseline_report(Some(&missing.display().to_string()), &report_root)
@@ -770,5 +775,12 @@ mod tests {
         let bad_err = load_baseline_report(Some(&unrelated.display().to_string()), &report_root)
             .expect_err("non-report JSON baseline must fail");
         assert_eq!(bad_err.code, "INVALID_JSON");
+
+        let corrupt_sha = dir.path().join("corrupt.json");
+        fs::write(&corrupt_sha, r#"{"script_set_sha256":"sha-A"}"#).expect("write corrupt");
+        let corrupt_err =
+            load_baseline_report(Some(&corrupt_sha.display().to_string()), &report_root)
+                .expect_err("malformed non-64-hex script_set_sha256 must fail");
+        assert_eq!(corrupt_err.code, "INVALID_JSON");
     }
 }

@@ -245,7 +245,7 @@ pub fn preview_interaction(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (Some(aweme_id), Some(_sec_uid)) = (aweme_id, sec_uid) else {
+    let (Some(aweme_id), Some(sec_uid)) = (aweme_id, sec_uid) else {
         return Err(DoudouError::new(
             "VIDEO_TARGET_REQUIRED",
             "A resolved sec_uid and aweme_id are required.",
@@ -265,8 +265,14 @@ pub fn preview_interaction(
     }
 
     let mut final_payload = payload.clone();
+    if let Some(obj) = final_payload.as_object_mut() {
+        obj.insert("aweme_id".to_owned(), json!(aweme_id));
+        obj.insert("sec_uid".to_owned(), json!(sec_uid));
+    }
     if matches!(operation, "video.comment.reply" | "video.comment.like") {
-        let comment_id = value_as_string(payload.pointer("/comment/cid"));
+        let comment_id = value_as_string(payload.pointer("/comment/cid"))
+            .trim()
+            .to_owned();
         let all_comments = read_video_comments(home, data_root, profile, aweme_id)?;
         let matches: Vec<&Value> = all_comments
             .iter()

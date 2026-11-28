@@ -898,22 +898,33 @@ pub async fn collect_video(
         .and_then(Value::as_str)
         .map_or("", str::trim)
         .to_owned();
-    if actual_sec_uid.is_empty()
-        && let Some(found) = buffer.find_rev_map(|ex| {
-            if !seen_request_ids.contains(&ex.request_id)
-                && ex.url.contains(detail_path)
-                && ex.status.is_some()
-                && ex.response_body.is_some()
-            {
-                Some(ex.clone())
-            } else {
-                None
-            }
-        })
-    {
+    if actual_sec_uid.is_empty() {
+        let wait = if session.mode() == doudou_cdp::SessionMode::Fake {
+            Duration::from_secs(2)
+        } else {
+            Duration::from_secs(10)
+        };
+        let found = buffer
+            .wait_for(wait, |ex| {
+                !seen_request_ids.contains(&ex.request_id)
+                    && ex.url.contains(detail_path)
+                    && ex.status.is_some()
+                    && ex.response_body.is_some()
+            })
+            .await
+            .ok_or_else(|| {
+                DoudouError::new(
+                    "PROTOCOL_TRANSPORT_TIMEOUT",
+                    "Timed out waiting for video author sec_uid in video detail protocol response.",
+                )
+                .with_details(json!({
+                    "aweme_id": aweme_id,
+                    "expected_sec_uid": expected_sec_uid,
+                }))
+            })?;
         seen_request_ids.insert(found.request_id.clone());
         let proto = exchange_to_proto_response(&found);
-        if let Ok(detail_value) = parse_result(
+        let detail_value = parse_result(
             session,
             &proto,
             ResponseCodes {
@@ -923,9 +934,8 @@ pub async fn collect_video(
             },
             "video.detail",
         )
-        .await
-            && let Some(api_detail) = contract_value(&detail_value, "video_detail")
-        {
+        .await?;
+        if let Some(api_detail) = contract_value(&detail_value, "video_detail") {
             let api_normalized = normalize_video_detail(api_detail);
             if value_as_string(api_normalized.get("aweme_id")) == aweme_id {
                 actual_sec_uid = api_normalized

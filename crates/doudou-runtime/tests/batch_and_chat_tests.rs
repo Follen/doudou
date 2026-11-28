@@ -1816,11 +1816,14 @@ async fn auth_start_prioritizes_sms_challenge_over_stale_cached_qr_and_video_lik
         &root,
         "sms-after-qr",
         &json!({
-            "sec_uid": "sec-v1",
-            "aweme_id": "77001",
-            "comment": { "cid": "c-77", "digg_count": 3 },
+            "sec_uid": " sec-v1 ",
+            "aweme_id": "77001 ",
+            "comment": { "cid": " c-77 ", "digg_count": 3 },
         }),
     )
-    .expect("matching digg_count succeeds");
+    .expect("matching digg_count succeeds with trimmed IDs");
+    assert_eq!(ok_plan["plan"]["payload"]["aweme_id"], "77001");
+    assert_eq!(ok_plan["plan"]["payload"]["sec_uid"], "sec-v1");
+    assert_eq!(ok_plan["plan"]["payload"]["comment"]["cid"], "c-77");
     assert_eq!(ok_plan["plan"]["payload"]["comment"]["digg_count"], 3);
 }

@@ -1318,6 +1318,17 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                     .await?;
                 return Ok(broker_result(&resp));
             }
+            let mut comment_payload = Map::new();
+            comment_payload.insert("cid".to_owned(), json!(comment_id));
+            if let Some(text) = comment_text {
+                comment_payload.insert("text".to_owned(), json!(text));
+            }
+            if let Some(count) = digg_count {
+                comment_payload.insert("digg_count".to_owned(), json!(count));
+            }
+            if *already_liked {
+                comment_payload.insert("user_digged".to_owned(), json!(true));
+            }
             let resp = client
                 .request_async(
                     "video.interaction.preview",
@@ -1326,12 +1337,7 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                         "payload": {
                             "sec_uid": sec_uid,
                             "aweme_id": aweme_id,
-                            "comment": {
-                                "cid": comment_id,
-                                "text": comment_text,
-                                "digg_count": digg_count,
-                                "user_digged": already_liked,
-                            },
+                            "comment": Value::Object(comment_payload),
                         },
                     }),
                     CommandSemantics::Read,
@@ -1404,5 +1410,12 @@ mod tests {
         let err = finalize_headless_login_result(json!({ "status": "qr_expired" }))
             .expect_err("qr_expired must fail");
         assert_eq!(err.code, "AUTH_LOGIN_TIMEOUT");
+
+        let search = crate::introspect::search_cli("AUTH_LOGIN_TIMEOUT", 20);
+        let paths: Vec<&str> = search.matches.iter().map(|c| c.path.as_str()).collect();
+        assert!(
+            paths.contains(&"session login"),
+            "expected session login in AUTH_LOGIN_TIMEOUT search results, got {paths:?}"
+        );
     }
 }

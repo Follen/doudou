@@ -899,12 +899,10 @@ pub async fn collect_messages_for_target(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let mut conversation = resolve_conversation(conversations, target)?;
-    let (init_request, _) = session.captured_im_init().ok_or_else(|| {
-        DoudouError::new(
-            "IM_INITIALIZATION_MISSING",
-            "The current broker session has no IM request envelope.",
-        )
-    })?;
+    let (init_request, _) = match session.captured_im_init() {
+        Some(pair) => pair,
+        None => session.refresh_im_init().await?,
+    };
 
     let conv_id = value_as_non_empty_str(conversation.get("conversation_id")).ok_or_else(|| {
         DoudouError::new(
@@ -1240,12 +1238,10 @@ pub async fn resolve_members(
             "Mentions are only valid in group conversations.",
         ));
     }
-    let (init_request, _) = session.captured_im_init().ok_or_else(|| {
-        DoudouError::new(
-            "IM_INITIALIZATION_MISSING",
-            "The current broker session has no IM request envelope.",
-        )
-    })?;
+    let (init_request, _) = match session.captured_im_init() {
+        Some(pair) => pair,
+        None => session.refresh_im_init().await?,
+    };
 
     let initial = conversation
         .get("participants")

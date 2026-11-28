@@ -288,6 +288,47 @@ pub fn preview_interaction(
             )
             .with_details(json!({ "comment_id": comment_id })));
         }
+        if operation == "video.comment.like" {
+            if let Some(supplied_digg) = payload
+                .pointer("/comment/digg_count")
+                .and_then(Value::as_u64)
+            {
+                let actual_digg = matches[0].get("digg_count").and_then(Value::as_u64);
+                if actual_digg != Some(supplied_digg) {
+                    return Err(DoudouError::new(
+                        "COMMENT_TARGET_DRIFTED",
+                        "The supplied digg_count does not match the collected protocol record.",
+                    )
+                    .with_details(json!({
+                        "comment_id": comment_id,
+                        "field": "digg_count",
+                        "expected": supplied_digg,
+                        "actual": actual_digg,
+                    })));
+                }
+            }
+            if let Some(supplied_liked) = payload
+                .pointer("/comment/user_digged")
+                .and_then(Value::as_bool)
+            {
+                let actual_liked = matches[0]
+                    .get("user_digged")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if actual_liked != supplied_liked {
+                    return Err(DoudouError::new(
+                        "COMMENT_TARGET_DRIFTED",
+                        "The supplied already_liked flag does not match the collected protocol record.",
+                    )
+                    .with_details(json!({
+                        "comment_id": comment_id,
+                        "field": "user_digged",
+                        "expected": supplied_liked,
+                        "actual": actual_liked,
+                    })));
+                }
+            }
+        }
         let target_visible = doudou_ui::visible_comment_text(actual_text);
         let target_author = matches[0].pointer("/user/nickname").and_then(Value::as_str);
         let duplicate_count = all_comments

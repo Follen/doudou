@@ -158,7 +158,7 @@ fn command_contract(path: &str) -> CommandContract {
             ],
             keywords: &["show", "info", "appdata", "broker", "paths"],
         },
-        "profile login" | "session login" => CommandContract {
+        "profile login" => CommandContract {
             semantics: "control",
             broker_command: Some("login.wait"),
             two_phase_write: false,
@@ -170,6 +170,23 @@ fn command_contract(path: &str) -> CommandContract {
                 "BROKER_START_TIMEOUT",
             ],
             keywords: &["qrcode", "auth", "headed", "takeover", "signin"],
+        },
+        "session login" => CommandContract {
+            semantics: "control",
+            broker_command: Some("login.wait"),
+            two_phase_write: false,
+            error_codes: &[
+                "PROFILE_NOT_FOUND",
+                "AUTH_LOGIN_REQUIRED",
+                "AUTH_LOGIN_TIMEOUT",
+                "AUTH_QR_NOT_READY",
+                "LOGIN_REQUIRED",
+                "VERIFICATION_REQUIRED",
+                "BROKER_START_TIMEOUT",
+            ],
+            keywords: &[
+                "qrcode", "qr", "headless", "sms", "auth", "headed", "takeover", "signin",
+            ],
         },
         "profile delete" => CommandContract {
             semantics: "local",

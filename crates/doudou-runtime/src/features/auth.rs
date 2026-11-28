@@ -189,7 +189,6 @@ const PANEL_PROBE_JS: &str = r#"(() => {
 
 #[derive(Debug, Clone, Default)]
 struct PanelSnapshot {
-    has_qr_panel: bool,
     qr_data_url: Option<String>,
     qr_matrix: Option<Vec<String>>,
     qr_rect: Option<Rect>,
@@ -362,10 +361,6 @@ fn parse_panel_snapshot(val: &Value) -> PanelSnapshot {
         })
         .filter(|rows| !rows.is_empty());
     PanelSnapshot {
-        has_qr_panel: val
-            .get("has_qr_panel")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
         qr_data_url: val
             .get("qr_data_url")
             .and_then(Value::as_str)
@@ -703,6 +698,21 @@ pub async fn auth_start(
         let panel = probe_panel(page.as_ref()).await;
         let telemetry = inspect_passport_capture(&capture_buf);
 
+        if matches!(
+            login.verification_kind,
+            Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
+        ) {
+            let page_url = page.current_url().await.unwrap_or_default();
+            return Ok(json!({
+                "status": "sms_required",
+                "profile_id": profile_name,
+                "sms_available": true,
+                "verification_kind": verification_kind_str(login.verification_kind),
+                "page_url": page_url,
+                "checked_at": utc_now(),
+            }));
+        }
+
         if let Some((png_bytes, source)) = extract_qr_png(page.as_ref(), &panel, &telemetry).await {
             let (versioned, latest, sha) =
                 persist_qr_png(home, data_root, profile_name, &png_bytes)?;
@@ -732,23 +742,6 @@ pub async fn auth_start(
                 let _ = atomic_write_bytes(&auth_dir.join("latest-qr.json"), &meta_bytes, None);
             }
             return Ok(payload);
-        }
-
-        if !panel.has_qr_panel
-            && matches!(
-                login.verification_kind,
-                Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
-            )
-        {
-            let page_url = page.current_url().await.unwrap_or_default();
-            return Ok(json!({
-                "status": "sms_required",
-                "profile_id": profile_name,
-                "sms_available": true,
-                "verification_kind": verification_kind_str(login.verification_kind),
-                "page_url": page_url,
-                "checked_at": utc_now(),
-            }));
         }
 
         if Instant::now() >= deadline {

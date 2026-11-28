@@ -1705,3 +1705,122 @@ async fn targeted_message_like_readback_handles_deep_group_history_and_anchor_ju
     assert_eq!(send_run["target_message_found"], true);
     assert_eq!(send_run["pages"].as_array().expect("pages").len(), 1);
 }
+
+#[tokio::test]
+async fn auth_start_prioritizes_sms_challenge_over_stale_cached_qr_and_video_like_validates_drift()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "sms-after-qr", None).expect("profile");
+
+    // 1. Page is showing an SMS challenge while capture buffer still retains an earlier QR PNG response.
+    let paths = profile_paths(&home, &root, "sms-after-qr").expect("paths");
+    let page = Arc::new(FakeCdpPage::new());
+    page.set_url("https://www.douyin.com/chat");
+    page.push_eval_result("Passkey", json!("sms_code"));
+    page.push_eval_result(
+        "qrDataUrl",
+        json!({
+            "has_qr_panel": false,
+            "sms_available": true,
+            "sms_countdown_active": false,
+        }),
+    );
+    // Tiny valid 1x1 PNG encoded as base64 in a stale get_qrcode capture.
+    let stale_qr_json = serde_json::to_vec(&json!({
+        "data": {
+            "qrcode": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+            "expire_time": 1_800_000_000_u64,
+        }
+    }))
+    .expect("qr json");
+    page.push_captured_exchange(CapturedNetworkExchange {
+        request_id: "stale-qr-1".to_owned(),
+        url: "https://sso.douyin.com/passport/web/get_qrcode/".to_owned(),
+        method: "GET".to_owned(),
+        status: Some(200),
+        mime_type: Some("application/json".to_owned()),
+        request_headers: BTreeMap::new(),
+        response_headers: BTreeMap::new(),
+        request_body: None,
+        response_body: Some(stale_qr_json),
+        resource_type: Some("Fetch".to_owned()),
+        timestamp: doudou_core::utc_now(),
+    });
+    let session = Arc::new(tokio::sync::Mutex::new(
+        FakeBrowserSession::from_page(paths, Arc::clone(&page)).into_chrome_session(),
+    ));
+    let started = doudou_runtime::features::auth::auth_start(
+        &session,
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({ "force_reload": false }),
+    )
+    .await
+    .expect("auth_start returns sms_required");
+    assert_eq!(started["status"], "sms_required");
+
+    // 2. video.comment.like validates explicit digg_count and user_digged drift, while omitting them succeeds.
+    write_video(
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({
+            "aweme_id": "77001",
+            "sec_uid": "sec-v1",
+            "desc": "demo",
+            "url": "https://www.douyin.com/video/77001",
+        }),
+        None,
+        &[json!({
+            "cid": "c-77",
+            "text": "nice",
+            "digg_count": 3,
+            "user_digged": false,
+            "user": { "nickname": "Alice" },
+        })],
+        &[],
+    )
+    .expect("write video");
+
+    let digg_err = plan_comment_like(
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({
+            "sec_uid": "sec-v1",
+            "aweme_id": "77001",
+            "comment": { "cid": "c-77", "digg_count": 10 },
+        }),
+    )
+    .expect_err("mismatched digg_count must drift");
+    assert_eq!(digg_err.code, "COMMENT_TARGET_DRIFTED");
+
+    let liked_err = plan_comment_like(
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({
+            "sec_uid": "sec-v1",
+            "aweme_id": "77001",
+            "comment": { "cid": "c-77", "user_digged": true },
+        }),
+    )
+    .expect_err("mismatched user_digged must drift");
+    assert_eq!(liked_err.code, "COMMENT_TARGET_DRIFTED");
+
+    let ok_plan = plan_comment_like(
+        &home,
+        &root,
+        "sms-after-qr",
+        &json!({
+            "sec_uid": "sec-v1",
+            "aweme_id": "77001",
+            "comment": { "cid": "c-77", "digg_count": 3 },
+        }),
+    )
+    .expect("matching digg_count succeeds");
+    assert_eq!(ok_plan["plan"]["payload"]["comment"]["digg_count"], 3);
+}

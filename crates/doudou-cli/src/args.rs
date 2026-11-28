@@ -987,11 +987,11 @@ pub enum VideoCommand {
         #[arg(long = "comment-text", value_name = "TEXT")]
         comment_text: Option<String>,
 
-        /// Optional expected digg count from collected comment metadata.
-        #[arg(long = "digg-count", default_value_t = 0, value_name = "N")]
-        digg_count: u64,
+        /// Optional expected digg count used to detect drift before confirmation.
+        #[arg(long = "digg-count", value_name = "N")]
+        digg_count: Option<u64>,
 
-        /// Mark whether the comment was already liked in the collected snapshot.
+        /// Assert that the comment was already liked in the collected snapshot.
         #[arg(long = "already-liked")]
         already_liked: bool,
 

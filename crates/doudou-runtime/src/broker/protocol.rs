@@ -181,12 +181,13 @@ pub fn max_batch_tasks_for_interval(interval_seconds: f64) -> usize {
     ((available / per_task).floor() as usize).max(1)
 }
 
-/// Compute the bounded total command timeout in seconds matching Python's `command_timeout_seconds`.
+/// Compute the bounded total command timeout in seconds matching Python's `command_timeout_seconds`,
+/// including the 600s interactive takeover window for read commands that support takeover recovery.
 pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
     match command {
-        "page.doctor" => 180.0,
-        "videos.collect" => 600.0,
-        "video.collect" => 900.0,
+        "conversations.refresh" | "messages.collect" | "identity.resolve" => 690.0,
+        "page.doctor" => 780.0,
+        "videos.collect" | "video.collect" => MAX_COMMAND_TIMEOUT_SECONDS,
         "chat.send.batch.execute" => {
             let tasks = params
                 .get("task_count")
@@ -291,15 +292,22 @@ mod tests {
     #[test]
     fn command_timeouts_match_contract() {
         assert!(
-            (command_timeout_seconds("videos.collect", &json!({})) - 600.0).abs() < f64::EPSILON
+            (command_timeout_seconds("videos.collect", &json!({})) - 900.0).abs() < f64::EPSILON
         );
         assert!(
             (command_timeout_seconds("video.collect", &json!({})) - 900.0).abs() < f64::EPSILON
         );
         assert!(
-            (command_timeout_seconds("messages.collect", &json!({})) - 90.0).abs() < f64::EPSILON
+            (command_timeout_seconds("messages.collect", &json!({})) - 690.0).abs() < f64::EPSILON
         );
-        assert!((command_timeout_seconds("page.doctor", &json!({})) - 180.0).abs() < f64::EPSILON);
+        assert!(
+            (command_timeout_seconds("conversations.refresh", &json!({})) - 690.0).abs()
+                < f64::EPSILON
+        );
+        assert!((command_timeout_seconds("page.doctor", &json!({})) - 780.0).abs() < f64::EPSILON);
+        assert!(
+            (command_timeout_seconds("chat.send.execute", &json!({})) - 90.0).abs() < f64::EPSILON
+        );
         assert!(
             (command_timeout_seconds("chat.send.batch.execute", &json!({})) - 600.0).abs()
                 < f64::EPSILON

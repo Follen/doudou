@@ -395,6 +395,7 @@ const MAX_CAPTURE_BODY_BYTES: usize = 64 * 1024 * 1024;
 #[derive(Debug, Default)]
 struct CaptureBufferInner {
     exchanges: Vec<CapturedNetworkExchange>,
+    updated_at: Vec<Instant>,
     index_by_id: HashMap<String, usize>,
     total_body_bytes: usize,
     trim_cursor: usize,
@@ -450,12 +451,14 @@ impl NetworkCaptureBuffer {
                     .saturating_sub(prev_bytes)
                     .saturating_add(added_bytes);
                 guard.exchanges[existing_idx] = exchange;
+                guard.updated_at[existing_idx] = Instant::now();
                 existing_idx
             } else {
                 let idx = guard.exchanges.len();
                 guard.index_by_id.insert(exchange.request_id.clone(), idx);
                 guard.total_body_bytes = guard.total_body_bytes.saturating_add(added_bytes);
                 guard.exchanges.push(exchange);
+                guard.updated_at.push(Instant::now());
                 idx
             };
             guard.trim_oldest_bodies(idx);
@@ -474,6 +477,7 @@ impl NetworkCaptureBuffer {
             if let Some(&idx) = guard.index_by_id.get(request_id) {
                 let prev_bytes = CaptureBufferInner::body_bytes(&guard.exchanges[idx]);
                 updater(&mut guard.exchanges[idx]);
+                guard.updated_at[idx] = Instant::now();
                 let next_bytes = CaptureBufferInner::body_bytes(&guard.exchanges[idx]);
                 guard.total_body_bytes = guard
                     .total_body_bytes
@@ -555,6 +559,21 @@ impl NetworkCaptureBuffer {
         guard.exchanges.iter().rev().find_map(f)
     }
 
+    /// Search exchanges in reverse capture order with each entry's age since last update.
+    pub fn find_rev_map_with_age<T>(
+        &self,
+        f: impl Fn(&CapturedNetworkExchange, Duration) -> Option<T>,
+    ) -> Option<T> {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        let now = Instant::now();
+        guard
+            .exchanges
+            .iter()
+            .zip(guard.updated_at.iter())
+            .rev()
+            .find_map(|(ex, ts)| f(ex, now.saturating_duration_since(*ts)))
+    }
+
     /// Map matching exchanges in capture order without cloning unrelated entries.
     pub fn collect_map<T>(&self, f: impl Fn(&CapturedNetworkExchange) -> Option<T>) -> Vec<T> {
         let guard = self.inner.lock().expect("network capture lock poisoned");
@@ -574,6 +593,7 @@ impl NetworkCaptureBuffer {
     pub fn take_all(&self) -> Vec<CapturedNetworkExchange> {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
         guard.index_by_id.clear();
+        guard.updated_at.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;
         std::mem::take(&mut guard.exchanges)
@@ -583,6 +603,7 @@ impl NetworkCaptureBuffer {
     pub fn clear(&self) {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
         guard.exchanges.clear();
+        guard.updated_at.clear();
         guard.index_by_id.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;

@@ -424,7 +424,10 @@ pub async fn refresh_session_index(
     }
 
     let _login = session.ensure_authenticated(AuthPolicy::FailFast).await?;
-    let (init_request, init_response) = if force {
+    let im_init_stale = session
+        .captured_im_init_age()
+        .is_none_or(|elapsed| elapsed.as_secs_f64() > INDEX_MAX_AGE_SECONDS);
+    let (init_request, init_response) = if force || im_init_stale {
         session.refresh_im_init().await?
     } else {
         session.captured_im_init().ok_or_else(|| {
@@ -435,13 +438,41 @@ pub async fn refresh_session_index(
         })?
     };
 
-    if init_response.is_empty() || doudou_protocol::decode_fields(&init_response).is_err() {
+    if init_response.is_empty() {
         return Err(DoudouError::new(
-            "PROTOCOL_SCHEMA_DRIFTED",
-            "IM initialization response could not be decoded as a valid Protobuf envelope.",
+            "IM_INITIALIZATION_FAILED",
+            "IM initialization returned an empty response.",
         ));
     }
+    let outer_fields = doudou_protocol::decode_fields(&init_response).map_err(|_| {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "IM initialization response could not be decoded as a valid Protobuf envelope.",
+        )
+    })?;
+    let outer_cmd = doudou_protocol::get_field(&outer_fields, 1, Some(0))
+        .and_then(doudou_protocol::Field::as_varint)
+        .and_then(|v| u32::try_from(v).ok());
+    let outer_status = doudou_protocol::get_field(&outer_fields, 3, Some(0))
+        .and_then(doudou_protocol::Field::as_varint)
+        .map(|v| v as i64);
+    if let Some(status_code) = outer_status
+        && status_code != 0
+    {
+        let status_text =
+            doudou_protocol::text_value(doudou_protocol::get_field(&outer_fields, 4, Some(2)))
+                .unwrap_or_default();
+        return Err(DoudouError::new(
+            "IM_INITIALIZATION_FAILED",
+            "IM initialization returned a non-zero business status; keeping existing conversation index.",
+        )
+        .with_details(json!({
+            "status": status_code,
+            "status_text": status_text,
+        })));
+    }
     let mut conversations = find_conversations(&init_response);
+    let established_count = conversations.len();
 
     // Fetch stranger message requests via cmd 1001; merge only after every page succeeds so
     // any protocol failure preserves the existing conversation index.
@@ -535,6 +566,30 @@ pub async fn refresh_session_index(
             "STRANGER_PAGE_LIMIT",
             "Stranger conversation collection reached the page limit.",
         ));
+    }
+
+    // If established conversations were empty, require an explicitly confirmed IM init
+    // success envelope (`status == 0` with a response body) before overwriting the index.
+    if established_count == 0 {
+        let cmd = outer_cmd.unwrap_or(203);
+        let init_resp = response_body(&init_response, cmd)?;
+        if init_resp.gateway.is_some() {
+            return Err(DoudouError::new(
+                "VERIFICATION_REQUIRED",
+                "IM initialization reached a verification gateway.",
+            ));
+        }
+        if init_resp.status != 0 || init_resp.body.is_none() {
+            return Err(DoudouError::new(
+                "IM_INITIALIZATION_FAILED",
+                "IM initialization did not return a confirmed success envelope; keeping existing conversation index.",
+            )
+            .with_details(json!({
+                "status": init_resp.status,
+                "status_text": init_resp.status_text,
+                "body_present": init_resp.body.is_some(),
+            })));
+        }
     }
 
     conversations.extend(stranger_by_id.into_values());

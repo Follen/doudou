@@ -218,11 +218,13 @@ test("ensureBinary downloads, verifies SHA-256, caches, and rejects tampered arc
   }
 });
 
-test("launcher CLI installs skill and prints version cleanly", () => {
+test("launcher CLI prints version cleanly even when skill directory conflicts", () => {
   const temp = makeTempDir("doudou-cli-launcher-");
   try {
     const skillDir = path.join(temp, "skill");
     const homeDir = path.join(temp, "home");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "user custom skill\n", "utf8");
     const res = spawnSync(
       process.execPath,
       [
@@ -239,7 +241,7 @@ test("launcher CLI installs skill and prints version cleanly", () => {
     );
     assert.equal(res.status, 0, res.stderr);
     assert.match(res.stdout.trim(), /^doudou \d+\.\d+\.\d+/);
-    assert.ok(fs.existsSync(path.join(skillDir, "SKILL.md")));
+    assert.equal(fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8"), "user custom skill\n");
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

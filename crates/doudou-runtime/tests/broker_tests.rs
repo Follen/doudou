@@ -25,10 +25,13 @@ use tokio::sync::Notify;
 
 #[test]
 fn long_collection_commands_have_bounded_total_timeouts() {
-    assert!((command_timeout_seconds("videos.collect", &json!({})) - 600.0).abs() < f64::EPSILON);
+    assert!((command_timeout_seconds("videos.collect", &json!({})) - 900.0).abs() < f64::EPSILON);
     assert!((command_timeout_seconds("video.collect", &json!({})) - 900.0).abs() < f64::EPSILON);
-    assert!((command_timeout_seconds("messages.collect", &json!({})) - 90.0).abs() < f64::EPSILON);
-    assert!((command_timeout_seconds("page.doctor", &json!({})) - 180.0).abs() < f64::EPSILON);
+    assert!((command_timeout_seconds("messages.collect", &json!({})) - 690.0).abs() < f64::EPSILON);
+    assert!(
+        (command_timeout_seconds("conversations.refresh", &json!({})) - 690.0).abs() < f64::EPSILON
+    );
+    assert!((command_timeout_seconds("page.doctor", &json!({})) - 780.0).abs() < f64::EPSILON);
 }
 
 #[tokio::test]

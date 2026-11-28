@@ -756,6 +756,21 @@ impl ChromeSession {
         ))
     }
 
+    /// Return the age of the latest captured valid binary IM init exchange, if any.
+    pub fn captured_im_init_age(&self) -> Option<Duration> {
+        self.capture_buffer.find_rev_map_with_age(|ex, age| {
+            if !ex.url.contains(IM_INIT_PATH_MARKER) || ex.status != Some(200) {
+                return None;
+            }
+            let _req = ex.request_body.as_ref()?;
+            let resp = ex.response_body.as_ref()?;
+            if resp.is_empty() || looks_like_json(resp) {
+                return None;
+            }
+            Some(age)
+        })
+    }
+
     /// Return the latest captured binary IM init `(request_body, response_body)` if valid Protobuf.
     pub fn captured_im_init(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         self.capture_buffer.find_rev_map(|ex| {

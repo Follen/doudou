@@ -75,6 +75,14 @@ async function main() {
     }
   }
 
+  if (
+    commandArgs.length === 1 &&
+    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
+  ) {
+    process.stdout.write(`doudou ${packageVersion}\n`);
+    return 0;
+  }
+
   // Let `doctor` run even when DOUDOU_HOME or the Skill directory is read-only so users
   // can still diagnose permission or storage issues using an already-cached binary.
   if (command !== "doctor") {
@@ -85,14 +93,6 @@ async function main() {
       emitError("SKILL_INSTALL_FAILED", error.message, { target });
       return 1;
     }
-  }
-
-  if (
-    commandArgs.length === 1 &&
-    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
-  ) {
-    process.stdout.write(`doudou ${packageVersion}\n`);
-    return 0;
   }
 
   if (commandArgs[0] === "update") {

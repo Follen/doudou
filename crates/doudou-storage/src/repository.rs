@@ -1,6 +1,6 @@
 //! Conversation index, session-index snapshots, message JSONL merge/conflict detection, and runs.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -354,6 +354,19 @@ pub fn merge_messages(
     conversation: &Value,
     incoming: &[Value],
 ) -> Result<Value> {
+    merge_messages_with_existing(home, data_root, profile, conversation, incoming, None)
+}
+
+/// Merge `incoming` messages into a conversation's persisted JSONL store, reusing an
+/// already-loaded `existing_records` snapshot when available to avoid double full-history reads.
+pub fn merge_messages_with_existing(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversation: &Value,
+    incoming: &[Value],
+    existing_records: Option<Vec<Value>>,
+) -> Result<Value> {
     let paths = profile_paths(home, data_root, profile)?;
     let folder = conversation_folder(conversation)?;
     let directory = paths.conversations.join(&folder);
@@ -380,18 +393,25 @@ pub fn merge_messages(
         None,
     )?;
 
-    let existing_records = read_jsonl(&directory.join("messages.jsonl"), true)?;
-    let mut by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let messages_file = directory.join("messages.jsonl");
+    let conflicts_file = directory.join("conflicts.jsonl");
+    let existing_records = match existing_records {
+        Some(records) => records,
+        None => read_jsonl(&messages_file, true)?,
+    };
+    let mut by_id: HashMap<String, Value> =
+        HashMap::with_capacity(existing_records.len() + incoming.len());
     for item in existing_records {
         if let Some(mid) = value_as_string(item.get("message_id")) {
             by_id.insert(mid, item);
         }
     }
-    let existing_conflicts = read_jsonl(&directory.join("conflicts.jsonl"), true)?;
+    let existing_conflicts = read_jsonl(&conflicts_file, true)?;
     let mut tracker = ConflictTracker::new(existing_conflicts);
 
     let mut added: usize = 0;
     let mut duplicates: usize = 0;
+    let mut messages_changed = !messages_file.is_file();
     for item in incoming {
         let identity = value_as_string(item.get("message_id")).ok_or_else(|| {
             DoudouError::new("INVALID_MESSAGE", "Incoming message is missing message_id.")
@@ -399,6 +419,7 @@ pub fn merge_messages(
         let Some(previous) = by_id.get(&identity).cloned() else {
             by_id.insert(identity, item.clone());
             added += 1;
+            messages_changed = true;
             continue;
         };
         duplicates += 1;
@@ -430,12 +451,17 @@ pub fn merge_messages(
                 merged.insert(key.clone(), next);
             }
         }
-        by_id.insert(identity, Value::Object(merged));
+        let merged_value = Value::Object(merged);
+        if merged_value != previous {
+            messages_changed = true;
+        }
+        by_id.insert(identity, merged_value);
     }
 
-    let mut records: Vec<Value> = by_id.into_values().collect();
-    records.sort_by(|left, right| {
-        let sort_key = |item: &Value| {
+    let total = by_id.len();
+    if messages_changed {
+        let mut records: Vec<Value> = by_id.into_values().collect();
+        records.sort_by_cached_key(|item| {
             let ts = item
                 .get("create_time_ms")
                 .and_then(Value::as_i64)
@@ -443,18 +469,17 @@ pub fn merge_messages(
             let mid_str = value_as_string(item.get("message_id")).unwrap_or_default();
             let mid_num = mid_str.parse::<i128>().unwrap_or(0);
             (ts, mid_num, mid_str)
-        };
-        sort_key(left).cmp(&sort_key(right))
-    });
-
-    let messages_file = directory.join("messages.jsonl");
-    atomic_write_jsonl(&messages_file, &records)?;
-    atomic_write_jsonl(&directory.join("conflicts.jsonl"), &tracker.conflicts)?;
+        });
+        atomic_write_jsonl(&messages_file, &records)?;
+    }
+    if tracker.new_count > 0 || !conflicts_file.is_file() {
+        atomic_write_jsonl(&conflicts_file, &tracker.conflicts)?;
+    }
 
     Ok(json!({
         "directory": directory.display().to_string(),
         "messages_file": messages_file.display().to_string(),
-        "total": records.len(),
+        "total": total,
         "added": added,
         "duplicates": duplicates,
         "conflicts": tracker.new_count,

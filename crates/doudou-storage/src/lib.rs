@@ -21,9 +21,9 @@ pub use profile::{
 };
 pub use receipts::{ReceiptKind, read_receipt, write_receipt};
 pub use repository::{
-    conversation_folder, list_runs, merge_messages, read_conflicts, read_conversation_index,
-    read_messages, read_run, read_session_index_snapshot, unknown_field_inventory,
-    write_conversation_index, write_run, write_session_index_snapshot,
+    conversation_folder, list_runs, merge_messages, merge_messages_with_existing, read_conflicts,
+    read_conversation_index, read_messages, read_run, read_session_index_snapshot,
+    unknown_field_inventory, write_conversation_index, write_run, write_session_index_snapshot,
 };
 
 #[cfg(test)]

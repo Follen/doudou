@@ -19,8 +19,9 @@ use doudou_protocol::{
     stranger_request, stranger_response_body, web_path,
 };
 use doudou_storage::{
-    merge_messages, read_conversation_index, read_messages, read_session_index_snapshot,
-    unknown_field_inventory, write_conversation_index, write_session_index_snapshot,
+    merge_messages_with_existing, read_conversation_index, read_messages,
+    read_session_index_snapshot, unknown_field_inventory, write_conversation_index,
+    write_session_index_snapshot,
 };
 use serde_json::{Map, Value, json};
 
@@ -805,15 +806,12 @@ pub async fn collect_messages(
     }
 
     let mut ordered: Vec<Value> = messages_by_id.into_values().collect();
-    ordered.sort_by(|left, right| {
-        let key = |item: &Value| {
-            let ts = value_as_i64(item.get("create_time_ms"));
-            let mid_num = value_as_non_empty_str(item.get("message_id"))
-                .and_then(|s| s.parse::<u128>().ok())
-                .unwrap_or(0);
-            (ts, mid_num)
-        };
-        key(left).cmp(&key(right))
+    ordered.sort_by_cached_key(|item| {
+        let ts = value_as_i64(item.get("create_time_ms"));
+        let mid_num = value_as_non_empty_str(item.get("message_id"))
+            .and_then(|s| s.parse::<u128>().ok())
+            .unwrap_or(0);
+        (ts, mid_num)
     });
 
     let sec_uids = known_identity_sec_uids(&Value::Array(ordered.clone()));
@@ -904,7 +902,14 @@ pub async fn collect_messages(
         }
     }
 
-    let merge = merge_messages(home, data_root, profile, &conversation, &ordered)?;
+    let merge = merge_messages_with_existing(
+        home,
+        data_root,
+        profile,
+        &conversation,
+        &ordered,
+        Some(reference_catalog),
+    )?;
     let inventory = unknown_field_inventory(&ordered);
 
     Ok(json!({

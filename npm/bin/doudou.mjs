@@ -39,14 +39,20 @@ async function main() {
   const doudouHome = resolveDoudouHome({ explicit: options.homeDirectory });
   const command = firstCommand(options.forwarded);
   const commandArgs = [];
+  let missingPathOption = null;
   for (let i = 0; i < options.forwarded.length; i += 1) {
     const arg = options.forwarded[i];
-    if (
-      (arg === "--home" || arg === "--data-root") &&
-      options.forwarded[i + 1] &&
-      !options.forwarded[i + 1].startsWith("--")
-    ) {
+    if (arg === "--home" || arg === "--data-root") {
+      const next = options.forwarded[i + 1];
+      if (!next || next.startsWith("-")) {
+        missingPathOption = arg;
+        continue;
+      }
       i += 1;
+      continue;
+    }
+    if (arg === "--home=" || arg === "--data-root=") {
+      missingPathOption = arg.slice(0, -1);
       continue;
     }
     if (
@@ -60,6 +66,13 @@ async function main() {
 
   if (commandArgs[0] === "uninstall") {
     const uninstallArgs = commandArgs.slice(1);
+    if (missingPathOption) {
+      emitError(
+        "LAUNCHER_ARGUMENT_INVALID",
+        `${missingPathOption} requires a directory path.`,
+      );
+      return 2;
+    }
     if (uninstallArgs.includes("--help") || uninstallArgs.includes("-h")) {
       process.stdout.write(
         "Usage: doudou uninstall\n\nStop running Doudou brokers, remove managed Skill files and cached binaries, and uninstall @follenfang/doudou if installed globally.\n",
@@ -89,28 +102,15 @@ async function main() {
     }
   }
 
-  if (
-    commandArgs.length === 1 &&
-    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
-  ) {
-    process.stdout.write(`doudou ${packageVersion}\n`);
-    return 0;
-  }
-
-  // Let `doctor` run even when DOUDOU_HOME or the Skill directory is read-only so users
-  // can still diagnose permission or storage issues using an already-cached binary.
-  if (command !== "doctor") {
-    try {
-      await ensureSkill({ packageRoot, target });
-      recordManagedSkill(target, doudouHome);
-    } catch (error) {
-      emitError("SKILL_INSTALL_FAILED", error.message, { target });
-      return 1;
-    }
-  }
-
   if (commandArgs[0] === "update") {
     const updateArgs = commandArgs.slice(1);
+    if (missingPathOption) {
+      emitError(
+        "LAUNCHER_ARGUMENT_INVALID",
+        `${missingPathOption} requires a directory path.`,
+      );
+      return 2;
+    }
     if (updateArgs.includes("--help") || updateArgs.includes("-h")) {
       process.stdout.write(
         "Usage: doudou update [--check]\n\nCheck for or install the latest @follenfang/doudou release.\n",
@@ -135,6 +135,27 @@ async function main() {
       return 0;
     } catch (error) {
       emitError("UPDATE_FAILED", error.message);
+      return 1;
+    }
+  }
+
+  if (
+    commandArgs.length === 1 &&
+    !missingPathOption &&
+    new Set(["--version", "-V", "-v"]).has(commandArgs[0])
+  ) {
+    process.stdout.write(`doudou ${packageVersion}\n`);
+    return 0;
+  }
+
+  // Let `doctor` run even when DOUDOU_HOME or the Skill directory is read-only so users
+  // can still diagnose permission or storage issues using an already-cached binary.
+  if (command !== "doctor") {
+    try {
+      await ensureSkill({ packageRoot, target });
+      recordManagedSkill(target, doudouHome);
+    } catch (error) {
+      emitError("SKILL_INSTALL_FAILED", error.message, { target });
       return 1;
     }
   }

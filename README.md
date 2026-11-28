@@ -23,7 +23,7 @@ doudou doctor --launch-probe
 Or run without a global install via `npx`:
 
 ```bash
-npx --yes @follenfang/doudou -- doctor
+npx --yes @follenfang/doudou doctor
 ```
 
 Upgrade or uninstall managed Skill + cached binaries (user profiles and collected messages in AppData are preserved):
@@ -124,7 +124,7 @@ doudou doctor --launch-probe
 或使用 `npx` 免全局安装运行：
 
 ```bash
-npx --yes @follenfang/doudou -- doctor
+npx --yes @follenfang/doudou doctor
 ```
 
 升级与卸载（保留 AppData 中的 Profile 与聊天/视频采集数据）：

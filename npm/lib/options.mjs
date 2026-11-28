@@ -58,7 +58,7 @@ export function parseLauncherOptions(argv) {
     const value = argv[index];
     if (value === "--skill-dir") {
       const candidate = argv[index + 1];
-      if (!candidate || candidate.startsWith("--")) {
+      if (!candidate || candidate.startsWith("-")) {
         throw new Error("--skill-dir requires a directory path.");
       }
       skillDirectory = candidate;
@@ -72,7 +72,7 @@ export function parseLauncherOptions(argv) {
       }
       continue;
     }
-    if (value === "--home" && argv[index + 1] && !argv[index + 1].startsWith("--")) {
+    if (value === "--home" && argv[index + 1] && !argv[index + 1].startsWith("-")) {
       homeDirectory = argv[index + 1];
     } else if (value.startsWith("--home=") && value.length > "--home=".length) {
       homeDirectory = value.slice("--home=".length);
@@ -86,7 +86,9 @@ export function firstCommand(argv) {
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index];
     if (value === "--home" || value === "--data-root") {
-      index += 1;
+      if (argv[index + 1] && !argv[index + 1].startsWith("-")) {
+        index += 1;
+      }
       continue;
     }
     if (value.startsWith("--home=") || value.startsWith("--data-root=") || value.startsWith("-")) {

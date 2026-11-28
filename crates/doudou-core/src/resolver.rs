@@ -123,11 +123,24 @@ pub fn parse_selection(value: &str, count: usize) -> Result<Vec<usize>> {
                     "Selection range starts after it ends.",
                 ));
             }
+            if start < 1 || end > count {
+                return Err(DoudouError::new(
+                    "CONVERSATION_NUMBER_OUT_OF_RANGE",
+                    "Selection contains an out-of-range conversation number.",
+                ));
+            }
             for n in start..=end {
                 selected.insert(n);
             }
         } else {
-            selected.insert(parse_index(token)?);
+            let idx = parse_index(token)?;
+            if idx < 1 || idx > count {
+                return Err(DoudouError::new(
+                    "CONVERSATION_NUMBER_OUT_OF_RANGE",
+                    "Selection contains an out-of-range conversation number.",
+                ));
+            }
+            selected.insert(idx);
         }
     }
     let first = selected.first().copied();

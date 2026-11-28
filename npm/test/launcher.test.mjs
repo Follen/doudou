@@ -428,3 +428,53 @@ test("launcher CLI handles uninstall --help without installing skill or binary",
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("launcher CLI rejects missing --data-root value before uninstall and prints update --help despite skill conflict", () => {
+  const temp = makeTempDir("doudou-uninstall-missing-val-");
+  try {
+    const skillDir = path.join(temp, "skill");
+    const homeDir = path.join(temp, "home");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "custom\n", "utf8");
+
+    const uninstallRes = spawnSync(
+      process.execPath,
+      [
+        path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+        "--skill-dir",
+        skillDir,
+        "uninstall",
+        "--data-root",
+        "-h",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(uninstallRes.status, 2);
+    assert.match(uninstallRes.stderr, /LAUNCHER_ARGUMENT_INVALID/);
+    assert.equal(fs.existsSync(path.join(skillDir, "SKILL.md")), true);
+
+    const updateHelp = spawnSync(
+      process.execPath,
+      [
+        path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+        "--skill-dir",
+        skillDir,
+        "update",
+        "--help",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(updateHelp.status, 0, updateHelp.stderr);
+    assert.match(updateHelp.stdout, /Usage: doudou update/);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

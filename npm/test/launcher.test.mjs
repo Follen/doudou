@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   assetName,
+  cachedBinaryPath,
   ensureBinary,
   parseChecksum,
   resolvePlatformSpec,
@@ -307,4 +308,34 @@ test("compareSemver orders prereleases below their corresponding stable release"
   assert.ok(compareSemver("1.2.3-rc.1", "1.2.3") < 0);
   assert.ok(compareSemver("1.2.3-rc.10", "1.2.3-rc.2") > 0);
   assert.equal(compareSemver("1.2.3+build.1", "1.2.3+build.2"), 0);
+});
+
+test("cachedBinaryPath isolates architectures and uninstall cleans target subdirectories", () => {
+  const armSpec = resolvePlatformSpec("darwin", "arm64");
+  const x64Spec = resolvePlatformSpec("darwin", "x64");
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-arch-cache-"));
+  try {
+    const homeDir = path.join(temp, "home");
+    const armBin = cachedBinaryPath(homeDir, "0.2.2", armSpec);
+    const x64Bin = cachedBinaryPath(homeDir, "0.2.2", x64Spec);
+    assert.notEqual(armBin, x64Bin);
+    assert.ok(armBin.includes(armSpec.target));
+    assert.ok(x64Bin.includes(x64Spec.target));
+
+    fs.mkdirSync(path.dirname(armBin), { recursive: true });
+    fs.writeFileSync(armBin, "arm", "utf8");
+    fs.writeFileSync(`${armBin}.sha256`, "abc\n", "utf8");
+
+    const res = runUninstall({
+      doudouHome: homeDir,
+      target: path.join(temp, "skills", "doudou"),
+      packageRoot: path.join(temp, "pkg"),
+      cachedBin: armBin,
+      platform: process.platform,
+    });
+    assert.equal(res.binaries_removed, true);
+    assert.equal(fs.existsSync(path.join(homeDir, "bin")), false);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
 });

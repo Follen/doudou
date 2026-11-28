@@ -46,7 +46,7 @@ export function releaseBaseUrl(version, env = process.env) {
 }
 
 export function cachedBinaryPath(doudouHome, version, spec) {
-  return path.join(doudouHome, "bin", `v${version}`, spec.bin);
+  return path.join(doudouHome, "bin", `v${version}`, spec.target, spec.bin);
 }
 
 export function parseChecksum(checksumsText, filename) {

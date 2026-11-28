@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
+import { resolvePlatformSpec } from "./binary.mjs";
 import { INSTALL_STAMP, INSTALL_STAMP_SCHEMA } from "./skill-installer.mjs";
 
 const PACKAGE_NAME = "@follenfang/doudou";
@@ -292,6 +293,12 @@ function collectStopCandidateBinaries(doudouHome, cachedBin, liveBrokers) {
   }
   const binDir = path.join(doudouHome, "bin");
   if (fs.existsSync(binDir)) {
+    let currentTarget = null;
+    try {
+      currentTarget = resolvePlatformSpec().target;
+    } catch {
+      currentTarget = null;
+    }
     const versionDirPattern = /^v\d+\.\d+\.\d+/;
     const versionDirs = fs
       .readdirSync(binDir, { withFileTypes: true })
@@ -299,6 +306,11 @@ function collectStopCandidateBinaries(doudouHome, cachedBin, liveBrokers) {
       .map((entry) => entry.name)
       .sort(compareSemverDesc);
     for (const dirName of versionDirs) {
+      if (currentTarget) {
+        for (const binName of ["doudou.exe", "doudou"]) {
+          push(path.join(binDir, dirName, currentTarget, binName));
+        }
+      }
       for (const binName of ["doudou.exe", "doudou"]) {
         push(path.join(binDir, dirName, binName));
       }
@@ -387,14 +399,31 @@ export function runUninstall({
   let binariesRemoved = false;
   if (fs.existsSync(binDir)) {
     const versionDirPattern = /^v\d+\.\d+\.\d+/;
-    for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !versionDirPattern.test(entry.name)) continue;
-      const versionDir = path.join(binDir, entry.name);
-      for (const binName of ["doudou", "doudou.exe", "doudou.sha256", "doudou.exe.sha256"]) {
-        const binPath = path.join(versionDir, binName);
+    const targetDirPattern = /^[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_-]+$/;
+    const binArtifacts = ["doudou", "doudou.exe", "doudou.sha256", "doudou.exe.sha256"];
+    const removeManagedBinArtifacts = (dir) => {
+      for (const binName of binArtifacts) {
+        const binPath = path.join(dir, binName);
         if (fs.existsSync(binPath)) {
           fs.rmSync(binPath, { force: true });
           binariesRemoved = true;
+        }
+      }
+    };
+    for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !versionDirPattern.test(entry.name)) continue;
+      const versionDir = path.join(binDir, entry.name);
+      removeManagedBinArtifacts(versionDir);
+      for (const child of fs.readdirSync(versionDir, { withFileTypes: true })) {
+        if (!child.isDirectory() || !targetDirPattern.test(child.name)) continue;
+        const targetDir = path.join(versionDir, child.name);
+        removeManagedBinArtifacts(targetDir);
+        try {
+          if (fs.readdirSync(targetDir).length === 0) {
+            fs.rmdirSync(targetDir);
+          }
+        } catch {
+          // Ignore non-empty target dir.
         }
       }
       try {
@@ -415,13 +444,18 @@ export function runUninstall({
             binariesRemoved = true;
           }
         }
-        const parent = path.dirname(resolvedCached);
-        try {
-          if (parent !== resolvedBinDir && fs.readdirSync(parent).length === 0) {
-            fs.rmdirSync(parent);
+        let parent = path.dirname(resolvedCached);
+        while (parent !== resolvedBinDir && parent.startsWith(`${resolvedBinDir}${path.sep}`)) {
+          try {
+            if (fs.readdirSync(parent).length === 0) {
+              fs.rmdirSync(parent);
+              parent = path.dirname(parent);
+              continue;
+            }
+          } catch {
+            // Ignore non-empty parent.
           }
-        } catch {
-          // Ignore non-empty parent.
+          break;
         }
       }
     }

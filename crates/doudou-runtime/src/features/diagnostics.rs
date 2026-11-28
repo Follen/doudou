@@ -190,13 +190,35 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
         None
     };
 
-    let profiles = list_profiles(&home, &data_root, lock_is_live).unwrap_or_default();
-    let brokers = list_brokers(&home).unwrap_or_default();
+    let (profiles_ok, profiles, profiles_error) =
+        match list_profiles(&home, &data_root, lock_is_live) {
+            Ok(items) => (true, items, None),
+            Err(err) => (
+                false,
+                Vec::new(),
+                Some(json!({
+                    "error_code": err.code,
+                    "message": err.message,
+                })),
+            ),
+        };
+    let (brokers_ok, brokers, brokers_error) = match list_brokers(&home) {
+        Ok(items) => (true, items, None),
+        Err(err) => (
+            false,
+            Vec::new(),
+            Some(json!({
+                "error_code": err.code,
+                "message": err.message,
+            })),
+        ),
+    };
 
     let probe_ok = launch_probe
         .as_ref()
         .is_none_or(|p| p.get("ok").and_then(Value::as_bool).unwrap_or(false));
-    let overall_ok = home_writable && data_root_writable && chrome_ok && probe_ok;
+    let overall_ok =
+        home_writable && data_root_writable && chrome_ok && probe_ok && profiles_ok && brokers_ok;
 
     Ok(json!({
         "schema": "doudou.doctor.v2",
@@ -215,12 +237,16 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
         "chrome_candidates_count": discovered_all.len(),
         "launch_probe": launch_probe,
         "profiles": {
+            "ok": profiles_ok,
             "count": profiles.len(),
             "items": profiles,
+            "error": profiles_error,
         },
         "brokers": {
+            "ok": brokers_ok,
             "count": brokers.len(),
             "items": brokers,
+            "error": brokers_error,
         },
     }))
 }

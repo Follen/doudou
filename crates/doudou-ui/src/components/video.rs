@@ -1536,6 +1536,11 @@ impl<'a> CommentItemComponent<'a> {
         }
 
         for _ in 0..15 {
+            let before_count = self
+                .page
+                .query_all(Some(&list), &SelectorQuery::css(Self::STATS_SELECTOR), 500)
+                .await
+                .map_or(0, |nodes| nodes.len());
             if !self.click_expand_replies(&parent_item).await? {
                 break;
             }
@@ -1561,7 +1566,15 @@ impl<'a> CommentItemComponent<'a> {
                     return Ok((resolved, expand_ops));
                 }
                 let elapsed = self.page.now_ms().saturating_sub(started);
-                if elapsed >= 300 && self.visible_expand_button(&parent_item).await?.is_some() {
+                let after_count = self
+                    .page
+                    .query_all(Some(&list), &SelectorQuery::css(Self::STATS_SELECTOR), 500)
+                    .await
+                    .map_or(before_count, |nodes| nodes.len());
+                if elapsed >= 300
+                    && after_count > before_count
+                    && self.visible_expand_button(&parent_item).await?.is_some()
+                {
                     break;
                 }
                 if self.page.now_ms() >= wait_deadline {

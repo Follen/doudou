@@ -497,6 +497,7 @@ fn command_contract(path: &str) -> CommandContract {
                 "COMMENT_TEXT_REQUIRED",
                 "COMMENT_TARGET_NOT_FOUND",
                 "COMMENT_TARGET_DRIFTED",
+                "COMMENT_TARGET_AMBIGUOUS",
                 "COMMENT_TARGET_NOT_VISIBLE",
                 "PLAN_ID_REQUIRED",
                 "PLAN_ALREADY_USED",
@@ -512,7 +513,9 @@ fn command_contract(path: &str) -> CommandContract {
                 "VIDEO_TARGET_REQUIRED",
                 "COMMENT_TARGET_NOT_FOUND",
                 "COMMENT_TARGET_DRIFTED",
+                "COMMENT_TARGET_AMBIGUOUS",
                 "COMMENT_TARGET_NOT_VISIBLE",
+                "COMMENT_LIKE_STATE_UNKNOWN",
                 "PLAN_ID_REQUIRED",
                 "PLAN_ALREADY_USED",
                 "WRITE_RESULT_UNKNOWN",
@@ -763,6 +766,54 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             category: "BROWSER",
             description: "No Chrome, Chromium, or Edge binary was discovered on the host.",
             recovery: "Install Google Chrome or set `DOUDOU_CHROME_BIN` / `--chrome-binary`.",
+        },
+        ErrorCodeDoc {
+            code: "COMMENT_LIKE_STATE_UNKNOWN",
+            category: "WRITE",
+            description: "The current like state of the target comment could not be confirmed from the page control; clicking was refused to avoid undoing an existing like.",
+            recovery: "Re-collect the video comments with `doudou video collect` or inspect the comment in the browser, then preview again.",
+        },
+        ErrorCodeDoc {
+            code: "COMMENT_TARGET_AMBIGUOUS",
+            category: "WRITE",
+            description: "Multiple comments share the same text and author and the page DOM did not confirm the target comment cid.",
+            recovery: "Verify the target comment in the browser or re-collect comments before retrying.",
+        },
+        ErrorCodeDoc {
+            code: "CONVERSATION_TARGET_AMBIGUOUS",
+            category: "WRITE",
+            description: "Multiple conversations share the same display name and the page DOM did not confirm the target conversation_id.",
+            recovery: "Disambiguate the contact name or verify the active conversation in the browser before retrying.",
+        },
+        ErrorCodeDoc {
+            code: "MESSAGE_TARGET_AMBIGUOUS",
+            category: "WRITE",
+            description: "Multiple messages in the conversation share the same text and the page DOM did not confirm the target message_id.",
+            recovery: "Verify the target message on screen or reply/like manually to avoid targeting the wrong duplicate message.",
+        },
+        ErrorCodeDoc {
+            code: "CHAT_COMPOSER_NOT_EMPTY",
+            category: "WRITE",
+            description: "The chat composer already contains an unsent text draft or an active reply quote.",
+            recovery: "Send or clear the existing draft/reply quote in Douyin chat before confirming the CLI write.",
+        },
+        ErrorCodeDoc {
+            code: "IMAGE_REPLY_UNSUPPORTED",
+            category: "WRITE",
+            description: "Sending an image together with `--reply` is not supported.",
+            recovery: "Send a text reply with `--text --reply` or send the image without `--reply`.",
+        },
+        ErrorCodeDoc {
+            code: "BATCH_TOO_LARGE",
+            category: "WRITE",
+            description: "The batch send target count exceeds the maximum broker execution timeout budget.",
+            recovery: "Split the targets into smaller batches within the reported `max_targets` limit.",
+        },
+        ErrorCodeDoc {
+            code: "PLAN_DRIFTED",
+            category: "PLAN",
+            description: "A confirmed input artifact (such as an image file) changed after the write plan was previewed.",
+            recovery: "Re-run the preview command without `--confirm` to generate a fresh plan for the updated file.",
         },
     ]
 }
@@ -1201,7 +1252,7 @@ pub fn search_cli(query: &str, limit: usize) -> SearchResponse {
 /// Format [`SearchResponse`] as compact human/agent-readable ranked text.
 pub fn format_search_text(response: &SearchResponse) -> String {
     let mut out = String::new();
-    if response.matches.is_empty() && response.matched_error_codes.is_empty() {
+    if response.total_matches == 0 && response.matched_error_codes.is_empty() {
         let _ = writeln!(
             out,
             "No commands or error codes matched \"{}\". Run `doudou --help` or `doudou cli schema`.",

@@ -218,7 +218,7 @@ impl<'a> ConversationListComponent<'a> {
                         "matching_items": 0,
                         "render_state": "conversation_list_pending",
                     });
-                    self.page.sleep_ms(250).await?;
+                    self.page.sleep_ms(100).await?;
                     continue;
                 }
             };
@@ -235,7 +235,7 @@ impl<'a> ConversationListComponent<'a> {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 if resolved && moved {
-                    self.page.sleep_ms(250).await?;
+                    self.page.sleep_ms(100).await?;
                     continue;
                 }
             }

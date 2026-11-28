@@ -901,7 +901,27 @@ pub async fn auth_sms_send(
         page.capture_buffer().clear();
         let _ = guard.navigate_douyin("/chat").await?;
         if !is_fake {
-            tokio::time::sleep(Duration::from_millis(2000)).await;
+            let ready_deadline = Instant::now() + Duration::from_millis(2000);
+            while Instant::now() < ready_deadline {
+                let probe = probe_panel(page.as_ref()).await;
+                if probe.phone_rect.is_some()
+                    || probe.code_rect.is_some()
+                    || probe.sms_tab_rect.is_some()
+                    || probe.qr_rect.is_some()
+                {
+                    break;
+                }
+                if guard
+                    .classify_login()
+                    .await
+                    .is_ok_and(|st| st.valid || is_blocking_captcha(st.verification_kind))
+                {
+                    break;
+                }
+                page.capture_buffer()
+                    .wait_change(Duration::from_millis(100))
+                    .await;
+            }
         }
     }
 
@@ -1204,9 +1224,9 @@ pub async fn auth_wait(
         .get("auto_refresh")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let is_fake = {
+    let (is_fake, capture_buf) = {
         let guard = session.lock().await;
-        guard.mode() == SessionMode::Fake
+        (guard.mode() == SessionMode::Fake, guard.capture_buffer())
     };
 
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_seconds);
@@ -1237,7 +1257,8 @@ pub async fn auth_wait(
             }
             _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(if is_fake { 25 } else { 1000 })).await;
+        let step = Duration::from_millis(if is_fake { 25 } else { 300 });
+        capture_buf.wait_change(step).await;
     }
 
     Err(DoudouError::new(

@@ -588,6 +588,12 @@ impl NetworkCaptureBuffer {
         guard.trim_cursor = 0;
     }
 
+    /// Wait until any capture upsert/update occurs or `timeout` elapses.
+    pub async fn wait_change(&self, timeout: Duration) {
+        let notified = self.notify.notified();
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+
     /// Wait until any captured exchange satisfies `predicate`, or return `None` on timeout.
     pub async fn wait_for(
         &self,

@@ -66,9 +66,14 @@ pub fn verify_interaction_readback(
         expected_cid.clone()
     };
     let expected_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
-    let text_match = matches
-        .first()
-        .is_some_and(|m| m.get("text").and_then(Value::as_str).unwrap_or("") == expected_text);
+    let expected_norm = expected_text.replace("\r\n", "\n");
+    let text_match = matches.first().is_some_and(|m| {
+        let actual = m.get("text").and_then(Value::as_str).unwrap_or("");
+        let actual_norm = actual.replace("\r\n", "\n");
+        actual == expected_text
+            || actual_norm == expected_norm
+            || actual_norm == expected_norm.trim_end_matches('\n')
+    });
     let root_match = matches
         .first()
         .is_some_and(|m| value_as_string(m.get("reply_id")) == expected_root);

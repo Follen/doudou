@@ -838,10 +838,11 @@ async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<V
         args.recipient.as_deref(),
         None,
     )?;
-    let image = args
-        .image
-        .as_deref()
-        .map(|p| absolutize_path(p).display().to_string());
+    let image = args.image.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
     let resp = client
         .request_async(
             "chat.send.preview",

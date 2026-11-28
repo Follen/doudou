@@ -242,6 +242,7 @@ fn message_semantics_matches_rendered_emoji_titles() {
         &MessageEvidence {
             text: "正文".to_owned(),
             media_labels: vec!["[尬笑]".to_owned()],
+            message_id: None,
         }
     ));
     assert!(!message_semantics_match(
@@ -249,6 +250,7 @@ fn message_semantics_matches_rendered_emoji_titles() {
         &MessageEvidence {
             text: "正文".to_owned(),
             media_labels: vec!["[尬笑]".to_owned()],
+            message_id: None,
         }
     ));
     assert!(!message_semantics_match(
@@ -256,6 +258,7 @@ fn message_semantics_matches_rendered_emoji_titles() {
         &MessageEvidence {
             text: "正文".to_owned(),
             media_labels: vec!["[尬笑]".to_owned()],
+            message_id: None,
         }
     ));
 }

@@ -43,9 +43,21 @@ pub async fn open_conversation(session: &dyn UiSession, display_name: &str) -> R
     Ok(operations)
 }
 
-async fn select_reply(page: &dyn UiPage, target_text: &str) -> Result<usize> {
+async fn select_reply(
+    page: &dyn UiPage,
+    target_text: &str,
+    expected_message_id: Option<&str>,
+    text_is_ambiguous: bool,
+) -> Result<usize> {
     let component = MessageItemComponent::new(page);
-    let target = component.target(target_text, "chat.reply").await?;
+    let target = component
+        .target_with_identity(
+            target_text,
+            expected_message_id,
+            text_is_ambiguous,
+            "chat.reply",
+        )
+        .await?;
     component.menu_action(&target, "回复", "chat.reply").await
 }
 
@@ -274,13 +286,6 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
             dom_operations += image_preview.send().await?;
             write_started = true;
         } else {
-            if let Some(reply_text) = payload
-                .get("reply")
-                .and_then(|r| r.get("text"))
-                .and_then(Value::as_str)
-            {
-                dom_operations += select_reply(page, reply_text).await?;
-            }
             let planned_text = payload
                 .get("text")
                 .and_then(Value::as_str)
@@ -292,6 +297,20 @@ pub async fn send_message(session: &dyn UiSession, plan: &Value) -> Result<Value
                     "CHAT_COMPOSER_NOT_EMPTY",
                     "The chat composer already contains an unsent draft; clear or send it first before confirming CLI send.",
                 ));
+            }
+            if let Some(reply_obj) = payload.get("reply").filter(|v| v.is_object())
+                && let Some(reply_text) = reply_obj.get("text").and_then(Value::as_str)
+            {
+                let reply_mid = reply_obj
+                    .get("message_id")
+                    .map(|v| value_as_string(Some(v)))
+                    .filter(|s| !s.is_empty());
+                let ambiguous = reply_obj
+                    .get("text_duplicate_count")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|c| c > 1);
+                dom_operations +=
+                    select_reply(page, reply_text, reply_mid.as_deref(), ambiguous).await?;
             }
             let _ = composer.clear().await?;
             let _ = composer.insert_text(planned_text).await?;
@@ -440,11 +459,26 @@ pub async fn like_message(session: &dyn UiSession, plan: &Value) -> Result<Value
     let message_text = payload["message"]["text"]
         .as_str()
         .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing message.text"))?;
+    let expected_mid = payload["message"]
+        .get("message_id")
+        .map(|v| value_as_string(Some(v)))
+        .filter(|s| !s.is_empty());
+    let text_is_ambiguous = payload["message"]
+        .get("text_duplicate_count")
+        .and_then(Value::as_u64)
+        .is_some_and(|c| c > 1);
 
     let page = session.page();
     let mut dom_operations = open_conversation(session, display_name).await?;
     let component = MessageItemComponent::new(page);
-    let target = component.target(message_text, "chat.message.like").await?;
+    let target = component
+        .target_with_identity(
+            message_text,
+            expected_mid.as_deref(),
+            text_is_ambiguous,
+            "chat.message.like",
+        )
+        .await?;
 
     let capture_handle = page
         .start_network_capture(CaptureFilter::contains([

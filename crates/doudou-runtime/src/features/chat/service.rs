@@ -91,12 +91,21 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
     let expected_type: u64 = if mode == "image" { 27 } else { 7 };
 
     let text_match = message.is_some_and(|msg| {
-        mode == "image"
-            || msg
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .contains(payload.get("text").and_then(Value::as_str).unwrap_or(""))
+        if mode == "image" {
+            return true;
+        }
+        let actual_norm = msg
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace("\r\n", "\n");
+        let expected_norm = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .replace("\r\n", "\n");
+        actual_norm.contains(&expected_norm)
+            || actual_norm.contains(expected_norm.trim_end_matches('\n'))
     });
     let reply_obj = payload.get("reply").filter(|v| !v.is_null());
     let reference_match = message.is_some_and(|msg| match reply_obj {
@@ -386,12 +395,17 @@ pub fn plan_send_for_conversation(
                         "The page writer needs the collected target text to select the reply action.",
                     )
                 })?;
+            let text_duplicate_count = messages
+                .iter()
+                .filter(|m| m.get("text").and_then(Value::as_str) == Some(target_text))
+                .count();
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "reply".to_owned(),
                     json!({
                         "message_id": target_msg.get("message_id").cloned().unwrap_or(Value::Null),
                         "text": target_text,
+                        "text_duplicate_count": text_duplicate_count,
                         "sender": target_msg.get("sender").cloned().unwrap_or(Value::Null),
                     }),
                 );
@@ -660,6 +674,13 @@ pub fn plan_like_for_conversation(
     })?;
     let already_liked = property_has_user(message.get("property_list"), &self_uid);
 
+    let text_duplicate_count = message.get("text").and_then(Value::as_str).map_or(0, |t| {
+        messages
+            .iter()
+            .filter(|m| m.get("text").and_then(Value::as_str) == Some(t))
+            .count()
+    });
+
     let plan = create_plan(
         home,
         data_root,
@@ -670,6 +691,7 @@ pub fn plan_like_for_conversation(
             "message": {
                 "message_id": message.get("message_id").cloned().unwrap_or(Value::Null),
                 "text": message.get("text").cloned().unwrap_or(Value::Null),
+                "text_duplicate_count": text_duplicate_count,
                 "property_list": message.get("property_list").cloned().unwrap_or(Value::Null),
                 "create_time_ms": message.get("create_time_ms").cloned().unwrap_or(Value::Null),
             },

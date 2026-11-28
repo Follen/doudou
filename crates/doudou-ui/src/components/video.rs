@@ -1089,7 +1089,13 @@ impl<'a> VideoCommentComposerComponent<'a> {
         self.page
             .press_element_key(&editor, "Enter", 5_000)
             .await
-            .map_err(DoudouError::mark_write_started)?;
+            .map_err(|err| {
+                if err.code == "PAGE_ADAPTER_DRIFTED" {
+                    err
+                } else {
+                    err.mark_write_started()
+                }
+            })?;
         Ok(1)
     }
 

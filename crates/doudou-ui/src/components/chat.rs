@@ -52,6 +52,11 @@ const MESSAGE_EVIDENCE_JS: &str = r"element => ({
   media_labels: [...element.querySelectorAll('img')]
     .map(image => image.getAttribute('title') || image.getAttribute('alt'))
     .filter(Boolean),
+  message_id: element.getAttribute('data-message-id')
+    || element.getAttribute('data-msg-id')
+    || element.getAttribute('data-id')
+    || element.id
+    || null,
 })";
 
 fn normalize_rendered_text(raw: &str) -> String {
@@ -73,6 +78,8 @@ pub struct MessageEvidence {
     pub text: String,
     #[serde(default)]
     pub media_labels: Vec<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
 }
 
 /// Check whether a rendered chat message's text plus emoji `img` labels match protocol `expected`.
@@ -582,7 +589,13 @@ impl<'a> ChatComposerComponent<'a> {
         self.page
             .press_element_key(&editor, "Enter", 5_000)
             .await
-            .map_err(DoudouError::mark_write_started)?;
+            .map_err(|err| {
+                if err.code == "PAGE_ADAPTER_DRIFTED" {
+                    err
+                } else {
+                    err.mark_write_started()
+                }
+            })?;
         Ok(1)
     }
 
@@ -741,10 +754,18 @@ impl<'a> MessageItemComponent<'a> {
         .await
     }
 
-    async fn resolve_matching_items(&self, text: &str) -> Result<(Vec<ElementId>, usize)> {
+    async fn resolve_matching_items(
+        &self,
+        text: &str,
+        expected_message_id: Option<&str>,
+        text_is_ambiguous: bool,
+        capability: &str,
+    ) -> Result<(Vec<ElementId>, usize)> {
         let candidates = self.candidates().await?;
         let total = candidates.len().min(100);
         let mut exact = Vec::new();
+        let mut id_matched = Vec::new();
+        let expected_id = expected_message_id.map(str::trim).filter(|s| !s.is_empty());
         for item in visible_candidates(self.page, &candidates, 100).await? {
             let value = self
                 .page
@@ -752,14 +773,51 @@ impl<'a> MessageItemComponent<'a> {
                 .await?;
             let evidence: MessageEvidence = serde_json::from_value(value).unwrap_or_default();
             if message_semantics_match(text, &evidence) {
+                if let Some(mid) = expected_id
+                    && evidence
+                        .message_id
+                        .as_deref()
+                        .is_some_and(|dom_id| dom_id == mid || dom_id.contains(mid))
+                {
+                    id_matched.push(item.clone());
+                }
                 exact.push(item);
             }
+        }
+        if !id_matched.is_empty() {
+            return Ok((id_matched, total));
+        }
+        if text_is_ambiguous {
+            return Err(DoudouError::new(
+                "MESSAGE_TARGET_AMBIGUOUS",
+                "Multiple messages in this conversation share the same text and the page DOM does not confirm the target message_id; cannot safely select the target.",
+            )
+            .with_details(json!({
+                "component": Self::NAME,
+                "capability": capability,
+                "expected_message_id": expected_id,
+                "visible_text_matches": exact.len(),
+                "visible_message_items": total,
+            })));
         }
         Ok((exact, total))
     }
 
     /// Resolve a unique visible message item matching protocol `text` (including inline emoji alt/title).
     pub async fn target(&self, text: &str, capability: &str) -> Result<ElementId> {
+        self.target_with_identity(text, None, false, capability)
+            .await
+    }
+
+    /// Resolve a unique visible message item, disambiguating duplicate-text messages by `expected_message_id`
+    /// and failing closed when multiple collected messages share the same text without DOM ID confirmation.
+    pub async fn target_with_identity(
+        &self,
+        text: &str,
+        expected_message_id: Option<&str>,
+        text_is_ambiguous: bool,
+        capability: &str,
+    ) -> Result<ElementId> {
         let body_candidates = self
             .page
             .query_all(None, &SelectorQuery::css("body"), 1)
@@ -777,7 +835,9 @@ impl<'a> MessageItemComponent<'a> {
         )
         .await?;
 
-        let (exact, total) = self.resolve_matching_items(text).await?;
+        let (exact, total) = self
+            .resolve_matching_items(text, expected_message_id, text_is_ambiguous, capability)
+            .await?;
         if exact.len() != 1 {
             return Err(drift_error(
                 "The protocol-selected message component is not unique.",
@@ -797,7 +857,9 @@ impl<'a> MessageItemComponent<'a> {
         self.page.scroll_into_view(&exact[0], 10_000).await?;
         self.page.sleep_ms(150).await?;
 
-        let (exact, total) = self.resolve_matching_items(text).await?;
+        let (exact, total) = self
+            .resolve_matching_items(text, expected_message_id, text_is_ambiguous, capability)
+            .await?;
         if exact.len() != 1 {
             return Err(drift_error(
                 "The virtualized message component did not remain uniquely bound after scrolling.",

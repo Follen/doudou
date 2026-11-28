@@ -472,9 +472,33 @@ impl CdpUiPage {
     async fn focus_element(&self, element: &ElementId) -> Result<()> {
         let id_json = serde_json::to_string(element.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
         let script = format!(
-            "(() => {{ {REGISTRY_PRELUDE} const el = __dd.get({id_json}); if (!el) return false; if (typeof el.focus === 'function') el.focus(); return true; }})()"
+            "(() => {{ {REGISTRY_PRELUDE} const el = __dd.get({id_json}); if (!el || !el.isConnected) return false; if (typeof el.focus === 'function') el.focus(); return document.activeElement === el || el.contains(document.activeElement); }})()"
         );
-        let _ = self.eval_isolated(&script).await?;
+        let focused = self
+            .eval_isolated(&script)
+            .await
+            .map_err(|err| {
+                DoudouError::new(
+                    "PAGE_ADAPTER_DRIFTED",
+                    format!(
+                        "Failed focusing target element before key dispatch: {}",
+                        err.message
+                    ),
+                )
+                .with_details(json!({
+                    "element_id": element.as_str(),
+                    "cause_code": err.code,
+                }))
+            })?
+            .as_bool()
+            .unwrap_or(false);
+        if !focused {
+            return Err(DoudouError::new(
+                "PAGE_ADAPTER_DRIFTED",
+                "Target element is disconnected or could not receive focus before key dispatch.",
+            )
+            .with_details(json!({ "element_id": element.as_str() })));
+        }
         Ok(())
     }
 }

@@ -95,6 +95,52 @@ pub fn captured_write(
     ))
 }
 
+async fn locate_planned_comment(
+    component: &CommentItemComponent<'_>,
+    payload: &Value,
+    comment_text: &str,
+    author: Option<&str>,
+    expected_cid: Option<&str>,
+    is_ambiguous: bool,
+) -> Result<(crate::page::ElementId, usize)> {
+    if let Some(parent) = payload.get("parent_comment").filter(|v| v.is_object())
+        && let Some(root_text) = parent
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        let root_author = parent
+            .get("user")
+            .and_then(|u| u.get("nickname"))
+            .and_then(Value::as_str);
+        let root_cid = parent
+            .get("cid")
+            .map(|v| value_as_string(Some(v)))
+            .filter(|s| !s.is_empty());
+        let root_ambiguous = parent
+            .get("duplicate_count")
+            .and_then(Value::as_u64)
+            .is_some_and(|c| c > 1);
+        return component
+            .target_nested_reply(
+                root_text,
+                root_author,
+                root_cid.as_deref(),
+                root_ambiguous,
+                comment_text,
+                author,
+                expected_cid,
+                is_ambiguous,
+                30,
+            )
+            .await;
+    }
+    let item = component
+        .target_with_identity(comment_text, author, expected_cid, is_ambiguous, 30)
+        .await?;
+    Ok((item, 0))
+}
+
 /// Execute a confirmed video comment create or reply write plan and verify its response receipt.
 pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Value> {
     let payload = &plan["payload"];
@@ -132,15 +178,16 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
             .get("duplicate_count")
             .and_then(Value::as_u64)
             .is_some_and(|c| c > 1);
-        let item = item_component
-            .target_with_identity(
-                comment_text,
-                author,
-                expected_cid.as_deref(),
-                is_ambiguous,
-                30,
-            )
-            .await?;
+        let (item, expand_ops) = locate_planned_comment(
+            &item_component,
+            payload,
+            comment_text,
+            author,
+            expected_cid.as_deref(),
+            is_ambiguous,
+        )
+        .await?;
+        operations += expand_ops;
         operations += item_component.reply(&item).await?;
         let reply_composer = VideoCommentComposerComponent::scoped(page, item.clone());
         let editor_deadline = page.now_ms().saturating_add(1_000);
@@ -330,9 +377,16 @@ pub async fn like_comment(session: &dyn UiSession, plan: &Value) -> Result<Value
     let mut operations = VideoCommentsPanelComponent.open(session, aweme_id).await?;
     let page = session.page();
     let component = CommentItemComponent::new(page);
-    let item = component
-        .target_with_identity(comment_text, author, Some(comment_cid), is_ambiguous, 30)
-        .await?;
+    let (item, expand_ops) = locate_planned_comment(
+        &component,
+        payload,
+        comment_text,
+        author,
+        Some(comment_cid),
+        is_ambiguous,
+    )
+    .await?;
+    operations += expand_ops;
 
     if payload["comment"]
         .get("user_digged")

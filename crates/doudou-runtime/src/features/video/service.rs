@@ -126,6 +126,11 @@ fn stored_protocol_recheck(
         .get("passed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let fallback_reason = if operation == "video.comment.like" {
+        "stored_protocol_snapshot_did_not_reflect_updated_like_state"
+    } else {
+        "stored_protocol_snapshot_did_not_include_the_new_comment"
+    };
     if let Some(obj) = verification.as_object_mut() {
         obj.insert("authoritative".to_owned(), json!(false));
         obj.insert("source".to_owned(), json!("stored_protocol_snapshot"));
@@ -135,42 +140,8 @@ fn stored_protocol_recheck(
             if passed {
                 Value::Null
             } else {
-                json!("stored_protocol_snapshot_did_not_include_the_new_comment")
+                json!(fallback_reason)
             },
-        );
-    }
-    Ok(verification)
-}
-
-async fn live_protocol_recheck(
-    session: &Arc<AsyncMutex<ChromeSession>>,
-    home: &Path,
-    data_root: &Path,
-    profile: &str,
-    operation: &str,
-    plan: &WritePlan,
-    result: &Value,
-) -> Result<Value> {
-    let sec_uid = value_as_string(plan.payload.get("sec_uid"));
-    let aweme_id = value_as_string(plan.payload.get("aweme_id"));
-    let collected = {
-        let mut guard = session.lock().await;
-        collect_video(
-            &mut guard, home, data_root, profile, &sec_uid, &aweme_id, 1000,
-        )
-        .await?
-    };
-    let comments = read_video_comments(home, data_root, profile, &aweme_id)?;
-    let mut verification = verify_interaction_readback(operation, &plan.payload, result, &comments);
-    if let Some(obj) = verification.as_object_mut() {
-        obj.insert(
-            "collected_comments".to_owned(),
-            json!(
-                collected
-                    .get("comments")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0)
-            ),
         );
     }
     Ok(verification)
@@ -332,8 +303,43 @@ pub fn preview_interaction(
         if let Some(comment_obj) = comment_record.as_object_mut() {
             comment_obj.insert("duplicate_count".to_owned(), json!(duplicate_count));
         }
+        let target_root_id = value_as_string(matches[0].get("reply_id"));
+        let parent_comment = if !target_root_id.is_empty()
+            && target_root_id != "0"
+            && target_root_id != comment_id
+        {
+            all_comments
+                .iter()
+                .find(|item| value_as_string(item.get("cid")) == target_root_id)
+                .map(|root| {
+                    let root_text = root.get("text").and_then(Value::as_str).unwrap_or("");
+                    let root_visible = doudou_ui::visible_comment_text(root_text);
+                    let root_author = root.pointer("/user/nickname").and_then(Value::as_str);
+                    let root_duplicates = all_comments
+                        .iter()
+                        .filter(|item| {
+                            let item_text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                            let item_author =
+                                item.pointer("/user/nickname").and_then(Value::as_str);
+                            doudou_ui::visible_comment_text(item_text) == root_visible
+                                && item_author == root_author
+                        })
+                        .count();
+                    json!({
+                        "cid": target_root_id,
+                        "text": root_text,
+                        "user": root.get("user").cloned().unwrap_or(Value::Null),
+                        "duplicate_count": root_duplicates,
+                    })
+                })
+        } else {
+            None
+        };
         if let Some(obj) = final_payload.as_object_mut() {
             obj.insert("comment".to_owned(), comment_record);
+            if let Some(parent) = parent_comment {
+                obj.insert("parent_comment".to_owned(), parent);
+            }
         }
     }
 
@@ -504,7 +510,6 @@ pub async fn execute_interaction(
         .and_then(Value::as_str)
         .ok_or_else(|| DoudouError::new("PLAN_NOT_FOUND", "Missing plan_id."))?;
     let write_session = Arc::clone(session);
-    let recheck_session = Arc::clone(session);
     let op_write = operation.to_owned();
     let op_recheck = operation.to_owned();
     let home_buf = home.to_path_buf();
@@ -528,21 +533,10 @@ pub async fn execute_interaction(
             }
         },
         move |plan, result| async move {
-            if matches!(
-                op_recheck.as_str(),
-                "video.comment.create" | "video.comment.reply"
-            ) {
-                return stored_protocol_recheck(
-                    &home_buf,
-                    &root_buf,
-                    &profile_str,
-                    &op_recheck,
-                    &plan,
-                    &result,
-                );
-            }
-            let mut readback = live_protocol_recheck(
-                &recheck_session,
+            // `comment_write` and `like_comment` already verify the authoritative page write
+            // request and business response receipt. Keep the post-write protocol recheck
+            // local and bounded so popular videos never time out inside the 90s write budget.
+            stored_protocol_recheck(
                 &home_buf,
                 &root_buf,
                 &profile_str,
@@ -550,24 +544,6 @@ pub async fn execute_interaction(
                 &plan,
                 &result,
             )
-            .await?;
-            let passed = readback
-                .get("passed")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if let Some(rb_obj) = readback.as_object_mut() {
-                rb_obj.insert("authoritative".to_owned(), json!(false));
-                rb_obj.insert("source".to_owned(), json!("ranked_comment_protocol"));
-                rb_obj.insert(
-                    "reason".to_owned(),
-                    if passed {
-                        Value::Null
-                    } else {
-                        json!("ranked_comment_protocol_did_not_confirm_account_like_state")
-                    },
-                );
-            }
-            Ok(readback)
         },
     )
     .await

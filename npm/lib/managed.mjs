@@ -195,6 +195,90 @@ function removeManagedSkillFiles(targetDir, stamp) {
   return "removed_managed_files_only";
 }
 
+function parseSemverTuple(dirName) {
+  const match = /^v(\d+)\.(\d+)\.(\d+)/.exec(dirName);
+  if (!match) return [0, 0, 0];
+  return [Number(match[1]), Number(match[2]), Number(match[3])];
+}
+
+function compareSemverDesc(a, b) {
+  const va = parseSemverTuple(a);
+  const vb = parseSemverTuple(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (va[i] !== vb[i]) return vb[i] - va[i];
+  }
+  return b.localeCompare(a);
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === "EPERM";
+  }
+}
+
+function listLiveRegisteredBrokers(doudouHome) {
+  const brokersDir = path.join(doudouHome, "brokers");
+  if (!fs.existsSync(brokersDir)) return [];
+  const live = [];
+  for (const entry of fs.readdirSync(brokersDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
+    let raw;
+    try {
+      raw = JSON.parse(fs.readFileSync(path.join(brokersDir, entry.name), "utf8"));
+    } catch {
+      continue;
+    }
+    if (!raw || typeof raw !== "object") continue;
+    const pid = Number(raw.pid);
+    if (isPidAlive(pid)) {
+      live.push({
+        pid,
+        profile_id: raw.profile_id ?? null,
+        executable: typeof raw.executable === "string" ? raw.executable : null,
+      });
+    }
+  }
+  return live;
+}
+
+function collectStopCandidateBinaries(doudouHome, cachedBin, liveBrokers) {
+  const seen = new Set();
+  const candidates = [];
+  const push = (candidate) => {
+    if (!candidate || typeof candidate !== "string") return;
+    const resolved = path.resolve(candidate);
+    if (seen.has(resolved)) return;
+    if (fs.existsSync(resolved)) {
+      seen.add(resolved);
+      candidates.push(resolved);
+    }
+  };
+
+  push(cachedBin);
+  for (const broker of liveBrokers) {
+    push(broker.executable);
+  }
+  const binDir = path.join(doudouHome, "bin");
+  if (fs.existsSync(binDir)) {
+    const versionDirPattern = /^v\d+\.\d+\.\d+/;
+    const versionDirs = fs
+      .readdirSync(binDir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory() && versionDirPattern.test(entry.name))
+      .map((entry) => entry.name)
+      .sort(compareSemverDesc);
+    for (const dirName of versionDirs) {
+      for (const binName of ["doudou.exe", "doudou"]) {
+        push(path.join(binDir, dirName, binName));
+      }
+    }
+  }
+  return candidates;
+}
+
 export function runUninstall({
   doudouHome,
   target,
@@ -203,12 +287,42 @@ export function runUninstall({
   platform = process.platform,
 }) {
   let brokersStopped = false;
-  if (cachedBin && fs.existsSync(cachedBin)) {
-    const stop = spawnSync(cachedBin, ["--home", doudouHome, "broker", "stop-all"], {
+  const initialLiveBrokers = listLiveRegisteredBrokers(doudouHome);
+  const stopCandidates = collectStopCandidateBinaries(doudouHome, cachedBin, initialLiveBrokers);
+  for (const candidateBin of stopCandidates) {
+    const stop = spawnSync(candidateBin, ["--home", doudouHome, "broker", "stop-all"], {
       encoding: "utf8",
       windowsHide: true,
     });
-    brokersStopped = stop.status === 0;
+    if (stop.status === 0) {
+      let allReportedStopped = true;
+      try {
+        const parsed = JSON.parse((stop.stdout || "").trim() || "{}");
+        if (Array.isArray(parsed.results)) {
+          allReportedStopped = parsed.results.every((item) => item?.stopped !== false);
+        }
+      } catch {
+        // Non-JSON output: rely on exit code + live broker PID verification below.
+      }
+      if (allReportedStopped) {
+        brokersStopped = true;
+        break;
+      }
+    }
+  }
+  const remainingLiveBrokers = listLiveRegisteredBrokers(doudouHome);
+  if (remainingLiveBrokers.length > 0) {
+    const err = new Error(
+      `Failed to stop ${remainingLiveBrokers.length} running Doudou broker(s) before uninstall; keeping installed binaries so you can stop them cleanly.`,
+    );
+    err.code = "BROKER_STOP_FAILED";
+    err.details = {
+      remaining_brokers: remainingLiveBrokers.map(({ pid, profile_id }) => ({
+        pid,
+        profile_id,
+      })),
+    };
+    throw err;
   }
 
   const state = readManagedInstall(doudouHome);

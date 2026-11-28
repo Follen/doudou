@@ -1005,7 +1005,7 @@ impl<'a> VideoCommentComposerComponent<'a> {
     /// Verify the editor is empty, focus it, and insert `text`.
     pub async fn insert_text(&self, text: &str) -> Result<ElementId> {
         let editor = self.editor().await?;
-        let current = self.page.inner_text(&editor, 5_000).await?;
+        let current = self.composed_text(&editor).await?;
         let stripped = current.trim_matches(|ch: char| {
             matches!(
                 ch,
@@ -1214,6 +1214,101 @@ impl<'a> CommentItemComponent<'a> {
             .await
     }
 
+    async fn find_visible_matches(
+        &self,
+        root: &ElementId,
+        visible_text: &str,
+        author_name: Option<&str>,
+        target_cid: Option<&str>,
+        is_ambiguous: bool,
+    ) -> Result<(Vec<ElementId>, bool)> {
+        let matches = self
+            .page
+            .query_all(
+                Some(root),
+                &SelectorQuery::text(visible_text, TextMatchMode::Exact),
+                DEFAULT_CANDIDATE_LIMIT,
+            )
+            .await?;
+        let mut items = Vec::new();
+        let mut id_matched = Vec::new();
+        for candidate in visible_candidates(self.page, &matches, DEFAULT_CANDIDATE_LIMIT).await? {
+            let item_matches = self
+                .page
+                .query_all(Some(&candidate), &SelectorQuery::xpath(Self::ITEM_XPATH), 5)
+                .await?;
+            if item_matches.len() == 1 && self.page.is_visible(&item_matches[0]).await? {
+                let item = &item_matches[0];
+                if let Some(author) = author_name {
+                    let author_hits = self
+                        .page
+                        .query_all(
+                            Some(item),
+                            &SelectorQuery::text(author, TextMatchMode::Exact),
+                            5,
+                        )
+                        .await?;
+                    if author_hits.is_empty() {
+                        continue;
+                    }
+                }
+                if let Some(cid) = target_cid {
+                    let dom_id = self
+                        .page
+                        .eval_on_element(item, COMMENT_ITEM_ID_JS, None)
+                        .await?
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    if let Some(dom_id) = dom_id {
+                        if dom_id == cid || dom_id.contains(cid) {
+                            id_matched.push(item.clone());
+                            items.push(item.clone());
+                        }
+                        continue;
+                    }
+                }
+                items.push(item.clone());
+            }
+        }
+        if !id_matched.is_empty() {
+            Ok((id_matched, false))
+        } else if is_ambiguous {
+            Ok((Vec::new(), !items.is_empty()))
+        } else {
+            Ok((items, false))
+        }
+    }
+
+    async fn click_expand_replies(&self, parent_item: &ElementId) -> Result<bool> {
+        let raw_buttons = self
+            .page
+            .query_all(
+                Some(parent_item),
+                &SelectorQuery::css(VideoCommentsPanelComponent::REPLY_EXPAND_SELECTOR),
+                DEFAULT_CANDIDATE_LIMIT,
+            )
+            .await?;
+        let visible = visible_candidates(self.page, &raw_buttons, DEFAULT_CANDIDATE_LIMIT).await?;
+        for button in visible {
+            if !self.page.is_enabled(&button).await? {
+                continue;
+            }
+            let label = self.page.inner_text(&button, 3_000).await?;
+            if !REPLY_EXPAND_LABEL_RE.is_match(label.trim()) {
+                continue;
+            }
+            self.page.scroll_into_view(&button, 5_000).await?;
+            self.page
+                .click_element(&button, MouseButton::Left, 10_000)
+                .await?;
+            self.page.sleep_ms(300).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Locate a unique comment item matching protocol `text` (and optional `author_name`) via bounded scroll.
     pub async fn target(
         &self,
@@ -1223,6 +1318,109 @@ impl<'a> CommentItemComponent<'a> {
     ) -> Result<ElementId> {
         self.target_with_identity(text, author_name, None, false, attempts)
             .await
+    }
+
+    /// Locate a unique nested reply by first locating its root comment, expanding its collapsed
+    /// replies if needed, and then resolving the target reply with identity verification.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn target_nested_reply(
+        &self,
+        root_text: &str,
+        root_author: Option<&str>,
+        root_cid: Option<&str>,
+        root_ambiguous: bool,
+        reply_text: &str,
+        reply_author: Option<&str>,
+        reply_cid: Option<&str>,
+        reply_ambiguous: bool,
+        attempts: usize,
+    ) -> Result<(ElementId, usize)> {
+        let list = self.list().await?;
+        let visible_reply_text = visible_comment_text(reply_text);
+        let target_reply_cid = reply_cid.map(str::trim).filter(|s| !s.is_empty());
+
+        let (initial, _) = self
+            .find_visible_matches(
+                &list,
+                &visible_reply_text,
+                reply_author,
+                target_reply_cid,
+                reply_ambiguous,
+            )
+            .await?;
+        if initial.len() == 1 {
+            let resolved = require_target(
+                self.page,
+                &initial,
+                &ComponentContext::new(
+                    Self::NAME,
+                    Self::VERSION,
+                    "video.comment.target",
+                    "comment-list exact text plus author -> local item",
+                ),
+                &TargetOptions::default().scope(&list),
+            )
+            .await?;
+            return Ok((resolved, 0));
+        }
+
+        let parent_item = self
+            .target_with_identity(root_text, root_author, root_cid, root_ambiguous, attempts)
+            .await?;
+        let mut expand_ops = 0usize;
+        for _ in 0..15 {
+            let (found, _) = self
+                .find_visible_matches(
+                    &list,
+                    &visible_reply_text,
+                    reply_author,
+                    target_reply_cid,
+                    reply_ambiguous,
+                )
+                .await?;
+            if found.len() == 1 {
+                let resolved = require_target(
+                    self.page,
+                    &found,
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.target",
+                        "expanded parent comment -> nested reply item",
+                    ),
+                    &TargetOptions::default().scope(&list),
+                )
+                .await?;
+                return Ok((resolved, expand_ops));
+            }
+            if found.len() > 1 {
+                return Err(drift_error(
+                    "The protocol-selected comment is ambiguous.",
+                    &ComponentContext::new(
+                        Self::NAME,
+                        Self::VERSION,
+                        "video.comment.target",
+                        "comment-list text plus author",
+                    ),
+                    json!({ "candidate_count": found.len() }),
+                ));
+            }
+            if !self.click_expand_replies(&parent_item).await? {
+                break;
+            }
+            expand_ops += 1;
+        }
+
+        let resolved = self
+            .target_with_identity(
+                reply_text,
+                reply_author,
+                reply_cid,
+                reply_ambiguous,
+                attempts,
+            )
+            .await?;
+        Ok((resolved, expand_ops))
     }
 
     /// Locate a unique comment item matching protocol `text` and `author_name`, verifying
@@ -1241,69 +1439,12 @@ impl<'a> CommentItemComponent<'a> {
         let target_cid = expected_cid.map(str::trim).filter(|s| !s.is_empty());
         let mut saw_ambiguous_unconfirmed = false;
         for _ in 0..attempts {
-            let matches = self
-                .page
-                .query_all(
-                    Some(&root),
-                    &SelectorQuery::text(&visible_text, TextMatchMode::Exact),
-                    DEFAULT_CANDIDATE_LIMIT,
-                )
+            let (resolved_items, saw_unconfirmed) = self
+                .find_visible_matches(&root, &visible_text, author_name, target_cid, is_ambiguous)
                 .await?;
-            let mut items = Vec::new();
-            let mut id_matched = Vec::new();
-            for candidate in
-                visible_candidates(self.page, &matches, DEFAULT_CANDIDATE_LIMIT).await?
-            {
-                let item_matches = self
-                    .page
-                    .query_all(Some(&candidate), &SelectorQuery::xpath(Self::ITEM_XPATH), 5)
-                    .await?;
-                if item_matches.len() == 1 && self.page.is_visible(&item_matches[0]).await? {
-                    let item = &item_matches[0];
-                    if let Some(author) = author_name {
-                        let author_hits = self
-                            .page
-                            .query_all(
-                                Some(item),
-                                &SelectorQuery::text(author, TextMatchMode::Exact),
-                                5,
-                            )
-                            .await?;
-                        if author_hits.is_empty() {
-                            continue;
-                        }
-                    }
-                    if let Some(cid) = target_cid {
-                        let dom_id = self
-                            .page
-                            .eval_on_element(item, COMMENT_ITEM_ID_JS, None)
-                            .await?
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned);
-                        if let Some(dom_id) = dom_id {
-                            if dom_id == cid || dom_id.contains(cid) {
-                                id_matched.push(item.clone());
-                                items.push(item.clone());
-                            }
-                            continue;
-                        }
-                    }
-                    items.push(item.clone());
-                }
+            if saw_unconfirmed {
+                saw_ambiguous_unconfirmed = true;
             }
-
-            let resolved_items = if !id_matched.is_empty() {
-                id_matched
-            } else if is_ambiguous {
-                if !items.is_empty() {
-                    saw_ambiguous_unconfirmed = true;
-                }
-                Vec::new()
-            } else {
-                items
-            };
 
             if resolved_items.len() == 1 {
                 return require_target(

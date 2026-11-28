@@ -268,3 +268,36 @@ test("uninstall removes cached binary sha256 sidecars and empty versioned bin di
     fs.rmSync(temp, { recursive: true, force: true });
   }
 });
+
+test("uninstall keeps binaries when a registered broker stays alive", () => {
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(), "doudou-uninstall-live-broker-"));
+  try {
+    const homeDir = path.join(temp, "home");
+    const verDir = path.join(homeDir, "bin", "v0.2.1");
+    const brokersDir = path.join(homeDir, "brokers");
+    fs.mkdirSync(verDir, { recursive: true });
+    fs.mkdirSync(brokersDir, { recursive: true });
+    const oldBin = path.join(verDir, process.platform === "win32" ? "doudou.exe" : "doudou");
+    fs.writeFileSync(oldBin, "not-an-executable", "utf8");
+    fs.writeFileSync(
+      path.join(brokersDir, "live.json"),
+      JSON.stringify({ pid: process.pid, profile_id: "default", executable: oldBin }),
+      "utf8",
+    );
+
+    assert.throws(
+      () =>
+        runUninstall({
+          doudouHome: homeDir,
+          target: path.join(temp, "skills", "doudou"),
+          packageRoot: path.join(temp, "pkg"),
+          cachedBin: path.join(homeDir, "bin", "v0.2.2", "doudou.exe"),
+          platform: process.platform,
+        }),
+      (err) => err?.code === "BROKER_STOP_FAILED",
+    );
+    assert.equal(fs.existsSync(oldBin), true);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+});

@@ -1407,3 +1407,163 @@ async fn comment_target_excludes_conflicting_dom_cid_and_fails_closed_when_ambig
         .expect_err("conflicting DOM data-cid must not match");
     assert_eq!(err.code, "COMMENT_TARGET_NOT_VISIBLE");
 }
+
+#[tokio::test]
+async fn video_comment_composer_insert_text_rejects_textarea_value_draft() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new("container", "DIV", Some(bbox(700.0, 650.0, 420.0, 60.0)))
+                .with_parent("body"),
+        );
+        // Simulate a <textarea> whose innerText is empty while its DOM `.value` holds a draft.
+        s.add_element(
+            MockElement::new("editor", "TEXTAREA", Some(bbox(710.0, 660.0, 320.0, 40.0)))
+                .with_parent("container")
+                .with_text(""),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(
+            None,
+            VIDEO_ADAPTER.selector("comment_container").unwrap(),
+            ["container"],
+        );
+        s.bind_css(
+            Some("container"),
+            VideoCommentComposerComponent::EDITOR_SELECTOR,
+            ["editor"],
+        );
+    });
+    page.set_eval_hook(|elem, script, _arg| {
+        if elem.as_str() == "editor" && script.contains("'value' in element") {
+            return Ok(json!("用户手写草稿"));
+        }
+        Ok(serde_json::Value::Null)
+    });
+    let composer = VideoCommentComposerComponent::new(&page);
+    let err = composer
+        .insert_text("计划评论")
+        .await
+        .expect_err("existing textarea value draft must reject insert_text");
+    assert_eq!(err.code, "COMMENT_EDITOR_NOT_EMPTY");
+    assert!(page.with_state(|s| s.inserted_texts.is_empty()));
+}
+
+#[tokio::test]
+async fn nested_comment_target_expands_root_replies_before_locating_child() {
+    let page = MockUiPage::new();
+    page.with_state(|s| {
+        s.add_element(MockElement::new(
+            "body",
+            "BODY",
+            Some(bbox(0.0, 0.0, 1280.0, 800.0)),
+        ));
+        s.add_element(
+            MockElement::new(
+                "comment-list",
+                "DIV",
+                Some(bbox(700.0, 100.0, 400.0, 600.0)),
+            )
+            .with_parent("body"),
+        );
+        s.add_element(
+            MockElement::new("root-item", "DIV", Some(bbox(710.0, 140.0, 360.0, 120.0)))
+                .with_parent("comment-list")
+                .with_attr("data-cid", "cid-root"),
+        );
+        s.add_element(
+            MockElement::new("root-text", "SPAN", Some(bbox(715.0, 150.0, 200.0, 24.0)))
+                .with_parent("root-item")
+                .with_text("一级评论"),
+        );
+        s.add_element(
+            MockElement::new("root-author", "SPAN", Some(bbox(715.0, 125.0, 100.0, 20.0)))
+                .with_parent("root-item")
+                .with_text("作者A"),
+        );
+        s.add_element(
+            MockElement::new(
+                "expand-btn",
+                "BUTTON",
+                Some(bbox(720.0, 190.0, 120.0, 24.0)),
+            )
+            .with_parent("root-item")
+            .with_text("展开2条回复"),
+        );
+        // Nested reply starts hidden until expand-btn is clicked.
+        s.add_element(
+            MockElement::new("child-item", "DIV", Some(bbox(730.0, 220.0, 320.0, 60.0)))
+                .with_parent("comment-list")
+                .with_attr("data-cid", "cid-child")
+                .with_visible(false),
+        );
+        s.add_element(
+            MockElement::new("child-text", "SPAN", Some(bbox(735.0, 230.0, 200.0, 24.0)))
+                .with_parent("child-item")
+                .with_text("楼中楼回复")
+                .with_visible(false),
+        );
+        s.add_element(
+            MockElement::new(
+                "child-author",
+                "SPAN",
+                Some(bbox(735.0, 210.0, 100.0, 20.0)),
+            )
+            .with_parent("child-item")
+            .with_text("作者B")
+            .with_visible(false),
+        );
+        s.bind_css(None, "body", ["body"]);
+        s.bind_css(None, r#"[data-e2e="comment-list"]"#, ["comment-list"]);
+        s.bind_xpath(
+            Some("root-text"),
+            CommentItemComponent::ITEM_XPATH,
+            ["root-item"],
+        );
+        s.bind_xpath(
+            Some("child-text"),
+            CommentItemComponent::ITEM_XPATH,
+            ["child-item"],
+        );
+        s.bind_css(
+            Some("root-item"),
+            doudou_ui::VideoCommentsPanelComponent::REPLY_EXPAND_SELECTOR,
+            ["expand-btn"],
+        );
+    });
+    page.set_click_hook(|s, elem, _btn| {
+        if elem.as_str() == "expand-btn" {
+            for id in ["child-item", "child-text", "child-author"] {
+                if let Some(el) = s.elements.get_mut(&ElementId::new(id)) {
+                    el.visible = true;
+                }
+            }
+            if let Some(btn) = s.elements.get_mut(&ElementId::new("expand-btn")) {
+                btn.visible = false;
+            }
+        }
+        Ok(())
+    });
+    let comp = CommentItemComponent::new(&page);
+    let (resolved, expand_ops) = comp
+        .target_nested_reply(
+            "一级评论",
+            Some("作者A"),
+            Some("cid-root"),
+            false,
+            "楼中楼回复",
+            Some("作者B"),
+            Some("cid-child"),
+            false,
+            2,
+        )
+        .await
+        .expect("expanding root comment should reveal nested reply");
+    assert_eq!(resolved.as_str(), "child-item");
+    assert_eq!(expand_ops, 1);
+}

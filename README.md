@@ -13,7 +13,7 @@ Doudou is a Rust CLI and self-describing Agent Skill for Douyin. It drives your 
 ### Requirements & Installation
 
 - Local Chrome, Chromium, or Edge installed on the machine (auto-discovered, or override via `DOUDOU_CHROME_BIN`)
-- **Via npm (recommended, Node.js `>= 18.18`)** — automatically installs the Agent Skill into `~/.agents/skills/doudou/` and downloads the SHA-256 verified native Rust binary for Windows x64, Linux x64, macOS arm64, or macOS x64 from GitHub Releases (zero runtime dependencies, no Python or Camoufox):
+- **Via npm (recommended, Node.js `>= 18.18`)** — automatically installs the Agent Skill into `~/.agents/skills/doudou/` and downloads the SHA-256 verified native Rust binary for Windows x64, Linux x64 (glibc `>= 2.35`, e.g. Ubuntu 22.04+), macOS arm64, or macOS x64 from GitHub Releases (zero runtime dependencies, no Python or Camoufox):
 
 ```bash
 npm install -g @follenfang/doudou
@@ -114,7 +114,7 @@ Doudou 是基于 Rust + 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill
 ### 环境要求与安装
 
 - 本机已安装 Chrome、Chromium 或 Edge（自动探测，也可用 `DOUDOU_CHROME_BIN` 指定）
-- **通过 npm 安装（推荐，需 Node.js `>= 18.18`）**——自动将精简 Agent Skill 安装到 `~/.agents/skills/doudou/`，并从 GitHub Releases 下载经 SHA-256 校验的原生 Rust 二进制（支持 Windows x64 / Linux x64 / macOS arm64 / macOS x64，零 npm 依赖，无需 Python 或 Camoufox）：
+- **通过 npm 安装（推荐，需 Node.js `>= 18.18`）**——自动将精简 Agent Skill 安装到 `~/.agents/skills/doudou/`，并从 GitHub Releases 下载经 SHA-256 校验的原生 Rust 二进制（支持 Windows x64 / Linux x64（glibc `>= 2.35`，如 Ubuntu 22.04+）/ macOS arm64 / macOS x64，零 npm 依赖，无需 Python 或 Camoufox）：
 
 ```bash
 npm install -g @follenfang/doudou

@@ -24,7 +24,7 @@ jobs:
             ext: zip
             bin: doudou.exe
             cross: false
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
             bin: doudou
@@ -55,7 +55,7 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.os }}-${{ matrix.target }}
 
       - name: Verify release version consistency & Skill manifest
         if: ${{ !matrix.cross }}
@@ -84,12 +84,21 @@ jobs:
         if: ${{ !matrix.cross }}
         shell: bash
         run: |
+          set -euo pipefail
           BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
           "$BIN" --version
           "$BIN" cli search send --json > /dev/null
           "$BIN" cli schema doctor > /dev/null
           DOUDOU_BINARY="$BIN" DOUDOU_HOME="${{ runner.temp }}/doudou-home" \
             node npm/bin/doudou.mjs --skill-dir "${{ runner.temp }}/doudou-skill" cli schema doctor > /dev/null
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            MAX_GLIBC="$(readelf --version-info -W "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+            echo "Max required GLIBC version: ${MAX_GLIBC}"
+            if [ -z "$MAX_GLIBC" ] || [ "$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "2.35" ]; then
+              echo "ERROR: ${BIN} requires GLIBC_${MAX_GLIBC}, exceeding maximum supported GLIBC_2.35" >&2
+              exit 1
+            fi
+          fi
 
       - name: Package release archive (Windows)
         if: ${{ matrix.ext == 'zip' }}

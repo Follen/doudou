@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         os:
-          - ubuntu-latest
+          - ubuntu-22.04
           - windows-latest
           - macos-latest
     steps:
@@ -61,6 +61,7 @@ jobs:
       - name: Smoke-check CLI discovery
         shell: bash
         run: |
+          set -euo pipefail
           BIN="target/release/doudou"
           if [ -f "target/release/doudou.exe" ]; then
             BIN="target/release/doudou.exe"
@@ -70,3 +71,11 @@ jobs:
           "$BIN" cli schema doctor > /dev/null
           DOUDOU_BINARY="$BIN" DOUDOU_HOME="${{ runner.temp }}/doudou-home" \
             node npm/bin/doudou.mjs --skill-dir "${{ runner.temp }}/doudou-skill" cli schema doctor > /dev/null
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            MAX_GLIBC="$(readelf --version-info -W "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1)"
+            echo "Max required GLIBC version: ${MAX_GLIBC}"
+            if [ -z "$MAX_GLIBC" ] || [ "$(printf '%s\n2.35\n' "$MAX_GLIBC" | sort -V | tail -n 1)" != "2.35" ]; then
+              echo "ERROR: ${BIN} requires GLIBC_${MAX_GLIBC}, exceeding maximum supported GLIBC_2.35" >&2
+              exit 1
+            fi
+          fi

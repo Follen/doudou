@@ -413,7 +413,12 @@ impl BrokerClient {
             obj.insert("data_root".to_owned(), json!(root.display().to_string()));
         }
 
-        let stream = TcpStream::connect((host, port)).await.map_err(|err| {
+        let connect_result = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            TcpStream::connect(std::net::SocketAddr::new(ip, port)).await
+        } else {
+            TcpStream::connect((host, port)).await
+        };
+        let stream = connect_result.map_err(|err| {
             if semantics == CommandSemantics::Write {
                 DoudouError::new(
                     "WRITE_RESULT_UNKNOWN",
@@ -427,6 +432,7 @@ impl BrokerClient {
                 )
             }
         })?;
+        let _ = stream.set_nodelay(true);
 
         let (read_half, mut write_half) = stream.into_split();
         let mut encoded = serde_json::to_vec(&payload).map_err(|err| {

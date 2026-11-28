@@ -111,7 +111,11 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
     let home = absolutize_path(home);
     let data_root = absolutize_path(data_root);
     let home_writable = is_dir_writable(&home);
-    let data_root_writable = is_dir_writable(&data_root);
+    let data_root_writable = if data_root == home {
+        home_writable
+    } else {
+        is_dir_writable(&data_root)
+    };
 
     let discovered_all = discover_all_chromes();
     let primary_chrome = match &options.chrome_binary {
@@ -129,15 +133,43 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
             "CHROME_NOT_FOUND",
             format!("Configured Chrome binary does not exist: {}", bin.display()),
         )),
-        None => discover_chrome().map(|bin| {
-            json!({
-                "available": true,
-                "path": bin.path.display().to_string(),
-                "brand": bin.brand,
-                "version": bin.version,
-                "source": bin.source,
-            })
-        }),
+        None => {
+            let env_bin = std::env::var(doudou_cdp::CHROME_BIN_ENV).ok();
+            let env_override_missing = env_bin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|raw| !Path::new(raw).is_file());
+            if env_override_missing {
+                discover_chrome().map(|bin| {
+                    json!({
+                        "available": true,
+                        "path": bin.path.display().to_string(),
+                        "brand": bin.brand,
+                        "version": bin.version,
+                        "source": bin.source,
+                    })
+                })
+            } else if let Some(bin) = discovered_all.first() {
+                Ok(json!({
+                    "available": true,
+                    "path": bin.path.display().to_string(),
+                    "brand": bin.brand,
+                    "version": bin.version,
+                    "source": bin.source,
+                }))
+            } else {
+                discover_chrome().map(|bin| {
+                    json!({
+                        "available": true,
+                        "path": bin.path.display().to_string(),
+                        "brand": bin.brand,
+                        "version": bin.version,
+                        "source": bin.source,
+                    })
+                })
+            }
+        }
     };
 
     let (chrome_ok, chrome_report) = match primary_chrome {

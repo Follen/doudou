@@ -737,6 +737,7 @@ fn session_mode_label(mode: SessionMode) -> &'static str {
 }
 
 async fn handle_tcp_connection(state: Arc<BrokerState>, stream: TcpStream) {
+    let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 

@@ -182,8 +182,48 @@ export function runUninstall({
   const binDir = path.join(doudouHome, "bin");
   let binariesRemoved = false;
   if (fs.existsSync(binDir)) {
-    fs.rmSync(binDir, { recursive: true, force: true });
-    binariesRemoved = true;
+    const versionDirPattern = /^v\d+\.\d+\.\d+/;
+    for (const entry of fs.readdirSync(binDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !versionDirPattern.test(entry.name)) continue;
+      const versionDir = path.join(binDir, entry.name);
+      for (const binName of ["doudou", "doudou.exe"]) {
+        const binPath = path.join(versionDir, binName);
+        if (fs.existsSync(binPath)) {
+          fs.rmSync(binPath, { force: true });
+          binariesRemoved = true;
+        }
+      }
+      try {
+        if (fs.readdirSync(versionDir).length === 0) {
+          fs.rmdirSync(versionDir);
+        }
+      } catch {
+        // Ignore if directory is non-empty or already gone.
+      }
+    }
+    if (cachedBin && fs.existsSync(cachedBin)) {
+      const resolvedBinDir = path.resolve(binDir);
+      const resolvedCached = path.resolve(cachedBin);
+      if (resolvedCached.startsWith(`${resolvedBinDir}${path.sep}`)) {
+        fs.rmSync(resolvedCached, { force: true });
+        binariesRemoved = true;
+        const parent = path.dirname(resolvedCached);
+        try {
+          if (parent !== resolvedBinDir && fs.readdirSync(parent).length === 0) {
+            fs.rmdirSync(parent);
+          }
+        } catch {
+          // Ignore non-empty parent.
+        }
+      }
+    }
+    try {
+      if (fs.readdirSync(binDir).length === 0) {
+        fs.rmdirSync(binDir);
+      }
+    } catch {
+      // Preserve non-empty user bin directory.
+    }
   }
   fs.rmSync(path.join(doudouHome, MANAGED_INSTALL_FILE), { force: true });
 

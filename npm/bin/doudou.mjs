@@ -38,20 +38,27 @@ async function main() {
   const target = resolveSkillDirectory({ explicit: options.skillDirectory });
   const doudouHome = resolveDoudouHome({ explicit: options.homeDirectory });
   const command = firstCommand(options.forwarded);
-  const nonHomeArgs = [];
+  const commandArgs = [];
   for (let i = 0; i < options.forwarded.length; i += 1) {
     const arg = options.forwarded[i];
-    if (arg === "--home" && options.forwarded[i + 1] && !options.forwarded[i + 1].startsWith("--")) {
+    if (
+      (arg === "--home" || arg === "--data-root") &&
+      options.forwarded[i + 1] &&
+      !options.forwarded[i + 1].startsWith("--")
+    ) {
       i += 1;
       continue;
     }
-    if (arg.startsWith("--home=") && arg.length > "--home=".length) {
+    if (
+      (arg.startsWith("--home=") && arg.length > "--home=".length) ||
+      (arg.startsWith("--data-root=") && arg.length > "--data-root=".length)
+    ) {
       continue;
     }
-    nonHomeArgs.push(arg);
+    commandArgs.push(arg);
   }
 
-  if (nonHomeArgs.length === 1 && command === "uninstall") {
+  if (commandArgs.length === 1 && command === "uninstall") {
     try {
       let cachedBin;
       try {
@@ -84,8 +91,8 @@ async function main() {
     return 0;
   }
 
-  if (nonHomeArgs[0] === "update") {
-    const updateArgs = nonHomeArgs.slice(1);
+  if (commandArgs[0] === "update") {
+    const updateArgs = commandArgs.slice(1);
     if (updateArgs.includes("--help") || updateArgs.includes("-h")) {
       process.stdout.write(
         "Usage: doudou update [--check]\n\nCheck for or install the latest @follenfang/doudou release.\n",

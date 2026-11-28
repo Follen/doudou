@@ -546,6 +546,9 @@ pub async fn collect_user_videos(
             finished = true;
             break;
         }
+        if page_number >= max_pages {
+            break;
+        }
         let cursor_out_str = cursor_out
             .as_ref()
             .map(|v| value_as_string(Some(v)))

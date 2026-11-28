@@ -55,10 +55,15 @@ const MESSAGE_EVIDENCE_JS: &str = r"element => ({
 })";
 
 fn normalize_rendered_text(raw: &str) -> String {
-    raw.replace("\r\n", "\n")
+    let normalized = raw.replace("\r\n", "\n");
+    let trimmed = normalized
         .trim_end_matches('\n')
+        .trim_matches(ZERO_WIDTH_SENTINELS);
+    // Strip Draft.js / Lexical interior ZWSP and BOM placeholders while preserving
+    // interior U+200D (ZWJ) and U+200C (ZWNJ) used by compound emojis like 👩‍💻.
+    trimmed
         .chars()
-        .filter(|ch| !ZERO_WIDTH_SENTINELS.contains(ch))
+        .filter(|ch| !matches!(ch, '\u{200b}' | '\u{feff}'))
         .collect()
 }
 

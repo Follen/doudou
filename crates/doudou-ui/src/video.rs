@@ -17,7 +17,16 @@ use crate::page::{CaptureFilter, NetworkCaptureSnapshot, UiSession};
 pub const SENTINELS: &str = "\u{200b}\u{200c}\u{200d}\u{feff}";
 
 fn strip_sentinels(text: &str) -> String {
-    text.chars().filter(|ch| !SENTINELS.contains(*ch)).collect()
+    let normalized = text.replace("\r\n", "\n");
+    let trimmed = normalized
+        .trim_end_matches('\n')
+        .trim_matches(|ch: char| SENTINELS.contains(ch));
+    // Strip Draft.js interior ZWSP / BOM placeholders while preserving interior ZWJ (U+200D)
+    // and ZWNJ (U+200C) inside compound emoji sequences such as 👩‍💻.
+    trimmed
+        .chars()
+        .filter(|ch| !matches!(ch, '\u{200b}' | '\u{feff}'))
+        .collect()
 }
 
 fn value_as_string(value: Option<&Value>) -> String {
@@ -135,7 +144,7 @@ pub async fn comment_write(session: &dyn UiSession, plan: &Value) -> Result<Valu
     }
     let editor = composer.insert_text(planned_text).await?;
     let actual_text = composer.composed_text(&editor).await?;
-    if strip_sentinels(&actual_text) != planned_text {
+    if actual_text != planned_text && strip_sentinels(&actual_text) != planned_text {
         return Err(DoudouError::new(
             "COMPOSER_PLAN_MISMATCH",
             "The comment editor does not match the confirmed plan.",

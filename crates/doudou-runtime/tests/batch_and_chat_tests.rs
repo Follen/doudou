@@ -1206,6 +1206,115 @@ async fn headless_auth_start_status_and_sms_flows_work_with_fake_page() {
 }
 
 #[tokio::test]
+async fn headless_secondary_sms_targets_account_modal_and_types_code_as_keys() {
+    use doudou_runtime::features::auth::{auth_sms_send, auth_sms_verify, auth_start, auth_status};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let data_root = dir.path().join("data");
+    let (_, paths) = create_profile(&home, &data_root, "secondary-sms", None).expect("profile");
+    let page = Arc::new(FakeCdpPage::new());
+    page.set_url("https://www.douyin.com/chat");
+    page.push_eval_result("Passkey", json!("sms_code"));
+    page.push_eval_result(
+        "qrDataUrl",
+        json!({
+            "has_qr_panel": true,
+            "qr_data_url": "data:image/png;base64,iVBORw0KGgo=",
+            "sms_available": true,
+            "secondary_verification": true,
+            "get_code_rect": { "x": 300.0, "y": 200.0, "width": 100.0, "height": 40.0 },
+        }),
+    );
+    let session = Arc::new(AsyncMutex::new(
+        FakeBrowserSession::from_page(paths, Arc::clone(&page)).into_chrome_session(),
+    ));
+
+    let started = auth_start(&session, &home, &data_root, "secondary-sms", &json!({}))
+        .await
+        .expect("secondary verification should take precedence over the background QR");
+    assert_eq!(started["status"], "sms_required");
+    let status = auth_status(&session, &home, &data_root, "secondary-sms")
+        .await
+        .expect("secondary verification status");
+    assert_eq!(status["status"], "sms_required");
+
+    let code_form = json!({
+        "secondary_verification": true,
+        "code_rect": { "x": 300.0, "y": 260.0, "width": 100.0, "height": 40.0 },
+        "submit_rect": { "x": 300.0, "y": 320.0, "width": 100.0, "height": 40.0 },
+        "submit_disabled": true,
+        "sms_countdown_active": true,
+    });
+    page.push_eval_result("qrDataUrl", code_form.clone());
+
+    let sent = auth_sms_send(
+        &session,
+        &home,
+        &data_root,
+        "secondary-sms",
+        &json!({ "phone": "13812345678" }),
+    )
+    .await
+    .expect("secondary SMS should use the account's existing destination");
+    assert_eq!(sent["status"], "sms_sent");
+    assert!(sent["phone_masked"].is_null());
+    assert_eq!(page.clicks().len(), 1);
+    assert_eq!(page.clicks()[0].y, 220.0);
+
+    let error = auth_sms_verify(
+        &session,
+        &home,
+        &data_root,
+        "secondary-sms",
+        &json!({ "code": "012345" }),
+    )
+    .await
+    .expect_err("a disabled submit control should fail without submitting");
+    assert_eq!(error.code, "AUTH_SMS_VERIFY_FAILED");
+    assert_eq!(
+        page.clicks().len(),
+        2,
+        "only the receive option and code input should have been clicked"
+    );
+    assert_eq!(page.inserted_texts(), Vec::<String>::new());
+    let keys = page.dispatched_keys();
+    let digits: String = keys
+        .iter()
+        .filter_map(|spec| spec.text.as_deref())
+        .collect();
+    assert_eq!(digits, "012345");
+    assert!(!keys.iter().any(|spec| spec.key == "Enter"));
+
+    page.push_eval_result(
+        "qrDataUrl",
+        json!({
+            "secondary_verification": true,
+            "code_rect": code_form["code_rect"],
+            "submit_rect": code_form["submit_rect"],
+        }),
+    );
+    page.push_eval_result("Passkey", json!("sms_code"));
+    page.push_eval_result("Passkey", Value::Null);
+    page.push_eval_result("conversation-item", json!(false));
+    page.push_eval_result("conversation-item", json!(false));
+    page.push_eval_result("conversation-item", json!(true));
+    let verified = auth_sms_verify(
+        &session,
+        &home,
+        &data_root,
+        "secondary-sms",
+        &json!({ "code": "012345" }),
+    )
+    .await
+    .expect("the enabled submit control should settle a confirmed login");
+    assert_eq!(verified["status"], "authenticated");
+    assert_eq!(page.clicks().len(), 4);
+    assert_eq!(page.clicks()[3].y, 340.0);
+}
+
+#[tokio::test]
 async fn headless_auth_captcha_cooldown_and_unconfirmed_sms_fail_closed() {
     use doudou_cdp::FakeCdpPage;
     use doudou_runtime::features::auth::{auth_sms_send, auth_sms_verify};

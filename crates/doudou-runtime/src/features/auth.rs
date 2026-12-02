@@ -48,7 +48,7 @@ const PANEL_PROBE_JS: &str = r#"(() => {
     if (r.width <= 1 || r.height <= 1) return null;
     return { x: r.x, y: r.y, width: r.width, height: r.height };
   };
-  const firstVisible = (sel) => Array.from(document.querySelectorAll(sel)).find(isVisible) || null;
+  const firstVisible = (sel, scope = document) => Array.from(scope.querySelectorAll(sel)).find(isVisible) || null;
 
   const qrSelectors = [
     '#douyin_login_comp_scan_code_qrcode img',
@@ -141,23 +141,35 @@ const PANEL_PROBE_JS: &str = r#"(() => {
     refreshRect = rectJson(refreshCandidate || qrContainer);
   }
 
-  const panel = firstVisible('#douyin_login_comp_flat_panel, #login-panel-new, #douyin-login-new-id, .second-verify-mask, [role="dialog"]');
-  const phoneEl = firstVisible('input[name="normal-input"][placeholder*="手机号"], input[placeholder*="手机号"]');
-  const codeEl = firstVisible('input[name="button-input"][placeholder*="验证码"], .second-verify-mask input, input[placeholder*="验证码"], input[maxlength="6"]');
-  const smsTabEl = firstVisible('#douyin_login_comp_mobile_title');
-
+  const secondary = firstVisible('.second-verify-mask');
+  const panel = secondary || firstVisible('#douyin_login_comp_flat_panel, #login-panel-new, #douyin-login-new-id, [role="dialog"]');
   const panelScope = panel || document.body;
-  const getCodeEl = Array.from(panelScope.querySelectorAll('button, [role="button"], span, div'))
-    .filter((el) => isVisible(el) && el.children.length === 0)
-    .find((el) => /^(获取验证码|发送验证码|重新发送|重新获取)$/.test((el.innerText || '').trim()));
-  const countdownEl = Array.from(panelScope.querySelectorAll('button, [role="button"], span, div'))
-    .filter((el) => isVisible(el) && el.children.length === 0)
-    .find((el) => /^\d+\s*[s秒]/.test((el.innerText || '').trim()) || /后重发|重新发送\(\d+/.test((el.innerText || '').trim()));
+  const phoneEl = secondary ? null : firstVisible('input[placeholder*="手机号"]');
+  const codeSelector = 'input[placeholder*="验证码"], input[maxlength="6"], input[autocomplete="one-time-code"]';
+  const codeEl = secondary
+    ? firstVisible(codeSelector, secondary) ||
+      firstVisible('input:not([type="hidden"]):not([readonly]):not([placeholder*="手机号"])', secondary)
+    : firstVisible(codeSelector);
+  const smsTabEl = secondary ? null : firstVisible('#douyin_login_comp_mobile_title');
 
-  const submitEl = firstVisible('#douyin_login_comp_btn_id') ||
-    Array.from(panelScope.querySelectorAll('button, [role="button"], div'))
-      .filter((el) => isVisible(el) && el.children.length === 0)
-      .find((el) => /^(登录|确定|验证|确认|下一步)$/.test((el.innerText || '').trim()));
+  const label = (el) => (el.innerText || '').trim();
+  const controls = Array.from(panelScope.querySelectorAll('button, [role="button"], span, div'));
+  const findControl = (pattern) => controls.find((el) => isVisible(el) && pattern.test(label(el)) &&
+    (el.matches('button, [role="button"]') || el.children.length === 0));
+  const isDisabled = (el) => {
+    for (let node = el; node && node !== panelScope; node = node.parentElement) {
+      if (node.matches(':disabled, [disabled], [aria-disabled="true"]') ||
+          Array.from(node.classList).some((name) => /^disabled(?:-|$)/i.test(name))) return true;
+    }
+    return false;
+  };
+  const receiveCodeEl = secondary && findControl(/^接收短信验证码$/);
+  const getCodeEl = receiveCodeEl || findControl(/^(获取验证码|发送验证码|重新发送|重新获取)$/);
+  const countdownEl = controls.find((el) => isVisible(el) && el.children.length === 0 &&
+    (/^\d+\s*[s秒]/.test(label(el)) || /后重发|重新发送\(\d+/.test(label(el))));
+  const submitEl = secondary
+    ? findControl(/^(验证|确认|确定|下一步)$/)
+    : firstVisible('#douyin_login_comp_btn_id') || findControl(/^(登录|确定|验证|确认|下一步)$/);
 
   let inlineError = null;
   if (panel) {
@@ -175,14 +187,15 @@ const PANEL_PROBE_JS: &str = r#"(() => {
     qr_rect: rectJson(qrEl),
     qr_expired: qrExpired,
     refresh_rect: refreshRect,
-    sms_available: Boolean(codeEl || phoneEl || smsTabEl),
+    sms_available: Boolean(codeEl || phoneEl || smsTabEl || receiveCodeEl),
+    secondary_verification: Boolean(secondary),
     phone_rect: rectJson(phoneEl),
     code_rect: rectJson(codeEl),
     sms_tab_rect: rectJson(smsTabEl),
-    get_code_rect: rectJson(getCodeEl),
-    get_code_text: getCodeEl ? (getCodeEl.innerText || '').trim() : null,
+    get_code_rect: isDisabled(getCodeEl) ? null : rectJson(getCodeEl),
     sms_countdown_active: Boolean(countdownEl),
     submit_rect: rectJson(submitEl),
+    submit_disabled: isDisabled(submitEl),
     inline_error: inlineError,
   };
 })()"#;
@@ -196,12 +209,14 @@ struct PanelSnapshot {
     qr_expired: bool,
     refresh_rect: Option<Rect>,
     sms_available: bool,
+    secondary_verification: bool,
     phone_rect: Option<Rect>,
     code_rect: Option<Rect>,
     sms_tab_rect: Option<Rect>,
     get_code_rect: Option<Rect>,
     sms_countdown_active: bool,
     submit_rect: Option<Rect>,
+    submit_disabled: bool,
     inline_error: Option<String>,
 }
 
@@ -381,6 +396,10 @@ fn parse_panel_snapshot(val: &Value) -> PanelSnapshot {
             .get("sms_available")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        secondary_verification: val
+            .get("secondary_verification")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         phone_rect: Rect::from_value(val.get("phone_rect")),
         code_rect: Rect::from_value(val.get("code_rect")),
         sms_tab_rect: Rect::from_value(val.get("sms_tab_rect")),
@@ -390,6 +409,10 @@ fn parse_panel_snapshot(val: &Value) -> PanelSnapshot {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         submit_rect: Rect::from_value(val.get("submit_rect")),
+        submit_disabled: val
+            .get("submit_disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         inline_error: val
             .get("inline_error")
             .and_then(Value::as_str)
@@ -582,7 +605,7 @@ async fn check_and_settle_authenticated(
     Ok(None)
 }
 
-async fn focus_and_replace_input(page: &dyn CdpPageOps, rect: Rect, text: &str) -> Result<()> {
+async fn focus_and_clear_input(page: &dyn CdpPageOps, rect: Rect) -> Result<()> {
     let (cx, cy) = rect.center();
     page.click_xy(cx, cy, MouseButton::Left, 1).await?;
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -607,7 +630,22 @@ async fn focus_and_replace_input(page: &dyn CdpPageOps, rect: Rect, text: &str) 
     })
     .await?;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    page.insert_text(text).await?;
+    Ok(())
+}
+
+async fn type_code_digits(page: &dyn CdpPageOps, code: &str) -> Result<()> {
+    // The secondary form can listen for individual keys. Input.insertText only inserts text.
+    for digit in code.bytes() {
+        let key = char::from(digit).to_string();
+        page.dispatch_key(&KeyEventSpec {
+            code: Some(format!("Digit{key}")),
+            windows_virtual_key_code: Some(i32::from(digit)),
+            text: Some(key.clone()),
+            key,
+            modifiers: KeyModifiers::default(),
+        })
+        .await?;
+    }
     Ok(())
 }
 
@@ -703,7 +741,10 @@ pub async fn auth_start(
         let panel = probe_panel(page.as_ref()).await;
         let telemetry = inspect_passport_capture(&capture_buf);
 
-        if let Some((png_bytes, source)) = extract_qr_png(page.as_ref(), &panel, &telemetry).await {
+        if !panel.secondary_verification
+            && let Some((png_bytes, source)) =
+                extract_qr_png(page.as_ref(), &panel, &telemetry).await
+        {
             let (versioned, latest, sha) =
                 persist_qr_png(home, data_root, profile_name, &png_bytes)?;
             let page_url = page.current_url().await.unwrap_or_default();
@@ -733,7 +774,7 @@ pub async fn auth_start(
             return Ok(payload);
         }
 
-        if !panel.has_qr_panel
+        if (panel.secondary_verification || !panel.has_qr_panel)
             && matches!(
                 login.verification_kind,
                 Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
@@ -888,8 +929,7 @@ pub async fn auth_sms_send(
         .get("phone")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+        .filter(|s| !s.is_empty());
 
     let mut guard = session.lock().await;
     let is_fake = guard.mode() == SessionMode::Fake;
@@ -939,14 +979,17 @@ pub async fn auth_sms_send(
         panel = probe_panel(page.as_ref()).await;
     }
 
-    if let Some(ref raw_phone) = phone {
+    // In secondary verification the account already determines the destination.
+    let phone = phone.filter(|_| !panel.secondary_verification);
+    if let Some(raw_phone) = phone {
         let Some(phone_rect) = panel.phone_rect else {
             return Err(DoudouError::new(
                 "AUTH_SMS_FORM_NOT_FOUND",
                 "Could not locate a visible phone number input on the Douyin login panel.",
             ));
         };
-        focus_and_replace_input(page.as_ref(), phone_rect, raw_phone).await?;
+        focus_and_clear_input(page.as_ref(), phone_rect).await?;
+        page.insert_text(raw_phone).await?;
         tokio::time::sleep(Duration::from_millis(if is_fake { 20 } else { 200 })).await;
         let mid_login = guard.classify_login().await?;
         if is_blocking_captcha(mid_login.verification_kind) {
@@ -961,7 +1004,7 @@ pub async fn auth_sms_send(
         panel = probe_panel(page.as_ref()).await;
     }
 
-    let Some(get_code_rect) = panel.get_code_rect else {
+    let Some(get_code_rect) = panel.get_code_rect.filter(|_| !panel.sms_countdown_active) else {
         let cooldown_login = guard.classify_login().await?;
         if is_blocking_captcha(cooldown_login.verification_kind) {
             return Ok(json!({
@@ -976,7 +1019,7 @@ pub async fn auth_sms_send(
             return Ok(json!({
                 "status": "sms_sent",
                 "profile_id": profile_name,
-                "phone_masked": phone.as_deref().map(mask_phone),
+                "phone_masked": phone.map(mask_phone),
                 "already_cooling_down": true,
                 "checked_at": utc_now(),
             }));
@@ -1028,7 +1071,7 @@ pub async fn auth_sms_send(
             return Err(
                 DoudouError::new("AUTH_SMS_SEND_FAILED", err_msg).with_details(json!({
                     "profile_id": profile_name,
-                    "phone_masked": phone.as_deref().map(mask_phone),
+                    "phone_masked": phone.map(mask_phone),
                 })),
             );
         }
@@ -1036,7 +1079,7 @@ pub async fn auth_sms_send(
             return Ok(json!({
                 "status": "sms_sent",
                 "profile_id": profile_name,
-                "phone_masked": phone.as_deref().map(mask_phone),
+                "phone_masked": phone.map(mask_phone),
                 "countdown_active": after.sms_countdown_active,
                 "checked_at": utc_now(),
             }));
@@ -1049,7 +1092,7 @@ pub async fn auth_sms_send(
     )
     .with_details(json!({
         "profile_id": profile_name,
-        "phone_masked": phone.as_deref().map(mask_phone),
+        "phone_masked": phone.map(mask_phone),
         "countdown_active": false,
     })))
 }
@@ -1108,10 +1151,47 @@ pub async fn auth_sms_verify(
         ));
     };
 
-    focus_and_replace_input(page.as_ref(), code_rect, code).await?;
+    focus_and_clear_input(page.as_ref(), code_rect).await?;
+    if panel.secondary_verification && code.bytes().all(|digit| digit.is_ascii_digit()) {
+        type_code_digits(page.as_ref(), code).await?;
+    } else {
+        page.insert_text(code).await?;
+    }
     tokio::time::sleep(Duration::from_millis(if is_fake { 20 } else { 200 })).await;
 
     let after_fill = probe_panel(page.as_ref()).await;
+    if panel.secondary_verification {
+        let login = guard.classify_login().await?;
+        if is_blocking_captcha(login.verification_kind) {
+            return Ok(json!({
+                "status": "verification_required",
+                "profile_id": profile_name,
+                "verification_kind": verification_kind_str(login.verification_kind),
+                "message": "Douyin presented a slider or security challenge during SMS verification. Complete it via `doudou session login`.",
+                "checked_at": utc_now(),
+            }));
+        }
+        if login.valid {
+            let status = guard.status().await;
+            return Ok(json!({
+                "status": "authenticated",
+                "profile_id": profile_name,
+                "login": login,
+                "page_url": status.page_url,
+                "checked_at": utc_now(),
+            }));
+        }
+        if !after_fill.secondary_verification
+            || after_fill.submit_disabled
+            || after_fill.submit_rect.is_none()
+        {
+            return Err(DoudouError::new(
+                "AUTH_SMS_VERIFY_FAILED",
+                "Douyin did not enable the secondary SMS verify button after the code was entered.",
+            )
+            .with_details(json!({ "profile_id": profile_name })));
+        }
+    }
     let pre_submit_error = after_fill.inline_error.or(panel.inline_error);
     page.capture_buffer().clear();
     if let Some(submit_rect) = after_fill.submit_rect {

@@ -902,9 +902,16 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
   if (anyVisible('iframe[src*="captcha" i], [class*="captcha" i] [class*="slide" i], [class*="captcha" i] [class*="drag" i]')) {
     return 'slider';
   }
-  const secondVerifySms = anyVisible('.second-verify-mask input');
-  if (secondVerifySms) {
-    return 'sms_code';
+  const passkeyButtons = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="login" i] button, .second-verify-mask button')).filter(isVisible);
+  const passkey = passkeyButtons.some((b) => /Passkey|通行密钥/i.test(b.innerText || ''));
+  const secondary = anyVisible('.second-verify-mask');
+  if (secondary) {
+    if (passkey) return 'passkey';
+    const receiveCode = Array.from(secondary.querySelectorAll('button, [role="button"], span, div'))
+      .some((el) => isVisible(el) && (el.innerText || '').trim() === '接收短信验证码');
+    const codeInput = Array.from(secondary.querySelectorAll('input:not([type="hidden"]):not([placeholder*="手机号"])')).some(isVisible);
+    if (receiveCode || codeInput) return 'sms_code';
+    return 'generic_verification';
   }
   const qr = anyVisible('#douyin_login_comp_scan_code_qrcode img, [id*="qrcode" i] img, [class*="login" i] img[src*="qr" i], [class*="login" i] canvas[class*="qr" i], [class*="qrcode" i] img, [class*="qr-code" i] img');
   if (qr) {
@@ -916,8 +923,7 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
     const text = (dialog && dialog.innerText) || '';
     return text.includes('快捷登录') ? 'quick_login_sms' : 'sms_code';
   }
-  const buttons = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="login" i] button')).filter(isVisible);
-  if (buttons.some((b) => /Passkey|通行密钥/i.test(b.innerText || ''))) {
+  if (passkey) {
     return 'passkey';
   }
   const generic = anyVisible('iframe[src*="verify" i], .second-verify-mask, [role="dialog"][class*="verify" i]');

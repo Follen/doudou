@@ -697,7 +697,8 @@ impl ChromeSession {
             ));
         }
 
-        let request = FetchRequest::post_bytes(endpoint, "application/x-protobuf", body);
+        let request =
+            FetchRequest::post_bytes(endpoint, "application/x-protobuf", body).with_no_redirect();
         let attempts = PROTOBUF_RETRY_DELAYS.len() + 1;
         for attempt in 1..=attempts {
             match self.page_fetch(&request).await {
@@ -746,7 +747,8 @@ impl ChromeSession {
             ));
         }
 
-        let request = FetchRequest::post_bytes(endpoint, "application/x-protobuf", body);
+        let request =
+            FetchRequest::post_bytes(endpoint, "application/x-protobuf", body).with_no_redirect();
         let resp = self.page_fetch(&request).await.map_err(|err| {
             DoudouError::new(
                 "WRITE_RESULT_UNKNOWN",
@@ -829,7 +831,8 @@ impl ChromeSession {
     ) -> Result<FetchResponse> {
         let request = FetchRequest::post_form(url, form_pairs)
             .with_header("Accept", "application/json, text/plain, */*")
-            .with_header("x-secsdk-csrf-token", csrf_token);
+            .with_header("x-secsdk-csrf-token", csrf_token)
+            .with_no_redirect();
         self.page_fetch(&request).await.map_err(|err| {
             DoudouError::new(
                 "WRITE_RESULT_UNKNOWN",
@@ -1116,9 +1119,11 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
   }
   const buttons = document.querySelectorAll('[role="dialog"] button, [class*="login" i] button, .second-verify-mask button');
   const hasPasskey = Array.from(buttons).some(b => isVisible(b) && /Passkey|通行密钥/i.test(b.innerText || ''));
+  if (hasPasskey) {
+    return 'passkey';
+  }
   const mask = anyVisible('.second-verify-mask');
   if (mask) {
-    if (hasPasskey) return 'passkey';
     const inputs = mask.querySelectorAll('input:not([type="hidden"]):not([placeholder*="手机号"])');
     if (Array.from(inputs).some(isVisible)) return 'sms_code';
     const hasSmsAction = Array.from(mask.querySelectorAll('*')).some(el =>
@@ -1134,9 +1139,6 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
     const dialog = sms.closest('[role="dialog"], [class*="verify"], [class*="login"], #login-panel-new, #douyin_login_comp_flat_panel, .second-verify-mask') || document.body;
     const text = (dialog && dialog.innerText) || '';
     return text.includes('快捷登录') ? 'quick_login_sms' : 'sms_code';
-  }
-  if (hasPasskey) {
-    return 'passkey';
   }
   const generic = anyVisible('iframe[src*="verify" i], [role="dialog"][class*="verify" i]');
   if (generic) {
@@ -1251,6 +1253,10 @@ mod tests {
                 Passkey,
             ),
             (
+                r#"<div role="dialog"><button>通行密钥</button></div>"#,
+                Passkey,
+            ),
+            (
                 r#"<div class="second-verify-mask"><input placeholder="手机号"><input type="hidden"><button hidden>接收短信验证码</button></div>"#,
                 GenericVerification,
             ),
@@ -1285,5 +1291,64 @@ mod tests {
             );
         }
         browser.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_transports_disable_redirects_and_capture_clear_bumps_generation() {
+        use std::collections::BTreeMap;
+
+        use crate::fake::FakeCdpPage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = doudou_core::profile_paths(dir.path(), dir.path(), "test").unwrap();
+        let page = Arc::new(FakeCdpPage::new());
+        page.push_fetch_result(
+            "imapi.douyin.com/v1/message/send",
+            Ok(FetchResponse {
+                status: 200,
+                ok: true,
+                headers: BTreeMap::new(),
+                body_text: Some(r#"{"status_code":0}"#.to_owned()),
+                body_base64: None,
+            }),
+        );
+        page.push_fetch_result(
+            "comment/publish",
+            Ok(FetchResponse {
+                status: 200,
+                ok: true,
+                headers: BTreeMap::new(),
+                body_text: Some(r#"{"status_code":0}"#.to_owned()),
+                body_base64: None,
+            }),
+        );
+        let mut session = ChromeSession::with_page(paths, page.clone(), SessionMode::Fake);
+
+        let _ = session
+            .post_protobuf_once("https://imapi.douyin.com/v1/message/send", b"payload")
+            .await
+            .unwrap();
+        let _ = session
+            .post_form_with_csrf(
+                "https://www.douyin.com/aweme/v1/web/comment/publish/",
+                &[("text".to_owned(), "hi".to_owned())],
+                "csrf-tok",
+            )
+            .await
+            .unwrap();
+
+        let recorded = page.fetches();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded[0].no_redirect);
+        assert!(recorded[1].no_redirect);
+
+        let buf = session.capture_buffer();
+        let g0 = buf.generation();
+        buf.clear();
+        let g1 = buf.generation();
+        let _ = buf.take_all();
+        let g2 = buf.generation();
+        assert!(g1 > g0);
+        assert!(g2 > g1);
     }
 }

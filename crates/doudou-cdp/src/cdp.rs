@@ -306,6 +306,10 @@ pub struct FetchRequest {
     pub timeout_ms: u64,
     /// Desired response body representation.
     pub response_kind: FetchResponseKind,
+    /// When `true`, passes `redirect: 'manual'` to `fetch()` so non-idempotent writes
+    /// never automatically replay a POST body across 307/308 redirects.
+    #[serde(default)]
+    pub no_redirect: bool,
 }
 
 impl FetchRequest {
@@ -318,6 +322,7 @@ impl FetchRequest {
             body_base64: None,
             timeout_ms: 15_000,
             response_kind: FetchResponseKind::Text,
+            no_redirect: false,
         }
     }
 
@@ -364,6 +369,7 @@ impl FetchRequest {
             body_base64: Some(BASE64.encode(body)),
             timeout_ms: 15_000,
             response_kind: FetchResponseKind::Binary,
+            no_redirect: false,
         }
     }
 
@@ -378,6 +384,13 @@ impl FetchRequest {
     #[must_use]
     pub fn with_response_kind(mut self, kind: FetchResponseKind) -> Self {
         self.response_kind = kind;
+        self
+    }
+
+    /// Disable automatic HTTP redirect following (`redirect: 'manual'`).
+    #[must_use]
+    pub fn with_no_redirect(mut self) -> Self {
+        self.no_redirect = true;
         self
     }
 }
@@ -516,6 +529,7 @@ struct CaptureBufferInner {
     index_by_id: HashMap<String, usize>,
     total_body_bytes: usize,
     trim_cursor: usize,
+    generation: u64,
 }
 
 impl CaptureBufferInner {
@@ -706,6 +720,14 @@ impl NetworkCaptureBuffer {
             .clone()
     }
 
+    /// Return the monotonic clear/drain generation counter.
+    pub fn generation(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("network capture lock poisoned")
+            .generation
+    }
+
     /// Drain and return all captured exchanges.
     pub fn take_all(&self) -> Vec<CapturedNetworkExchange> {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
@@ -713,6 +735,7 @@ impl NetworkCaptureBuffer {
         guard.updated_at.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;
+        guard.generation = guard.generation.wrapping_add(1);
         std::mem::take(&mut guard.exchanges)
     }
 
@@ -724,6 +747,7 @@ impl NetworkCaptureBuffer {
         guard.index_by_id.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;
+        guard.generation = guard.generation.wrapping_add(1);
     }
 
     /// Wait until any capture upsert/update occurs or `timeout` elapses.
@@ -1645,6 +1669,7 @@ impl CdpPageOps for CdpPage {
             "timeoutMs": request.timeout_ms,
             "wantText": matches!(request.response_kind, FetchResponseKind::Text | FetchResponseKind::Both),
             "wantBase64": matches!(request.response_kind, FetchResponseKind::Binary | FetchResponseKind::Both),
+            "noRedirect": request.no_redirect,
         }))
         .map_err(|err| {
             DoudouError::new(
@@ -1665,6 +1690,9 @@ impl CdpPageOps for CdpPage {
       headers: req.headers || {{}},
       signal: controller.signal,
     }};
+    if (req.noRedirect) {{
+      init.redirect = 'manual';
+    }}
     if (req.bodyBase64 !== null && req.bodyBase64 !== undefined) {{
       const raw = atob(req.bodyBase64);
       const bytes = new Uint8Array(raw.length);
@@ -1946,7 +1974,7 @@ impl CdpPageOps for CdpPage {
         let patterns = Arc::clone(&self.capture_patterns);
 
         let task = tokio::spawn(async move {
-            let mut tracked: HashMap<String, String> = HashMap::new();
+            let mut tracked: HashMap<String, (String, u64)> = HashMap::new();
             loop {
                 let event = match events.recv().await {
                     Ok(ev) => ev,
@@ -1990,7 +2018,8 @@ impl CdpPageOps for CdpPage {
                             .and_then(Value::as_str)
                             .map(str::to_owned);
 
-                        tracked.insert(req_id.clone(), url.clone());
+                        let buf_gen = buffer.generation();
+                        tracked.insert(req_id.clone(), (url.clone(), buf_gen));
                         buffer.upsert(CapturedNetworkExchange {
                             request_id: req_id,
                             url,
@@ -2016,13 +2045,16 @@ impl CdpPageOps for CdpPage {
                             .and_then(Value::as_str)
                             .unwrap_or_default()
                             .to_owned();
-                        if !tracked.contains_key(req_id) && !matches_capture_state(&url, &patterns)
-                        {
+                        let current_gen = buffer.generation();
+                        if let Some((_, req_gen)) = tracked.get(req_id) {
+                            if *req_gen != current_gen {
+                                continue;
+                            }
+                        } else if !matches_capture_state(&url, &patterns) {
                             continue;
+                        } else {
+                            tracked.insert(req_id.to_owned(), (url.clone(), current_gen));
                         }
-                        tracked
-                            .entry(req_id.to_owned())
-                            .or_insert_with(|| url.clone());
                         let status = event
                             .params
                             .pointer("/response/status")
@@ -2049,7 +2081,7 @@ impl CdpPageOps for CdpPage {
                                 item.resource_type.clone_from(&resource_type);
                             }
                         });
-                        if !updated {
+                        if !updated && buffer.generation() == current_gen {
                             buffer.upsert(CapturedNetworkExchange {
                                 request_id: req_id.to_owned(),
                                 url,
@@ -2074,9 +2106,14 @@ impl CdpPageOps for CdpPage {
                         else {
                             continue;
                         };
-                        if !tracked.contains_key(&req_id) {
+                        let current_gen = buffer.generation();
+                        let Some((_, req_gen)) = tracked.get(&req_id) else {
+                            continue;
+                        };
+                        if *req_gen != current_gen {
                             continue;
                         }
+                        let req_gen = *req_gen;
                         let conn_clone = Arc::clone(&conn);
                         let sid = session_id.clone();
                         let buf = buffer.clone();
@@ -2116,9 +2153,11 @@ impl CdpPageOps for CdpPage {
                                     Vec::new()
                                 }
                             };
-                            buf.update_by_id(&req_id, |item| {
-                                item.response_body = Some(bytes);
-                            });
+                            if buf.generation() == req_gen {
+                                buf.update_by_id(&req_id, |item| {
+                                    item.response_body = Some(bytes);
+                                });
+                            }
                         });
                     }
                     _ => {}

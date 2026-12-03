@@ -486,6 +486,7 @@ impl BrokerState {
             err.code.as_str(),
             "LOGIN_REQUIRED" | "VERIFICATION_REQUIRED" | "WRITE_VERIFICATION_REQUIRED"
         ) {
+            let write_started = err.is_write_started();
             let mut details = err
                 .details
                 .as_ref()
@@ -496,27 +497,35 @@ impl BrokerState {
                 let mut guard = self.session.lock().await;
                 guard.detect_verification_kind().await.ok().flatten()
             };
-            if err.code == "LOGIN_REQUIRED" || kind.is_some() {
-                details.insert(
-                    "takeover".to_owned(),
-                    json!({
-                        "active": true,
-                        "reason": err.code,
-                        "verification_kind": kind,
-                    }),
-                );
+            let takeover = if err.code == "LOGIN_REQUIRED" || kind.is_some() {
+                json!({
+                    "active": true,
+                    "reason": err.code,
+                    "verification_kind": kind,
+                })
             } else {
-                details.insert(
-                    "takeover".to_owned(),
-                    json!({
-                        "active": false,
-                        "reason": err.code,
-                        "verification_kind": Value::Null,
-                    }),
-                );
-            }
-            let enriched =
-                DoudouError::new(err.code, err.message).with_details(Value::Object(details));
+                json!({
+                    "active": false,
+                    "reason": err.code,
+                    "verification_kind": Value::Null,
+                })
+            };
+            let enriched = if semantics == CommandSemantics::Write && write_started {
+                DoudouError::new(
+                    "WRITE_RESULT_UNKNOWN",
+                    "The write started before verification interrupted confirmation; inspect read-only state before retrying.",
+                )
+                .with_details(json!({
+                    "request_id": request_id,
+                    "write_started": true,
+                    "cause_code": err.code,
+                    "takeover": takeover,
+                    "cause_details": err.details,
+                }))
+            } else {
+                details.insert("takeover".to_owned(), takeover);
+                DoudouError::new(err.code, err.message).with_details(Value::Object(details))
+            };
             let resp = error_response(Some(request_id), &enriched);
             if semantics == CommandSemantics::Write {
                 self.request_results

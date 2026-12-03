@@ -466,6 +466,54 @@ async fn kick_without_visible_challenge_does_not_enter_takeover() {
 }
 
 #[tokio::test]
+async fn post_send_write_verification_required_returns_write_result_unknown_with_takeover() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+
+    let handler = Arc::new(FnBrokerHandler::new(
+        move |_command, _params, _session, _home, _root, _profile| async move {
+            Err(DoudouError::new(
+                "WRITE_VERIFICATION_REQUIRED",
+                "gateway verification interrupted write confirmation",
+            )
+            .with_details(json!({ "gateway_decision": "KICK" }))
+            .mark_write_started())
+        },
+    ));
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = BrokerServer::start(config, Some(handler))
+        .await
+        .expect("start");
+
+    let resp = server
+        .execute(&json!({
+            "request_id": "write-kick-1",
+            "command": "chat.send",
+            "semantics": "write",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "WRITE_RESULT_UNKNOWN");
+    assert_eq!(resp["error"]["details"]["write_started"], true);
+    assert_eq!(
+        resp["error"]["details"]["cause_code"],
+        "WRITE_VERIFICATION_REQUIRED"
+    );
+    assert_eq!(
+        resp["error"]["details"]["takeover"]["reason"],
+        "WRITE_VERIFICATION_REQUIRED"
+    );
+
+    server.close().await;
+}
+
+#[tokio::test]
 async fn read_login_recovery_switches_takeover_and_retries_command_once() {
     let dir = TempDir::new().expect("tempdir");
     let home = dir.path().join("home");

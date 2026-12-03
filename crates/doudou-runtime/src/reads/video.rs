@@ -5,24 +5,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use doudou_cdp::{AuthPolicy, CapturedNetworkExchange, ChromeSession};
+use doudou_cdp::{
+    AuthPolicy, CapturedNetworkExchange, CdpPageOps, ChromeSession, EvalWorld, NetworkCaptureBuffer,
+};
 use doudou_core::{DoudouError, IdentityCache, Result, enrich_known_identities, merge_identity};
 use doudou_protocol::{
-    FetchResponse as ProtoFetchResponse, ResponseCodes, contract_list, contract_value,
-    identities_in, normalize_comment, normalize_video, normalize_video_detail, parse_render_data,
-    resolve_comment_parents, web_path,
+    FetchResponse as ProtoFetchResponse, ResponseCodes, build_web_api_url, contract_list,
+    contract_value, identities_in, normalize_comment, normalize_video, normalize_video_detail,
+    parse_render_data, resolve_comment_parents, web_path,
 };
 use doudou_storage::{
     merge_video_comments, read_comment_checkpoint, read_video_comments, write_comment_checkpoint,
     write_identity, write_video, write_video_index,
 };
-use doudou_ui::{
-    ProfileVideoListComponent, UiPage as _, VideoCommentsPanelComponent, VideoDetailComponent,
-};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::cdp_ui_bridge::CdpUiPage;
 use crate::reads::transport::{fetch_json, parse_result};
 
 const COMMENT_CODES: ResponseCodes = ResponseCodes {
@@ -41,7 +39,7 @@ const VOLATILE_QUERY_KEYS: &[&str] = &["msToken", "a_bogus"];
 const REPLY_INCOMPATIBLE_QUERY_KEYS: &[&str] =
     &["aweme_id", "insert_ids", "whale_cut_token", "rcFT"];
 
-fn url_with_query(raw: &str, remove: &[&str], changes: &[(&str, String)]) -> String {
+fn url_with_query(raw: &str, remove: &[&str], changes: &[(&str, &str)]) -> String {
     let Ok(mut parsed) = Url::parse(raw) else {
         return raw.to_owned();
     };
@@ -53,7 +51,7 @@ fn url_with_query(raw: &str, remove: &[&str], changes: &[(&str, String)]) -> Str
         pairs.remove(*key);
     }
     for (k, v) in changes {
-        pairs.insert((*k).to_owned(), v.clone());
+        pairs.insert((*k).to_owned(), (*v).to_owned());
     }
     {
         let mut ser = parsed.query_pairs_mut();
@@ -65,13 +63,33 @@ fn url_with_query(raw: &str, remove: &[&str], changes: &[(&str, String)]) -> Str
     parsed.to_string()
 }
 
-fn url_matches_aweme(raw: &str, aweme_id: &str) -> bool {
-    let Ok(parsed) = Url::parse(raw) else {
-        return false;
-    };
-    parsed
-        .query_pairs()
-        .any(|(k, v)| (k == "aweme_id" || k == "item_id") && v == aweme_id)
+fn captured_template(
+    buffer: &NetworkCaptureBuffer,
+    path: &str,
+    aweme_id: Option<&str>,
+) -> Option<String> {
+    buffer.find_rev_map(|ex| {
+        let url = Url::parse(&ex.url).ok()?;
+        (ex.method.eq_ignore_ascii_case("GET")
+            && ex.url.starts_with("https://www.douyin.com/")
+            && url.path() == path
+            && aweme_id.is_none_or(|id| {
+                url.query_pairs()
+                    .any(|(k, v)| matches!(k.as_ref(), "aweme_id" | "item_id") && v == id)
+            }))
+        .then(|| ex.url.clone())
+    })
+}
+
+async fn read_render_data(page: &dyn CdpPageOps) -> Option<Value> {
+    let text = page
+        .eval_json(
+            "document.querySelector('#RENDER_DATA')?.textContent ?? null",
+            EvalWorld::Isolated,
+        )
+        .await
+        .ok()?;
+    parse_render_data(text.as_str()?).ok().map(Value::Object)
 }
 
 fn reply_url(
@@ -86,12 +104,12 @@ fn reply_url(
         root_template,
         REPLY_INCOMPATIBLE_QUERY_KEYS,
         &[
-            ("cursor", cursor.to_owned()),
-            ("item_id", aweme_id.to_owned()),
-            ("comment_id", root_cid.to_owned()),
-            ("count", count),
-            ("item_type", "0".to_owned()),
-            ("pc_img_format", "webp".to_owned()),
+            ("cursor", cursor),
+            ("item_id", aweme_id),
+            ("comment_id", root_cid),
+            ("count", &count),
+            ("item_type", "0"),
+            ("pc_img_format", "webp"),
         ],
     );
     let Ok(mut parsed) = Url::parse(&updated) else {
@@ -271,11 +289,8 @@ pub async fn resolve_identity(
         let search_url = format!("https://www.douyin.com/search/{encoded}?type=user");
         let _ = session.navigate_douyin(&search_url).await?;
 
-        let ui_page = CdpUiPage::new(page);
-        if let Ok(Some(render_text)) = VideoDetailComponent::new(&ui_page).render_data().await
-            && let Ok(parsed) = parse_render_data(&render_text)
-        {
-            captured_values.push(Value::Object(parsed));
+        if let Some(render) = read_render_data(page.as_ref()).await {
+            captured_values.push(render);
         }
 
         // Wait boundedly for JSON API search/profile responses with completed response bodies
@@ -410,68 +425,7 @@ pub async fn resolve_identity(
     }))
 }
 
-async fn next_video_list_page(
-    session: &mut ChromeSession,
-    buffer: &doudou_cdp::NetworkCaptureBuffer,
-    seen_request_ids: &mut HashSet<String>,
-    timeout: Duration,
-    ignored_non_json: &mut usize,
-) -> Result<(String, Map<String, Value>)> {
-    let list_path = web_path("video_list").unwrap_or("/aweme/v1/web/aweme/post/");
-    let deadline = Instant::now() + timeout;
-    let mut last_invalid: Option<DoudouError> = None;
-
-    loop {
-        let ready: Vec<CapturedNetworkExchange> = buffer.filter_cloned(|ex| {
-            !seen_request_ids.contains(&ex.request_id)
-                && ex.url.contains(list_path)
-                && ex.status.is_some()
-                && ex.response_body.is_some()
-        });
-
-        for ex in ready {
-            seen_request_ids.insert(ex.request_id.clone());
-            let proto = exchange_to_proto_response(&ex);
-            match parse_result(session, &proto, VIDEO_LIST_CODES, "video.list").await {
-                Ok(parsed) => return Ok((ex.url, parsed)),
-                Err(err) => {
-                    if err.code == "VIDEO_RESPONSE_INVALID"
-                        && proto.content_type.to_lowercase().contains("html")
-                    {
-                        *ignored_non_json += 1;
-                        last_invalid = Some(err);
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            if let Some(err) = last_invalid {
-                return Err(err);
-            }
-            return Err(DoudouError::new(
-                "PROTOCOL_TRANSPORT_TIMEOUT",
-                "The profile page did not emit a video-list protocol response.",
-            )
-            .with_details(json!({
-                "operation": "video.list",
-                "timeout_seconds": timeout.as_secs_f64(),
-            })));
-        }
-        let _ = buffer
-            .wait_for(remaining.min(Duration::from_millis(50)), |ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(list_path)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .await;
-    }
-}
-
-/// Collect a Douyin user's published videos by navigating to their profile and scrolling.
+/// Collect a user's published videos by following the Web API pagination cursor.
 pub async fn collect_user_videos(
     session: &mut ChromeSession,
     home: &Path,
@@ -480,7 +434,6 @@ pub async fn collect_user_videos(
     identity: &Value,
     max_pages: usize,
 ) -> Result<Value> {
-    let _ = session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let sec_uid = identity
         .get("sec_uid")
         .and_then(Value::as_str)
@@ -488,40 +441,44 @@ pub async fn collect_user_videos(
         .ok_or_else(|| DoudouError::new("INVALID_IDENTITY", "User identity is missing sec_uid."))?;
     let list_path = web_path("video_list").unwrap_or("/aweme/v1/web/aweme/post/");
     let page = session.ensure_page().await?;
+    let on_douyin = page
+        .current_url()
+        .await?
+        .starts_with("https://www.douyin.com/");
+    session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let buffer = page
         .enable_network_capture(vec![list_path.to_owned()])
         .await?;
-    let mut seen_request_ids: HashSet<String> = buffer.request_ids();
-
-    let profile_url = format!("https://www.douyin.com/user/{sec_uid}?from_tab_name=main");
-    let _ = session.navigate_douyin(&profile_url).await?;
-
-    let mut ignored_non_json = 0usize;
-    let initial_timeout = if session.mode() == doudou_cdp::SessionMode::Fake {
-        Duration::from_secs(2)
-    } else {
-        Duration::from_secs(30)
-    };
-    let (_template, mut value) = next_video_list_page(
-        session,
-        &buffer,
-        &mut seen_request_ids,
-        initial_timeout,
-        &mut ignored_non_json,
-    )
-    .await?;
-
-    let ui_page = CdpUiPage::new(page);
-    let video_list = ProfileVideoListComponent::new(&ui_page);
-    let _ = video_list.scroll_container().await?;
+    if !on_douyin {
+        let navigation = session
+            .navigate_douyin(&format!("https://www.douyin.com/user/{sec_uid}"))
+            .await?;
+        if !navigation.url.starts_with("https://www.douyin.com/") {
+            return Err(DoudouError::new(
+                "INVALID_DOUYIN_ORIGIN",
+                "Profile navigation left the Douyin web origin.",
+            ));
+        }
+    }
 
     let mut videos: HashMap<String, Value> = HashMap::new();
     let mut pages: Vec<Value> = Vec::new();
     let mut cursor_in = json!(0);
-    let mut seen_cursors: HashSet<String> = HashSet::new();
+    let mut seen_cursors = HashSet::from(["0".to_owned()]);
     let mut finished = false;
 
     for page_number in 1..=max_pages {
+        let cursor = value_as_string(Some(&cursor_in));
+        let query = [
+            ("sec_user_id", sec_uid),
+            ("max_cursor", &cursor),
+            ("count", "18"),
+        ];
+        let url = match captured_template(&buffer, list_path, None) {
+            Some(template) => url_with_query(&template, &[], &query),
+            None => build_web_api_url(list_path, &query),
+        };
+        let value = fetch_json(session, &url, VIDEO_LIST_CODES, "video.list", 15_000, true).await?;
         let raw_items = contract_list(&value, "video_items", "video.list")?;
         let mut added = 0usize;
         for raw in raw_items {
@@ -561,36 +518,6 @@ pub async fn collect_user_videos(
             .with_details(json!({ "cursor": cursor_out })));
         }
         cursor_in = cursor_out.unwrap_or(Value::Null);
-
-        let mut next_loaded = false;
-        for attempt in 1..=5 {
-            let _ = video_list.scroll_to_end().await?;
-            match next_video_list_page(
-                session,
-                &buffer,
-                &mut seen_request_ids,
-                Duration::from_secs(4),
-                &mut ignored_non_json,
-            )
-            .await
-            {
-                Ok((_, next_val)) => {
-                    value = next_val;
-                    next_loaded = true;
-                    break;
-                }
-                Err(err) if err.code == "PROTOCOL_TRANSPORT_TIMEOUT" && attempt < 5 => {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if !next_loaded {
-            return Err(DoudouError::new(
-                "PROTOCOL_TRANSPORT_TIMEOUT",
-                "The profile page did not emit the next video-list page.",
-            ));
-        }
     }
 
     if !finished {
@@ -628,8 +555,8 @@ pub async fn collect_user_videos(
         "identity": identity,
         "count": ordered.len(),
         "pages": pages,
-        "pagination_trigger": "profile_component_scroll",
-        "ignored_non_json_responses": ignored_non_json,
+        "pagination_trigger": "protocol_direct_fetch",
+        "ignored_non_json_responses": 0,
         "files": files,
     }))
 }
@@ -803,70 +730,68 @@ fn merge_video_detail_author(base: &mut Value, supplement: &Value) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+const VIDEO_DETAIL_CODES: ResponseCodes = ResponseCodes {
+    empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
+    invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
+    failed: "VIDEO_DETAIL_FAILED",
+};
+
 async fn wait_for_matching_video_detail(
     session: &mut ChromeSession,
-    buffer: &doudou_cdp::NetworkCaptureBuffer,
-    seen_request_ids: &mut HashSet<String>,
+    buffer: &NetworkCaptureBuffer,
+    mut seen: HashSet<String>,
     detail_path: &str,
     aweme_id: &str,
-    wait: Duration,
-    timeout_message: &str,
-    timeout_details: Option<Value>,
 ) -> Result<Value> {
-    let deadline = Instant::now() + wait;
-    loop {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
-            if let Some(details) = timeout_details {
-                err = err.with_details(details);
+    // Page hydration may already have a detail response in flight.
+    let endpoint = format!("https://www.douyin.com{detail_path}");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while let Some(exchange) = buffer
+        .wait_for(deadline.saturating_duration_since(Instant::now()), |ex| {
+            !seen.contains(&ex.request_id)
+                && ex.method.eq_ignore_ascii_case("GET")
+                && ex.url.split('?').next() == Some(endpoint.as_str())
+                && detail_url_allows_aweme(&ex.url, aweme_id)
+                && ex.status.is_some()
+                && ex.response_body.is_some()
+        })
+        .await
+    {
+        seen.insert(exchange.request_id.clone());
+        let response = exchange_to_proto_response(&exchange);
+        let body = parse_result(session, &response, VIDEO_DETAIL_CODES, "video.detail").await?;
+        if let Some(raw) = contract_value(&body, "video_detail") {
+            let candidate = normalize_video_detail(raw);
+            if candidate["aweme_id"] == aweme_id
+                && candidate["author"]["sec_uid"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty())
+            {
+                return Ok(candidate);
             }
-            return Err(err);
-        };
-        if remaining.is_zero() {
-            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
-            if let Some(details) = timeout_details {
-                err = err.with_details(details);
-            }
-            return Err(err);
-        }
-        let Some(found) = buffer
-            .wait_for(remaining, |ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(detail_path)
-                    && detail_url_allows_aweme(&ex.url, aweme_id)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .await
-        else {
-            let mut err = DoudouError::new("PROTOCOL_TRANSPORT_TIMEOUT", timeout_message);
-            if let Some(details) = timeout_details {
-                err = err.with_details(details);
-            }
-            return Err(err);
-        };
-        seen_request_ids.insert(found.request_id.clone());
-        let proto = exchange_to_proto_response(&found);
-        let detail_value = parse_result(
-            session,
-            &proto,
-            ResponseCodes {
-                empty: "VIDEO_DETAIL_RESPONSE_EMPTY",
-                invalid: "VIDEO_DETAIL_RESPONSE_INVALID",
-                failed: "VIDEO_DETAIL_FAILED",
-            },
-            "video.detail",
-        )
-        .await?;
-        let candidate = contract_value(&detail_value, "video_detail")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
-        let candidate_aweme = value_as_string(normalize_video_detail(&candidate).get("aweme_id"));
-        if candidate_aweme == aweme_id {
-            return Ok(candidate);
         }
     }
+
+    let url = build_web_api_url(detail_path, &[("aweme_id", aweme_id)]);
+    let body = fetch_json(
+        session,
+        &url,
+        VIDEO_DETAIL_CODES,
+        "video.detail",
+        15_000,
+        true,
+    )
+    .await?;
+    let detail =
+        normalize_video_detail(contract_value(&body, "video_detail").unwrap_or(&Value::Null));
+    if detail["aweme_id"] != aweme_id {
+        return Err(DoudouError::new(
+            "VIDEO_DETAIL_MISMATCH",
+            "API detail does not match the requested video.",
+        )
+        .with_details(json!({"expected": aweme_id, "actual": detail["aweme_id"]})));
+    }
+    Ok(detail)
 }
 
 /// Collect a video's detail metadata, cover image, and full root + reply comments with
@@ -890,115 +815,53 @@ pub async fn collect_video(
     }
     let _ = session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let root_path = web_path("comment_root").unwrap_or("/aweme/v1/web/comment/list/");
-    let reply_path = web_path("comment_reply").unwrap_or("/aweme/v1/web/comment/list/reply/");
     let detail_path = web_path("video_detail").unwrap_or("/aweme/v1/web/aweme/detail/");
 
     let page = session.ensure_page().await?;
     let buffer = page
-        .enable_network_capture(vec![
-            root_path.to_owned(),
-            reply_path.to_owned(),
-            detail_path.to_owned(),
-        ])
+        .enable_network_capture(vec![root_path.to_owned(), detail_path.to_owned()])
         .await?;
-    let mut seen_request_ids: HashSet<String> = buffer.request_ids();
-
+    let seen_request_ids = buffer.request_ids();
     let source_url = format!("https://www.douyin.com/video/{aweme_id}");
-    let _ = session.navigate_douyin(&source_url).await?;
+    session.navigate_douyin(&source_url).await?;
 
-    let ui_page = CdpUiPage::new(page);
-    let mut render_data = Value::Object(Map::new());
-    if let Ok(Some(render_text)) = VideoDetailComponent::new(&ui_page).render_data().await
-        && let Ok(parsed) = parse_render_data(&render_text)
-    {
-        render_data = Value::Object(parsed);
-    }
-
-    let app_data = render_data.get("app").cloned().unwrap_or_else(|| json!({}));
-    let mut detail = app_data
-        .get("videoDetail")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    if detail.as_object().is_none_or(Map::is_empty) {
-        let wait = if session.mode() == doudou_cdp::SessionMode::Fake {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(20)
-        };
-        detail = wait_for_matching_video_detail(
-            session,
-            &buffer,
-            &mut seen_request_ids,
-            detail_path,
-            aweme_id,
-            wait,
-            "Timed out waiting for video detail protocol response.",
-            None,
-        )
-        .await?;
-    }
-
-    let mut normalized = normalize_video_detail(&detail);
-    let actual_aweme = value_as_string(normalized.get("aweme_id"));
-    if actual_aweme != aweme_id {
-        let cur_url = ui_page.url().await.unwrap_or_default();
-        let page_url = cur_url.split('?').next().unwrap_or(&cur_url);
-        let mut render_keys: Vec<String> = render_data
-            .as_object()
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        render_keys.sort();
-        let mut app_keys: Vec<String> = app_data
-            .as_object()
-            .map(|m| m.keys().cloned().collect())
-            .unwrap_or_default();
-        app_keys.sort();
-        return Err(DoudouError::new(
-            "VIDEO_DETAIL_MISMATCH",
-            "SSR detail does not match the requested video.",
-        )
-        .with_details(json!({
-            "expected": aweme_id,
-            "actual": actual_aweme,
-            "page_url": page_url,
-            "render_keys": render_keys,
-            "app_keys": app_keys,
-        })));
-    }
-    let mut actual_sec_uid = normalized
-        .pointer("/author/sec_uid")
-        .and_then(Value::as_str)
-        .map_or("", str::trim)
-        .to_owned();
-    if actual_sec_uid.is_empty() {
-        let wait = if session.mode() == doudou_cdp::SessionMode::Fake {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(10)
-        };
+    let render = read_render_data(page.as_ref()).await;
+    let ssr = render
+        .as_ref()
+        .and_then(|data| data.pointer("/app/videoDetail"))
+        .filter(|detail| detail.as_object().is_some_and(|obj| !obj.is_empty()));
+    let mut normalized = {
         let api_detail = wait_for_matching_video_detail(
             session,
             &buffer,
-            &mut seen_request_ids,
+            seen_request_ids,
             detail_path,
             aweme_id,
-            wait,
-            "Timed out waiting for video author sec_uid in video detail protocol response.",
-            Some(json!({
-                "aweme_id": aweme_id,
-                "expected_sec_uid": expected_sec_uid,
-            })),
-        )
-        .await?;
-        let api_normalized = normalize_video_detail(&api_detail);
-        merge_video_detail_author(&mut normalized, &api_normalized);
-        actual_sec_uid = normalized
-            .pointer("/author/sec_uid")
-            .and_then(Value::as_str)
-            .map_or("", str::trim)
-            .to_owned();
-    }
+        );
+        if let Some(raw) = ssr {
+            let mut detail = normalize_video_detail(raw);
+            if detail["aweme_id"] != aweme_id {
+                return Err(DoudouError::new(
+                    "VIDEO_DETAIL_MISMATCH",
+                    "SSR detail does not match the requested video.",
+                )
+                .with_details(json!({"expected": aweme_id, "actual": detail["aweme_id"]})));
+            }
+            if detail["author"]["sec_uid"]
+                .as_str()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                merge_video_detail_author(&mut detail, &api_detail.await?);
+            }
+            detail
+        } else {
+            api_detail.await?
+        }
+    };
+    let actual_sec_uid = normalized["author"]["sec_uid"]
+        .as_str()
+        .unwrap_or("")
+        .trim();
     if actual_sec_uid != expected_sec_uid {
         return Err(DoudouError::new(
             "VIDEO_DETAIL_MISMATCH",
@@ -1015,55 +878,13 @@ pub async fn collect_video(
         })));
     }
 
-    let _ = VideoCommentsPanelComponent.ensure_open(&ui_page).await?;
-
-    let find_root_template = |buf: &doudou_cdp::NetworkCaptureBuffer,
-                              seen: &HashSet<String>|
-     -> Option<(String, String)> {
-        buf.find_rev_map(|ex| {
-            if !seen.contains(&ex.request_id)
-                && ex.url.contains(root_path)
-                && !ex.url.contains(reply_path)
-                && url_matches_aweme(&ex.url, aweme_id)
-                && ex.status.is_some()
-                && ex.response_body.is_some()
-            {
-                Some((ex.request_id.clone(), ex.url.clone()))
-            } else {
-                None
-            }
-        })
-    };
-
-    let root_template = if let Some((req_id, url)) = find_root_template(&buffer, &seen_request_ids)
-    {
-        seen_request_ids.insert(req_id);
-        url
-    } else {
-        let wait = if session.mode() == doudou_cdp::SessionMode::Fake {
-            Duration::from_secs(2)
-        } else {
-            Duration::from_secs(20)
-        };
-        let matched = buffer
-            .wait_for(wait, |ex| {
-                !seen_request_ids.contains(&ex.request_id)
-                    && ex.url.contains(root_path)
-                    && !ex.url.contains(reply_path)
-                    && url_matches_aweme(&ex.url, aweme_id)
-                    && ex.status.is_some()
-                    && ex.response_body.is_some()
-            })
-            .await
-            .ok_or_else(|| {
-                DoudouError::new(
-                    "PROTOCOL_TRANSPORT_TIMEOUT",
-                    "Timed out waiting for comment root template URL.",
-                )
-            })?;
-        seen_request_ids.insert(matched.request_id);
-        matched.url
-    };
+    let root_template =
+        captured_template(&buffer, root_path, Some(aweme_id)).unwrap_or_else(|| {
+            build_web_api_url(
+                root_path,
+                &[("aweme_id", aweme_id), ("cursor", "0"), ("count", "20")],
+            )
+        });
 
     let (cp_opt, partial) = read_comment_checkpoint(home, data_root, profile, aweme_id)?;
     let (checkpoint, mut comments) = match cp_opt {
@@ -1183,7 +1004,7 @@ pub async fn collect_video(
         if !root_complete {
             let mut finished_roots = false;
             for page_number in (completed_root_pages + 1)..=max_pages {
-                let page_url = url_with_query(&root_template, &[], &[("cursor", cursor.clone())]);
+                let page_url = url_with_query(&root_template, &[], &[("cursor", &cursor)]);
                 let value = fetch_json(
                     session,
                     &page_url,
@@ -1281,43 +1102,6 @@ pub async fn collect_video(
             })
             .collect();
 
-        let reply_template = if reply_targets.is_empty() {
-            root_template.clone()
-        } else {
-            let triggered = match VideoCommentsPanelComponent
-                .trigger_reply_template(&ui_page, 2)
-                .await
-            {
-                Ok(n) => n,
-                Err(err) if err.code == "PAGE_ADAPTER_DRIFTED" => 1,
-                Err(err) => return Err(err),
-            };
-            if triggered == 0 {
-                root_template.clone()
-            } else {
-                let wait = if session.mode() == doudou_cdp::SessionMode::Fake {
-                    Duration::from_millis(200)
-                } else {
-                    Duration::from_secs(20)
-                };
-                let matched_reply = buffer
-                    .wait_for(wait, |ex| {
-                        !seen_request_ids.contains(&ex.request_id)
-                            && ex.url.contains(reply_path)
-                            && url_matches_aweme(&ex.url, aweme_id)
-                            && ex.status.is_some()
-                            && ex.response_body.is_some()
-                    })
-                    .await;
-                if let Some(ex) = matched_reply {
-                    seen_request_ids.insert(ex.request_id);
-                    ex.url
-                } else {
-                    root_template.clone()
-                }
-            }
-        };
-
         for (root_cid, reported) in &reply_targets {
             let start_cursor = reply_cursors
                 .get(root_cid)
@@ -1326,7 +1110,7 @@ pub async fn collect_video(
             let start_pages = reply_completed_pages.get(root_cid).copied().unwrap_or(0);
             let reply_outcome = collect_reply_thread(
                 session,
-                &reply_template,
+                &root_template,
                 aweme_id,
                 root_cid,
                 *reported,
@@ -1481,9 +1265,10 @@ pub async fn collect_video(
 
 #[cfg(test)]
 mod tests {
-    use doudou_cdp::{CdpPageOps as _, FakeBrowserSession};
+    use doudou_cdp::FakeBrowserSession;
     use doudou_core::profile_paths;
     use doudou_storage::create_profile;
+    use std::sync::Arc;
     use tempfile::TempDir;
 
     use super::*;
@@ -1585,65 +1370,165 @@ mod tests {
         assert!(patterns[0].iter().any(|p| p == "/aweme/v1/web/"));
     }
 
+    fn json_response(body: &Value) -> doudou_cdp::FetchResponse {
+        doudou_cdp::FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::from([("content-type".into(), "application/json".into())]),
+            body_text: Some(body.to_string()),
+            body_base64: None,
+        }
+    }
+
     #[tokio::test]
-    async fn next_video_list_page_waits_for_inflight_response_body_without_skipping() {
-        let dir = TempDir::new().expect("tempdir");
+    async fn collect_user_videos_fetches_each_cursor_and_reuses_inflight_template() {
+        let dir = TempDir::new().unwrap();
         let home = dir.path().join("home");
-        let root = dir.path().join("project");
-        create_profile(&home, &root, "work", None).expect("profile");
-        let paths = profile_paths(&home, &root, "work").expect("paths");
-
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let paths = profile_paths(&home, &root, "work").unwrap();
         let mut fake = FakeBrowserSession::authenticated(paths);
-        let buffer = fake.fake_page().capture_buffer();
-        let mut seen = HashSet::new();
-        let mut ignored_non_json = 0usize;
-
-        let mut headers = BTreeMap::new();
-        headers.insert("content-type".to_owned(), "application/json".to_owned());
-        buffer.upsert(CapturedNetworkExchange {
-            request_id: "post-1".to_owned(),
-            url: "https://www.douyin.com/aweme/v1/web/aweme/post/?sec_user_id=sec1".to_owned(),
-            method: "GET".to_owned(),
-            status: Some(200),
-            mime_type: Some("application/json".to_owned()),
+        let page = Arc::clone(fake.fake_page());
+        let path = "/aweme/v1/web/aweme/post/";
+        let identity = json!({"sec_uid":"wanted"});
+        let first = json!({"status_code":0, "aweme_list":[{"aweme_id":"1","create_time":5}],
+            "max_cursor":42, "has_more":1});
+        let last = json!({"status_code":0, "aweme_list":[{"aweme_id":"1"},{"aweme_id":"2","create_time":10}],
+            "max_cursor":0, "has_more":0});
+        page.push_fetch_result("max_cursor=0", Ok(json_response(&first)));
+        page.push_fetch_result("max_cursor=42", Ok(json_response(&last)));
+        let limit = collect_user_videos(fake.session_mut(), &home, &root, "work", &identity, 1)
+            .await
+            .unwrap_err();
+        assert_eq!(limit.code, "VIDEO_PAGE_LIMIT");
+        assert_eq!(page.navigations(), Vec::<String>::new());
+        page.set_url("about:blank");
+        page.push_captured_exchange(CapturedNetworkExchange {
+            request_id: "old-page".into(),
+            url: format!("https://www.douyin.com{path}?sec_user_id=other&max_cursor=99&template_field=profile"),
+            method: "GET".into(),
+            status: None,
+            mime_type: None,
             request_headers: BTreeMap::new(),
-            response_headers: headers,
+            response_headers: BTreeMap::new(),
             request_body: None,
             response_body: None,
-            resource_type: Some("XHR".to_owned()),
+            resource_type: None,
             timestamp: doudou_core::utc_now(),
         });
+        let result = collect_user_videos(fake.session_mut(), &home, &root, "work", &identity, 2)
+            .await
+            .unwrap();
+        assert_eq!(result["pagination_trigger"], "protocol_direct_fetch");
+        assert_eq!(result["count"], 2);
+        let stored = doudou_storage::read_video_index(&home, &root, "work", &identity).unwrap();
+        assert_eq!(stored[0]["aweme_id"], "2");
+        assert_eq!(stored[1]["aweme_id"], "1");
 
-        let buf_clone = buffer.clone();
-        let body_filler = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            let payload = serde_json::to_vec(&json!({
-                "status_code": 0,
-                "aweme_list": [{ "aweme_id": "777", "desc": "hello" }],
-                "max_cursor": 0,
-                "has_more": 0
-            }))
-            .expect("serialize post json");
-            buf_clone.update_by_id("post-1", |ex| {
-                ex.response_body = Some(payload);
-            });
-        });
+        let requests = page.fetches();
+        assert_eq!(requests.len(), 3);
+        for (index, (req, cursor)) in requests.iter().zip(["0", "0", "42"]).enumerate() {
+            assert_eq!(req.method, "GET");
+            let url = Url::parse(&req.url).unwrap();
+            assert_eq!(url.path(), path);
+            let query: BTreeMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["sec_user_id"], "wanted");
+            assert_eq!(query["max_cursor"], cursor);
+            assert_eq!(query["count"], "18");
+            if index == 0 {
+                assert_eq!(query["device_platform"], "webapp");
+            } else {
+                assert_eq!(query["template_field"], "profile");
+            }
+        }
+        assert_eq!(
+            page.navigations()
+                .iter()
+                .filter(|url| url.contains("/user/"))
+                .collect::<Vec<_>>(),
+            ["https://www.douyin.com/user/wanted"]
+        );
+        assert_eq!(page.mouse_wheels(), []);
+        assert!(
+            page.evaluations()
+                .iter()
+                .all(|eval| !eval.expression.contains("scroll"))
+        );
+    }
 
-        let (url, parsed) = next_video_list_page(
-            fake.session_mut(),
-            &buffer,
-            &mut seen,
-            Duration::from_secs(2),
-            &mut ignored_non_json,
-        )
-        .await
-        .expect("should wait for response_body instead of skipping");
-        body_filler.await.expect("body filler");
+    #[tokio::test]
+    async fn collect_video_fetches_detail_root_and_replies_without_page_templates() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let mut fake =
+            FakeBrowserSession::authenticated(profile_paths(&home, &root, "work").unwrap());
+        let page = Arc::clone(fake.fake_page());
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Ok(json_response(&json!({
+                "aweme_detail": {"aweme_id":"22","author":{"sec_uid":"author"}}
+            }))),
+        );
+        page.push_fetch_result("/comment/list/?", Ok(json_response(&json!({
+            "comments":[{"cid":"11","text":"root","reply_comment_total":1}], "has_more":0, "cursor":0
+        }))));
+        page.push_fetch_result(
+            "/comment/list/reply/",
+            Ok(json_response(&json!({
+                "comments":[{"cid":"12","reply_id":"11","text":"nested"}], "has_more":0, "cursor":0
+            }))),
+        );
+        let result = collect_video(fake.session_mut(), &home, &root, "work", "author", "22", 2)
+            .await
+            .unwrap();
+        assert_eq!(result["comments"], 2);
+        assert_eq!(page.navigations(), ["https://www.douyin.com/video/22"]);
+        assert_eq!(page.clicks(), []);
+        let requests = page.fetches();
+        assert_eq!(requests.len(), 3);
+        assert!(requests.iter().all(|request| request.method == "GET"));
+        assert!(requests[0].url.contains("aweme_id=22"));
+        assert!(requests[1].url.contains("aweme_id=22"));
+        assert!(requests[2].url.contains("item_id=22"));
+        assert!(requests[2].url.contains("comment_id=11"));
+    }
 
-        assert!(url.contains("/aweme/v1/web/aweme/post/"));
-        assert_eq!(parsed["aweme_list"][0]["aweme_id"], "777");
-        assert!(seen.contains("post-1"));
-        assert_eq!(ignored_non_json, 0);
+    #[tokio::test]
+    async fn ssr_author_supplement_requires_the_same_video() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let mut fake =
+            FakeBrowserSession::authenticated(profile_paths(&home, &root, "work").unwrap());
+        let page = Arc::clone(fake.fake_page());
+        let ssr = json!({"app":{"videoDetail":{
+            "awemeId":"22", "itemTitle":"SSR title", "authorInfo":{"nickname":"SSR author"}
+        }}});
+        page.push_eval_result("#RENDER_DATA", json!(ssr.to_string()));
+        for id in ["other", "22"] {
+            page.push_fetch_result("/aweme/detail/", Ok(json_response(&json!({
+                "aweme_detail":{"aweme_id":id, "author":{"sec_uid":"author","nickname":"API author"}}
+            }))));
+        }
+        page.push_fetch_result(
+            "/comment/list/",
+            Ok(json_response(&json!({"comments":[], "has_more":0}))),
+        );
+        let err = collect_video(fake.session_mut(), &home, &root, "work", "author", "22", 1)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "VIDEO_DETAIL_MISMATCH");
+        assert_eq!(page.fetches().len(), 1);
+
+        let result = collect_video(fake.session_mut(), &home, &root, "work", "author", "22", 1)
+            .await
+            .unwrap();
+        assert_eq!(result["video"]["title"], "SSR title");
+        assert_eq!(result["video"]["author"]["nickname"], "SSR author");
+        assert_eq!(result["video"]["author"]["sec_uid"], "author");
     }
 
     #[tokio::test]

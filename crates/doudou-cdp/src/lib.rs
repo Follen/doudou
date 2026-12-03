@@ -25,8 +25,9 @@ pub use fake::{
 };
 pub use session::{
     AuthPolicy, ChromeSession, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN, IM_INIT_PATH_MARKER,
-    IM_USER_INFO_PATH_MARKER, LoginClassification, LoginStatus, ModeTransition, NavigationResult,
-    PreserveUrl, SessionConfig, SessionMode, SessionStatus, TakeoverState, VerificationKind,
+    IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER, IM_USER_MESSAGE_PATH_MARKER,
+    LoginClassification, LoginStatus, ModeTransition, NavigationResult, PreserveUrl, SessionConfig,
+    SessionMode, SessionStatus, TakeoverState, VerificationKind,
 };
 
 const _: () = {

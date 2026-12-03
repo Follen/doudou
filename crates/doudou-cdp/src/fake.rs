@@ -981,4 +981,100 @@ mod tests {
             .expect_err("must time out");
         assert_eq!(err.code, "LOGIN_TIMEOUT");
     }
+
+    #[tokio::test]
+    async fn captured_im_envelope_csrf_and_once_write_transport_work() {
+        let (_dir, paths) = test_paths();
+        let mut fake = FakeBrowserSession::authenticated(paths);
+        let page = Arc::clone(fake.fake_page());
+
+        // Warm-IndexedDB sync captures outer IM envelope even without get_message_by_init.
+        page.push_captured_exchange(CapturedNetworkExchange {
+            request_id: "sync-1".to_owned(),
+            url: "https://imapi.douyin.com/v3/message/get_user_message".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(b"\x08\xc8\x01\x10\x01".to_vec()),
+            response_body: Some(b"\x18\x00".to_vec()),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+        assert_eq!(
+            fake.session().captured_im_envelope().as_deref(),
+            Some(b"\x08\xc8\x01\x10\x01".as_slice())
+        );
+
+        // post_protobuf_once never retries on transient network errors and marks write_started.
+        page.push_fetch_result(
+            "https://imapi.douyin.com/v1/message/send",
+            Err(DoudouError::new(
+                "CDP_EVAL_ERROR",
+                "TypeError: Failed to fetch",
+            )),
+        );
+        let write_err = fake
+            .session_mut()
+            .post_protobuf_once("https://imapi.douyin.com/v1/message/send", b"\x08\x64")
+            .await
+            .expect_err("once write must not retry");
+        assert_eq!(write_err.code, "WRITE_RESULT_UNKNOWN");
+        assert!(write_err.is_write_started());
+        assert_eq!(page.fetches().len(), 1);
+
+        // fetch_csrf_token parses x-ware-csrf-token and post_form_with_csrf sends the header.
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "x-ware-csrf-token".to_owned(),
+            "0,000100000001abcdef".to_owned(),
+        );
+        page.push_fetch_result(
+            "/aweme/v1/web/comment/publish/",
+            Ok(FetchResponse {
+                status: 200,
+                ok: true,
+                headers,
+                body_text: Some(String::new()),
+                body_base64: None,
+            }),
+        );
+        let csrf = fake
+            .session_mut()
+            .fetch_csrf_token("https://www.douyin.com/aweme/v1/web/comment/publish/")
+            .await
+            .expect("csrf token");
+        assert_eq!(csrf, "000100000001abcdef");
+
+        page.push_fetch_result(
+            "/aweme/v1/web/comment/publish/",
+            Ok(FetchResponse {
+                status: 200,
+                ok: true,
+                headers: BTreeMap::new(),
+                body_text: Some("{\"status_code\":0}".to_owned()),
+                body_base64: None,
+            }),
+        );
+        let form_resp = fake
+            .session_mut()
+            .post_form_with_csrf(
+                "https://www.douyin.com/aweme/v1/web/comment/publish/",
+                &[("aweme_id".to_owned(), "123".to_owned())],
+                &csrf,
+            )
+            .await
+            .expect("post form");
+        assert_eq!(form_resp.status, 200);
+        let last_fetch = page.fetches().last().cloned().expect("recorded post");
+        assert_eq!(last_fetch.method, "POST");
+        assert_eq!(
+            last_fetch
+                .headers
+                .get("x-secsdk-csrf-token")
+                .map(String::as_str),
+            Some("000100000001abcdef")
+        );
+    }
 }

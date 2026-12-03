@@ -25,6 +25,12 @@ pub const DOUYIN_IM_ORIGIN: &str = "https://imapi.douyin.com";
 /// IM initialization endpoint path captured during chat bootstrap.
 pub const IM_INIT_PATH_MARKER: &str = "/v1/message/get_message_by_init";
 
+/// IM v2 initialization endpoint path used when fetching full conversation lists and tickets.
+pub const IM_INIT_V2_PATH_MARKER: &str = "/v2/message/get_by_user_init";
+
+/// IM incremental sync endpoint captured even when `IndexedDB` skips cold init.
+pub const IM_USER_MESSAGE_PATH_MARKER: &str = "/v3/message/get_user_message";
+
 /// IM user info endpoint path captured during chat bootstrap.
 pub const IM_USER_INFO_PATH_MARKER: &str = "/aweme/v1/web/im/user/info/";
 
@@ -207,6 +213,8 @@ impl SessionConfig {
             media_block: Some(MediaBlockMode::MediaOnly),
             capture_url_patterns: vec![
                 IM_INIT_PATH_MARKER.to_owned(),
+                IM_INIT_V2_PATH_MARKER.to_owned(),
+                IM_USER_MESSAGE_PATH_MARKER.to_owned(),
                 IM_USER_INFO_PATH_MARKER.to_owned(),
             ],
             startup_timeout: DEFAULT_STARTUP_TIMEOUT,
@@ -724,6 +732,110 @@ impl ChromeSession {
         unreachable!("retry loop always returns on final attempt")
     }
 
+    /// Send a binary Protobuf `POST` request to `https://imapi.douyin.com/...` exactly once
+    /// without automatic retries (required for non-idempotent IM writes such as send/reply/like).
+    pub async fn post_protobuf_once(
+        &mut self,
+        endpoint: &str,
+        body: &[u8],
+    ) -> Result<(u16, Vec<u8>)> {
+        if !endpoint.starts_with("https://imapi.douyin.com/") {
+            return Err(DoudouError::new(
+                "PROTOCOL_ENDPOINT_INVALID",
+                "Only the supported IM protocol endpoint is allowed.",
+            ));
+        }
+
+        let request = FetchRequest::post_bytes(endpoint, "application/x-protobuf", body);
+        let resp = self.page_fetch(&request).await.map_err(|err| {
+            DoudouError::new(
+                "WRITE_RESULT_UNKNOWN",
+                format!(
+                    "The IM protocol write transport outcome is uncertain: {}",
+                    err.message
+                ),
+            )
+            .with_details(json!({
+                "write_started": true,
+                "endpoint": endpoint,
+                "cause_code": err.code,
+            }))
+        })?;
+        let bytes = resp.decode_bytes().map_err(|err| {
+            DoudouError::new(
+                "WRITE_RESULT_UNKNOWN",
+                format!(
+                    "Failed decoding IM protocol write response: {}",
+                    err.message
+                ),
+            )
+            .with_details(json!({
+                "write_started": true,
+                "endpoint": endpoint,
+                "http_status": resp.status,
+                "cause_code": err.code,
+            }))
+        })?;
+        Ok((resp.status, bytes))
+    }
+
+    /// Acquire a `ByteDance` secsdk CSRF token for `endpoint_url` via an in-page `HEAD` request.
+    ///
+    /// This is a pre-send read-only handshake (`write_started` stays `false` on failure).
+    pub async fn fetch_csrf_token(&mut self, endpoint_url: &str) -> Result<String> {
+        let request = FetchRequest::head(endpoint_url)
+            .with_header("x-secsdk-csrf-request", "1")
+            .with_header("x-secsdk-csrf-version", "1.2.22");
+        let resp = self.page_fetch(&request).await?;
+        let raw_header = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("x-ware-csrf-token"))
+            .map_or("", |(_, v)| v.as_str());
+        let token = raw_header
+            .split(',')
+            .nth(1)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match token {
+            Some(tok) => Ok(tok.to_owned()),
+            None => Err(DoudouError::new(
+                "CSRF_TOKEN_UNAVAILABLE",
+                "Failed to obtain x-ware-csrf-token from Douyin HEAD handshake.",
+            )
+            .with_details(json!({
+                "url": endpoint_url,
+                "http_status": resp.status,
+            }))),
+        }
+    }
+
+    /// Send an in-page form `POST` carrying `x-secsdk-csrf-token` exactly once without retries.
+    pub async fn post_form_with_csrf(
+        &mut self,
+        url: &str,
+        form_pairs: &[(String, String)],
+        csrf_token: &str,
+    ) -> Result<FetchResponse> {
+        let request = FetchRequest::post_form(url, form_pairs)
+            .with_header("Accept", "application/json, text/plain, */*")
+            .with_header("x-secsdk-csrf-token", csrf_token);
+        self.page_fetch(&request).await.map_err(|err| {
+            DoudouError::new(
+                "WRITE_RESULT_UNKNOWN",
+                format!(
+                    "The Web API write transport outcome is uncertain: {}",
+                    err.message
+                ),
+            )
+            .with_details(json!({
+                "write_started": true,
+                "url": url,
+                "cause_code": err.code,
+            }))
+        })
+    }
+
     /// Return a snapshot of all captured network exchanges.
     pub fn captured_exchanges(&self) -> Vec<CapturedNetworkExchange> {
         self.capture_buffer.snapshot()
@@ -780,7 +892,9 @@ impl ChromeSession {
     /// Return the age of the latest captured valid binary IM init exchange, if any.
     pub fn captured_im_init_age(&self) -> Option<Duration> {
         self.capture_buffer.find_rev_map_with_age(|ex, age| {
-            if !ex.url.contains(IM_INIT_PATH_MARKER) || ex.status != Some(200) {
+            let is_init =
+                ex.url.contains(IM_INIT_PATH_MARKER) || ex.url.contains(IM_INIT_V2_PATH_MARKER);
+            if !is_init || ex.status != Some(200) {
                 return None;
             }
             let _req = ex.request_body.as_ref()?;
@@ -795,7 +909,9 @@ impl ChromeSession {
     /// Return the latest captured binary IM init `(request_body, response_body)` if valid Protobuf.
     pub fn captured_im_init(&self) -> Option<(Vec<u8>, Vec<u8>)> {
         self.capture_buffer.find_rev_map(|ex| {
-            if !ex.url.contains(IM_INIT_PATH_MARKER) || ex.status != Some(200) {
+            let is_init =
+                ex.url.contains(IM_INIT_PATH_MARKER) || ex.url.contains(IM_INIT_V2_PATH_MARKER);
+            if !is_init || ex.status != Some(200) {
                 return None;
             }
             let req = ex.request_body.as_ref()?;
@@ -804,6 +920,21 @@ impl ChromeSession {
                 return None;
             }
             Some((req.clone(), resp.clone()))
+        })
+    }
+
+    /// Return the latest captured outer IM Protobuf request envelope from any `imapi.douyin.com`
+    /// POST exchange (including warm-IndexedDB `/v3/message/get_user_message` syncs).
+    pub fn captured_im_envelope(&self) -> Option<Vec<u8>> {
+        self.capture_buffer.find_rev_map(|ex| {
+            if !ex.url.starts_with(DOUYIN_IM_ORIGIN) || !ex.method.eq_ignore_ascii_case("POST") {
+                return None;
+            }
+            let req = ex.request_body.as_ref()?;
+            if req.is_empty() || looks_like_json(req) {
+                return None;
+            }
+            Some(req.clone())
         })
     }
 

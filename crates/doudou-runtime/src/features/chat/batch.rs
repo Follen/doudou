@@ -6,20 +6,17 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use doudou_cdp::{AuthPolicy, ChromeSession};
+use doudou_cdp::ChromeSession;
 use doudou_core::{DoudouError, Result, resolve_conversation, resolve_conversation_by_id};
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, complete_plan, confirm_plan,
     create_plan, load_plan, write_receipt,
 };
-use doudou_ui::send_message;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::cdp_ui_bridge::CdpUiSession;
 use crate::features::chat::service::{
-    PlanExecutionGuard, annotate_display_name_duplicates, collect_readback_for_message,
-    run_send_readback,
+    PlanExecutionGuard, annotate_display_name_duplicates, send_and_read_back,
 };
 use crate::reads::chat::refresh_session_index;
 
@@ -342,40 +339,11 @@ pub async fn execute_batch(
         data_root,
         profile,
         plan_id,
-        |subplan| {
-            let session = Arc::clone(session);
-            let home_buf = home.to_path_buf();
-            let root_buf = data_root.to_path_buf();
-            let profile_str = profile.to_owned();
-            async move {
-                let ui_session =
-                    CdpUiSession::from_session(Arc::clone(&session), AuthPolicy::FailFast).await?;
-                let result = send_message(&ui_session, &subplan).await?;
-                let payload = &subplan["payload"];
-                let target_mid = result
-                    .pointer("/verification/server_message_id")
-                    .and_then(|v| match v {
-                        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
-                        Value::Number(n) => Some(n.to_string()),
-                        _ => None,
-                    });
-                run_send_readback(
-                    None,
-                    payload,
-                    result,
-                    collect_readback_for_message(
-                        &session,
-                        &home_buf,
-                        &root_buf,
-                        &profile_str,
-                        &payload["conversation"],
-                        None,
-                        target_mid.as_deref(),
-                        None,
-                    ),
-                )
-                .await
-            }
+        |subplan| async move {
+            let id = subplan["plan_id"]
+                .as_str()
+                .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing batch item plan ID."))?;
+            send_and_read_back(session, home, data_root, profile, id, &subplan["payload"]).await
         },
         |seconds| async move {
             tokio::time::sleep(Duration::from_secs_f64(seconds)).await;

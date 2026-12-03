@@ -3,17 +3,21 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use doudou_cdp::{AuthPolicy, ChromeSession, FetchRequest, IM_USER_INFO_PATH_MARKER};
+use doudou_cdp::{
+    AuthPolicy, ChromeSession, FetchRequest, IM_USER_INFO_PATH_MARKER, VerificationKind,
+};
 use doudou_core::{
     DoudouError, IdentityCache, Result, enrich_message_identities, infer_self_uid,
     known_identity_sec_uids, normalize_identity, profile_paths, random_id, resolve_conversation,
     utc_now,
 };
 use doudou_protocol::{
-    FetchResponse as ProtoFetchResponse, ResponseCodes, build_command_request, decode_fields,
-    download_message_images, extract_messages, find_conversations, get_field, messages_request,
+    FetchResponse as ProtoFetchResponse, INIT_V2_CMD, ResponseCodes, build_command_request,
+    build_init_v2_request, decode_fields, download_message_images, extract_messages,
+    find_conversation_tickets, find_conversations, get_field, messages_request,
     parse_participants_page, parse_stranger_conversations, parse_stranger_messages,
     participants_request, response_body, stranger_conversations_request, stranger_messages_request,
     stranger_request, stranger_response_body, web_path,
@@ -24,6 +28,7 @@ use doudou_storage::{
     write_session_index_snapshot,
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use crate::reads::transport::{parse_result, to_protocol_fetch_response};
 
@@ -32,6 +37,91 @@ pub const INDEX_MAX_AGE_SECONDS: f64 = 2.0 * 60.0 * 60.0;
 
 /// Douyin IM endpoint for fetching established conversation messages (cmd 301).
 pub const GET_MESSAGES_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/get_by_conversation";
+
+const INIT_V2_ENDPOINT: &str = "https://imapi.douyin.com/v2/message/get_by_user_init";
+
+async fn im_envelope(session: &mut ChromeSession) -> Result<Vec<u8>> {
+    let captured = |s: &ChromeSession| {
+        s.captured_im_envelope()
+            .or_else(|| s.captured_im_init().map(|(req, _)| req))
+    };
+    if let Some(req) = captured(session) {
+        return Ok(req);
+    }
+    let url = session.ensure_page().await?.current_url().await?;
+    if url
+        .split(['?', '#'])
+        .next()
+        .map(|path| path.trim_end_matches('/'))
+        != Some("https://www.douyin.com/chat")
+    {
+        session.navigate_douyin("/chat").await?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    session.ensure_authenticated(AuthPolicy::FailFast).await?;
+    let buffer = session.capture_buffer();
+    loop {
+        if let Some(kind) = session.detect_verification_kind().await? {
+            let code = if kind == VerificationKind::QrLogin {
+                "LOGIN_REQUIRED"
+            } else {
+                "VERIFICATION_REQUIRED"
+            };
+            return Err(DoudouError::new(
+                code,
+                "Chat requires login or verification.",
+            ));
+        }
+        if let Some(req) = captured(session) {
+            return Ok(req);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(DoudouError::new(
+                "IM_INITIALIZATION_MISSING",
+                "Timed out waiting for a chat protocol request.",
+            ));
+        }
+        buffer
+            .wait_change(remaining.min(Duration::from_millis(250)))
+            .await;
+    }
+}
+
+async fn fetch_im_init(session: &mut ChromeSession, envelope: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let req = build_init_v2_request(envelope, 0, None)?;
+    let (http_status, resp) = session.post_protobuf(INIT_V2_ENDPOINT, &req).await?;
+    let parsed = response_body(&resp, INIT_V2_CMD)?;
+    if parsed.gateway.is_some() {
+        return Err(DoudouError::new(
+            "VERIFICATION_REQUIRED",
+            "Chat initialization reached a verification gateway.",
+        ));
+    }
+    if http_status != 200 || parsed.status != 0 || parsed.body.is_none() {
+        return Err(DoudouError::new(
+            "IM_INITIALIZATION_FAILED",
+            "Chat initialization did not return a successful command response.",
+        )
+        .with_details(json!({"http_status": http_status, "protobuf_status": parsed.status})));
+    }
+    Ok((req, resp))
+}
+
+/// Resolve live conversation tickets without storing them in the conversation index or write plan.
+pub async fn ensure_im_envelope_and_tickets(
+    session: &mut ChromeSession,
+) -> Result<(Vec<u8>, BTreeMap<String, String>)> {
+    let envelope = im_envelope(session).await?;
+    if let Some((req, resp)) = session.captured_im_init() {
+        let tickets = find_conversation_tickets(&resp);
+        if !tickets.is_empty() {
+            return Ok((req, tickets));
+        }
+    }
+    let (_, resp) = fetch_im_init(session, &envelope).await?;
+    Ok((envelope, find_conversation_tickets(&resp)))
+}
 
 /// Douyin IM endpoint for fetching group participant lists (cmd 605).
 pub const PARTICIPANTS_ENDPOINT: &str =
@@ -540,15 +630,27 @@ pub async fn refresh_session_index(
     let im_init_stale = session
         .captured_im_init_age()
         .is_none_or(|elapsed| elapsed.as_secs_f64() > INDEX_MAX_AGE_SECONDS);
-    let (init_request, init_response) = if force || im_init_stale {
-        session.refresh_im_init().await?
+    let captured = match session.captured_im_init() {
+        Some(_) if force || im_init_stale => match session.refresh_im_init().await {
+            Ok(pair) => Some(pair),
+            Err(err)
+                if err.code == "IM_INITIALIZATION_MISSING"
+                    && session.captured_im_envelope().is_some() =>
+            {
+                None
+            }
+            Err(err) => return Err(err),
+        },
+        pair => pair,
+    };
+    let (init_request, init_response) = if let Some(pair) = captured {
+        pair
     } else {
-        session.captured_im_init().ok_or_else(|| {
-            DoudouError::new(
-                "IM_INITIALIZATION_MISSING",
-                "IM initialization request or response envelope is missing.",
-            )
-        })?
+        let envelope = im_envelope(session).await?;
+        match session.captured_im_init() {
+            Some(pair) => pair,
+            None => fetch_im_init(session, &envelope).await?,
+        }
     };
 
     if init_response.is_empty() {
@@ -899,10 +1001,7 @@ pub async fn collect_messages_for_target(
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
     let mut conversation = resolve_conversation(conversations, target)?;
-    let (init_request, _) = match session.captured_im_init() {
-        Some(pair) => pair,
-        None => session.refresh_im_init().await?,
-    };
+    let init_request = im_envelope(session).await?;
 
     let conv_id = value_as_non_empty_str(conversation.get("conversation_id")).ok_or_else(|| {
         DoudouError::new(
@@ -1238,10 +1337,7 @@ pub async fn resolve_members(
             "Mentions are only valid in group conversations.",
         ));
     }
-    let (init_request, _) = match session.captured_im_init() {
-        Some(pair) => pair,
-        None => session.refresh_im_init().await?,
-    };
+    let init_request = im_envelope(session).await?;
 
     let initial = conversation
         .get("participants")

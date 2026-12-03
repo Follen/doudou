@@ -28,6 +28,7 @@ use doudou_core::{
     DoudouError, Result, atomic_write_bytes, profile_paths, sha256_bytes, sha256_str, utc_now,
 };
 use qrcode::{Color, EcLevel, QrCode};
+use rqrr::BitGrid as _;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
@@ -399,17 +400,29 @@ const QR_IMAGE_JS: &str = r#"(async (passportImage) => {
       await img.decode();
       image = img;
     } catch (_) {
-      image = null;
+      return {};
     }
   }
   if (!image) {
-    image = [...document.querySelectorAll('img[src^="data:image/"],img[src^="blob:"],img[src*="qr" i],canvas')].find(el =>
-      el.checkVisibility() && (el.closest('[id*="qrcode" i],[class*="qrcode" i],[class*="qr-code" i]') ||
-        /二维码|扫码|qrcode/i.test(el.getAttribute('alt') || '')));
+    const panel = ':is(#douyin_login_comp_scan_code_qrcode,#douyin_login_comp_flat_panel,#douyin-login-new-id,#login-panel-new,[role="dialog"],[role="alertdialog"],[id*="login" i],[class*="login" i])';
+    const media = ':is(img,canvas)';
+    const loginText = /扫码登录|扫一扫|验证码登录|短信登录/;
+    image = [...document.querySelectorAll(`${panel} ${media},${panel}${media}`)].find(el => {
+      if (!el.checkVisibility()) return false;
+      const marker = el.closest('[id*="qrcode" i],[class*="qrcode" i],[class*="qr-code" i]');
+      if (!marker && !/二维码|扫码|qrcode/i.test(el.getAttribute('alt') || el.getAttribute('src') || '')) return false;
+      for (let node = el; node && node !== document.body; node = node.parentElement) {
+        const text = node.innerText || node.getAttribute('alt') || '';
+        if (/下载客户端|下载抖音|抖音精选/.test(text) && !loginText.test(text)) return false;
+        if (node.matches('[role="dialog"],[role="alertdialog"]')) break;
+        if (node !== el && node.matches(panel) && loginText.test(text)) break;
+      }
+      return true;
+    });
   }
   if (!image) return {};
   const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
-  let qrDataUrl = (typeof image.src === 'string' && image.src.startsWith('data:image/')) ? image.src : null;
+  let qrDataUrl = (typeof image.src === 'string' && image.src.startsWith('data:image/png;base64,')) ? image.src : null;
   if (!qrDataUrl && typeof image.toDataURL === 'function') {
     try { qrDataUrl = image.toDataURL('image/png'); } catch (_) {}
   }
@@ -646,6 +659,87 @@ pub fn decode_data_image_url(data_url: &str) -> Option<Vec<u8>> {
     }
     let b64 = data_url[comma + 1..].trim();
     BASE64.decode(b64).ok().filter(|bytes| !bytes.is_empty())
+}
+
+struct DecodedQr {
+    url: String,
+    matrix: Vec<String>,
+}
+
+fn decode_qr_from_png(png_bytes: &[u8]) -> Option<DecodedQr> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = reader.info().size();
+    if !(21..=2048).contains(&width) || !(21..=2048).contains(&height) {
+        return None;
+    }
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    let (width, height) = (frame.width as usize, frame.height as usize);
+    let channels = frame.color_type.samples();
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| {
+        let start = y * frame.line_size + x * channels;
+        let (luma, alpha) = match &pixels[start..start + channels] {
+            [gray] => return *gray,
+            [gray, alpha] => (u32::from(*gray), *alpha),
+            [red, green, blue, rest @ ..] => {
+                let luma =
+                    (299 * u32::from(*red) + 587 * u32::from(*green) + 114 * u32::from(*blue))
+                        / 1000;
+                (luma, rest.first().copied().unwrap_or(255))
+            }
+            _ => unreachable!("PNG expands to one through four channels"),
+        };
+        // Composite transparent backgrounds onto the same white used by the DOM fallback.
+        (255 - (255 - luma) * u32::from(alpha) / 255) as u8
+    });
+    image.detect_grids().into_iter().find_map(|grid| {
+        let (_, url) = grid.decode().ok()?;
+        // Encoding the URL again can change the QR version, error correction, and mask.
+        let size = grid.grid.size();
+        let matrix = (0..size)
+            .map(|y| {
+                (0..size)
+                    .map(|x| if grid.grid.bit(y, x) { '1' } else { '0' })
+                    .collect()
+            })
+            .collect();
+        Some(DecodedQr { url, matrix })
+    })
+}
+
+fn decode_qr_url_from_png(png_bytes: &[u8]) -> Option<String> {
+    decode_qr_from_png(png_bytes).map(|qr| qr.url)
+}
+
+fn is_douyin_login_qr_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    if !raw
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        || url.scheme() != "https"
+    {
+        return false;
+    }
+    let path = url.path();
+    match url.host_str() {
+        Some("v.douyin.com") => !path.trim_matches('/').is_empty(),
+        Some("api.amemv.com") => {
+            path.contains("/scan_login/")
+                || path.contains("/scan_qrcode")
+                || path.contains("/passport/")
+        }
+        Some(host) if host == "douyin.com" || host.ends_with(".douyin.com") => {
+            path == "/qr"
+                || path.contains("/passport/")
+                || path.contains("/qrcode")
+                || path.contains("/scan_login")
+        }
+        _ => false,
+    }
 }
 
 /// Rendered terminal-scannable QR code derived from a square binary module matrix.
@@ -992,11 +1086,7 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
                     .get("qrcode_index_url")
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|s| {
-                        s.starts_with("https://")
-                            && url::Url::parse(s)
-                                .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
-                    })
+                    .filter(|s| is_douyin_login_qr_url(s))
                 {
                     out.qrcode_index_url = Some(index_url.to_owned());
                 }
@@ -1208,6 +1298,24 @@ pub(crate) fn classify_auth_state(
     telemetry: &PassportTelemetry,
     has_live_qr_artifact: bool,
 ) -> AuthSurfaceState {
+    classify_auth_state_at(
+        on_douyin_page,
+        login,
+        panel,
+        telemetry,
+        has_live_qr_artifact,
+        Utc::now().timestamp(),
+    )
+}
+
+fn classify_auth_state_at(
+    on_douyin_page: bool,
+    login: &LoginClassification,
+    panel: &Panel,
+    telemetry: &PassportTelemetry,
+    has_live_qr_artifact: bool,
+    now_ts: i64,
+) -> AuthSurfaceState {
     if login.valid && !panel.ax.secondary_verification {
         return AuthSurfaceState::Authenticated;
     }
@@ -1239,30 +1347,38 @@ pub(crate) fn classify_auth_state(
     {
         return AuthSurfaceState::LoginRequired;
     }
-    let qr_expired = match telemetry.qr_status.as_ref() {
-        Some(QrConnectStatus::Expired) => true,
-        Some(_) => false,
-        None => panel.ax.qr_expired,
-    };
-    if qr_expired {
-        return AuthSurfaceState::QrExpired;
+    match telemetry.qr_status {
+        Some(QrConnectStatus::Scanned) => AuthSurfaceState::QrScanned,
+        Some(QrConnectStatus::Confirmed) => AuthSurfaceState::QrConfirmed,
+        Some(QrConnectStatus::Expired) => AuthSurfaceState::QrExpired,
+        _ if telemetry
+            .expire_time
+            .is_some_and(|exp| exp >= 1_000_000_000 && now_ts >= exp) =>
+        {
+            AuthSurfaceState::QrExpired
+        }
+        None if panel.ax.qr_expired => AuthSurfaceState::QrExpired,
+        _ if has_live_qr_artifact => AuthSurfaceState::QrReady,
+        _ => AuthSurfaceState::LoginRequired,
     }
-    if telemetry.qr_status == Some(QrConnectStatus::Scanned) {
-        return AuthSurfaceState::QrScanned;
-    }
-    if telemetry.qr_status == Some(QrConnectStatus::Confirmed) {
-        return AuthSurfaceState::QrConfirmed;
-    }
-    if has_live_qr_artifact {
-        return AuthSurfaceState::QrReady;
-    }
-    AuthSurfaceState::LoginRequired
 }
 
 struct ResolvedQrArtifact {
     png_bytes: Vec<u8>,
     source: &'static str,
+    qr_url: Option<String>,
     terminal_qr: Option<TerminalQr>,
+}
+
+impl ResolvedQrArtifact {
+    fn from_decoded(qr: DecodedQr, bytes: &[u8], source: &'static str) -> Option<Self> {
+        is_douyin_login_qr_url(&qr.url).then(|| Self {
+            png_bytes: bytes.to_vec(),
+            source,
+            qr_url: Some(qr.url),
+            terminal_qr: render_qr_terminal(&qr.matrix),
+        })
+    }
 }
 
 async fn resolve_qr_artifact(
@@ -1270,6 +1386,11 @@ async fn resolve_qr_artifact(
     panel: &Panel,
     telemetry: &PassportTelemetry,
 ) -> Option<ResolvedQrArtifact> {
+    if let Some(bytes) = telemetry.qrcode_png.as_deref()
+        && let Some(qr) = decode_qr_from_png(bytes)
+    {
+        return ResolvedQrArtifact::from_decoded(qr, bytes, "passport_url");
+    }
     if let Some(url) = telemetry.qrcode_index_url.as_deref()
         && let Some(matrix) = encode_qr_matrix(url)
     {
@@ -1282,6 +1403,7 @@ async fn resolve_qr_artifact(
             return Some(ResolvedQrArtifact {
                 png_bytes,
                 source: "passport_url",
+                qr_url: Some(url.to_owned()),
                 terminal_qr,
             });
         }
@@ -1293,21 +1415,20 @@ async fn resolve_qr_artifact(
         qr_image(page, telemetry.qrcode_png.as_deref()).await
     };
     let image: QrImage = serde_json::from_value(qr).unwrap_or_default();
-    let (png_bytes, source) = telemetry
-        .qrcode_png
-        .clone()
-        .map(|bytes| (bytes, "passport_api"))
-        .or_else(|| {
-            image
-                .qr_data_url
-                .as_deref()
-                .and_then(decode_data_image_url)
-                .map(|bytes| (bytes, "dom_data_url"))
-        })?;
+    let (png_bytes, source) = if let Some(bytes) = &telemetry.qrcode_png {
+        (bytes.clone(), "passport_api")
+    } else {
+        let bytes = decode_data_image_url(image.qr_data_url.as_deref()?)?;
+        if let Some(qr) = decode_qr_from_png(&bytes) {
+            return ResolvedQrArtifact::from_decoded(qr, &bytes, "dom_data_url");
+        }
+        (bytes, "dom_data_url")
+    };
     let terminal_qr = image.qr_matrix.as_deref().and_then(render_qr_terminal);
     Some(ResolvedQrArtifact {
         png_bytes,
         source,
+        qr_url: None,
         terminal_qr,
     })
 }
@@ -1443,7 +1564,7 @@ pub async fn auth_start(
                         "qr_latest_path": latest.display().to_string(),
                         "qr_sha256": sha,
                         "qr_source": artifact.source,
-                        "qr_url": telemetry.qrcode_index_url,
+                        "qr_url": artifact.qr_url.or(telemetry.qrcode_index_url),
                         "qr_token_sha256": telemetry.qr_token_sha256,
                         "qr_status": telemetry.qr_status.as_ref().map_or("new", QrConnectStatus::as_str),
                         "qr_modules": artifact.terminal_qr.as_ref().map(|q| q.modules),
@@ -1521,12 +1642,13 @@ pub async fn auth_status(
     let mut qr_latest_path_opt = latest_qr_opt;
     let mut qr_sha256_opt: Option<String> = None;
     let mut qr_source_opt: Option<&'static str> = None;
+    let mut qr_url = None;
     let mut qr_terminal_opt: Option<TerminalQr> = None;
 
     let pre_state = classify_auth_state(on_douyin_page, &login, &panel, &telemetry, false);
     let state = if on_douyin_page && pre_state == AuthSurfaceState::LoginRequired {
         let artifact = resolve_qr_artifact(page.as_ref(), &panel, &telemetry).await;
-        let has_live_qr = artifact.is_some() || panel.recording["qr_data_url"].is_string();
+        let has_live_qr = artifact.is_some();
         let resolved = classify_auth_state(on_douyin_page, &login, &panel, &telemetry, has_live_qr);
         if resolved == AuthSurfaceState::QrReady
             && let Some(artifact) = artifact
@@ -1544,10 +1666,26 @@ pub async fn auth_status(
                 qr_sha256_opt = Some(sha);
             }
             qr_source_opt = Some(artifact.source);
+            qr_url = artifact.qr_url.or(telemetry.qrcode_index_url);
             qr_terminal_opt = artifact.terminal_qr;
         }
         resolved
     } else {
+        if matches!(
+            pre_state,
+            AuthSurfaceState::QrExpired
+                | AuthSurfaceState::QrScanned
+                | AuthSurfaceState::QrConfirmed
+        ) {
+            qr_url = match telemetry
+                .qrcode_png
+                .as_deref()
+                .and_then(decode_qr_url_from_png)
+            {
+                Some(url) => is_douyin_login_qr_url(&url).then_some(url),
+                None => telemetry.qrcode_index_url,
+            };
+        }
         pre_state
     };
 
@@ -1558,7 +1696,7 @@ pub async fn auth_status(
         "qr_latest_path": qr_latest_path_opt,
         "qr_sha256": qr_sha256_opt,
         "qr_source": qr_source_opt,
-        "qr_url": telemetry.qrcode_index_url,
+        "qr_url": qr_url,
         "qr_token_sha256": telemetry.qr_token_sha256,
         "qr_modules": qr_terminal_opt.as_ref().map(|q| q.modules),
         "qr_terminal": qr_terminal_opt.as_ref().map(|q| q.ansi.as_str()),
@@ -2047,6 +2185,8 @@ pub async fn auth_wait(
 
 #[cfg(test)]
 mod tests {
+    mod qr;
+
     use super::*;
     use std::collections::BTreeMap;
 
@@ -2718,6 +2858,53 @@ mod tests {
             AuthSurfaceState::QrReady
         );
 
+        // A fresh poll overrides stale AX text only until the server deadline.
+        let expiry = 1_800_000_000;
+        let login = base_login(false, None);
+        for (status, exp, now, expected) in [
+            (
+                QrConnectStatus::New,
+                expiry,
+                expiry - 1,
+                AuthSurfaceState::QrReady,
+            ),
+            (
+                QrConnectStatus::New,
+                expiry,
+                expiry,
+                AuthSurfaceState::QrExpired,
+            ),
+            (
+                QrConnectStatus::New,
+                expiry,
+                expiry + 1,
+                AuthSurfaceState::QrExpired,
+            ),
+            (QrConnectStatus::New, 59, expiry, AuthSurfaceState::QrReady),
+            (
+                QrConnectStatus::Scanned,
+                expiry,
+                expiry,
+                AuthSurfaceState::QrScanned,
+            ),
+            (
+                QrConnectStatus::Confirmed,
+                expiry,
+                expiry,
+                AuthSurfaceState::QrConfirmed,
+            ),
+        ] {
+            let telemetry = PassportTelemetry {
+                expire_time: Some(exp),
+                qr_status: Some(status),
+                ..Default::default()
+            };
+            assert_eq!(
+                classify_auth_state_at(true, &login, &ax_expired_panel, &telemetry, true, now),
+                expected
+            );
+        }
+
         // 8 & 9. QrScanned and QrConfirmed.
         let scanned_tel = PassportTelemetry {
             qrcode_index_url: Some("https://www.douyin.com/qr".to_owned()),
@@ -2789,7 +2976,7 @@ mod tests {
                 "data": {
                     "qrcode_index_url": qr_url,
                     "token": "url-only-token-999",
-                    "expire_time": 1_900_000_555_i64
+                    "expire_time": Utc::now().timestamp() + 60
                 }
             }),
         ));

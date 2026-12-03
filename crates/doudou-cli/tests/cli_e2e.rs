@@ -49,6 +49,58 @@ fn home_data_args(home: &Path, data_root: &Path) -> [String; 4] {
     ]
 }
 
+#[tokio::test]
+async fn headless_login_prints_only_the_refreshed_qr() {
+    use doudou_runtime::{BrokerServer, BrokerServerConfig, FnBrokerHandler};
+    use std::sync::Arc;
+
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    create_profile(&home, &data, "qr", None).unwrap();
+    let handler = FnBrokerHandler::new(|cmd, _, _, _, _, _| async move {
+        let now = chrono::Utc::now().timestamp();
+        let result = match cmd.as_str() {
+            "session.auth.start" => {
+                json!({"status":"qr_ready","expire_time":now + 2,"qr_terminal":"OLD_QR"})
+            }
+            "session.auth.refresh_qr" => {
+                json!({"status":"qr_ready","expire_time":now + 60,"qr_terminal":"FRESH_QR"})
+            }
+            "session.auth.wait" => json!({"status":"authenticated"}),
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
+    });
+    let config = BrokerServerConfig::new(home.clone(), data.clone(), "qr").with_fake_browser(true);
+    let server = BrokerServer::start(config, Some(Arc::new(handler)))
+        .await
+        .unwrap();
+    let output = tokio::process::Command::new(doudou_bin())
+        .args(home_data_args(&home, &data))
+        .args([
+            "session",
+            "login",
+            "--headless",
+            "--profile",
+            "qr",
+            "--terminal-qr",
+        ])
+        .output()
+        .await
+        .unwrap();
+    server.close().await;
+    assert!(output.status.success(), "{output:?}");
+    let events = parse_ndjson(&output.stdout);
+    let printed: Vec<_> = events.iter().filter(|e| e["event"] == "qr_code").collect();
+    assert_eq!(printed.len(), 1);
+    assert_eq!(printed[0]["qr"]["qr_terminal"], "FRESH_QR");
+    assert_eq!(printed[0]["refresh_count"], 1);
+    let terminal = String::from_utf8(output.stderr).unwrap();
+    assert!(terminal.contains("FRESH_QR"));
+    assert!(!terminal.contains("OLD_QR"));
+}
+
 // ---------------------------------------------------------------------------
 // Ported `test_cli_doctor.py` & `test_web_plans_cli.py` assertions
 // ---------------------------------------------------------------------------

@@ -724,6 +724,14 @@ fn finalize_headless_login_result(result: Value) -> Result<Value> {
     Err(DoudouError::new(code, message).with_details(result))
 }
 
+fn qr_expires_before_display(qr: &Value, now: i64) -> bool {
+    qr["status"] == "qr_ready"
+        && !matches!(qr["qr_status"].as_str(), Some("scanned" | "confirmed"))
+        && qr["expire_time"]
+            .as_i64()
+            .is_some_and(|exp| exp >= 1_000_000_000 && now.saturating_add(10) >= exp)
+}
+
 async fn run_headless_login(
     home: &Path,
     data_root: &Path,
@@ -745,37 +753,47 @@ async fn run_headless_login(
         .await?;
     let mut current = broker_result(&start_resp);
     let mut refresh_count = 0u32;
-    if current.get("status").and_then(Value::as_str) == Some("qr_expired") {
-        let refreshed_resp = client
-            .request_async(
-                "session.auth.refresh_qr",
-                json!({}),
-                CommandSemantics::Control,
-                None,
-                true,
-            )
-            .await?;
-        current = broker_result(&refreshed_resp);
-        refresh_count += 1;
-    }
-
     loop {
         let state = current
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if state == "qr_expired"
+            || qr_expires_before_display(&current, chrono::Utc::now().timestamp())
+        {
+            if refresh_count >= 3 || (refresh_count > 0 && Instant::now() >= deadline) {
+                return Err(DoudouError::new(
+                    "AUTH_LOGIN_TIMEOUT",
+                    "Could not obtain a fresh headless login QR code before timeout.",
+                ));
+            }
+            let refreshed = client
+                .request_async(
+                    "session.auth.refresh_qr",
+                    json!({}),
+                    CommandSemantics::Control,
+                    None,
+                    true,
+                )
+                .await?;
+            current = broker_result(&refreshed);
+            refresh_count += 1;
+            continue;
+        }
         if matches!(
             state,
-            "authenticated" | "sms_required" | "verification_required" | "qr_expired"
+            "authenticated" | "sms_required" | "verification_required"
         ) {
             return finalize_headless_login_result(current);
         }
-        emit(&json!({
-            "event": "qr_code",
-            "qr": current,
-            "refresh_count": refresh_count,
-        }));
-        maybe_print_terminal_qr(&current, terminal_qr, true);
+        if !matches!(current["qr_status"].as_str(), Some("scanned" | "confirmed")) {
+            emit(&json!({
+                "event": "qr_code",
+                "qr": current,
+                "refresh_count": refresh_count,
+            }));
+            maybe_print_terminal_qr(&current, terminal_qr, true);
+        }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.as_secs_f64() < 1.0 {
@@ -803,17 +821,7 @@ async fn run_headless_login(
             && refresh_count < 3
             && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(5)
         {
-            refresh_count += 1;
-            let refreshed_resp = client
-                .request_async(
-                    "session.auth.refresh_qr",
-                    json!({}),
-                    CommandSemantics::Control,
-                    None,
-                    true,
-                )
-                .await?;
-            current = broker_result(&refreshed_resp);
+            current = waited;
             continue;
         }
         return finalize_headless_login_result(waited);
@@ -1562,7 +1570,32 @@ mod tests {
     use clap::Parser as _;
     use serde_json::json;
 
-    use super::{Cli, finalize_headless_login_result, format_terminal_qr_notice};
+    use super::{
+        Cli, finalize_headless_login_result, format_terminal_qr_notice, qr_expires_before_display,
+    };
+
+    #[test]
+    fn refresh_qr_with_ten_seconds_or_less_before_printing() {
+        let now = 1_700_000_000_i64;
+        for (exp, refresh) in [
+            (now - 1, true),
+            (now + 2, true),
+            (now + 10, true),
+            (now + 11, false),
+            (59, false),
+        ] {
+            let qr = json!({"status":"qr_ready","expire_time":exp});
+            assert_eq!(qr_expires_before_display(&qr, now), refresh);
+        }
+        for qr in [
+            json!({"status":"qr_ready"}),
+            json!({"status":"sms_required","expire_time":now}),
+            json!({"status":"qr_ready","qr_status":"scanned","expire_time":now}),
+            json!({"status":"qr_ready","qr_status":"confirmed","expire_time":now}),
+        ] {
+            assert!(!qr_expires_before_display(&qr, now));
+        }
+    }
 
     #[test]
     fn session_logout_alias_is_removed_and_session_close_parses() {

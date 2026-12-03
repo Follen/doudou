@@ -1,6 +1,6 @@
 # Doudou 仓库约定
 
-Doudou 是基于 Rust（7-crate workspace）+ 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill。
+Doudou 是基于 Rust（6-crate workspace）+ 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill。
 
 ## 核心约束
 

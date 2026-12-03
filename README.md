@@ -8,7 +8,7 @@
 
 ## English
 
-Doudou is a Rust CLI and self-describing Agent Skill for Douyin. It drives your local Chrome / Chromium / Edge browser over native WebSocket CDP (without `Runtime.enable`) to read conversations, messages, images, system events, user videos, and comments via structured page protocols, and performs two-phase confirmed write actions through controlled UI interactions in a serialized per-profile broker.
+Doudou is a Rust CLI and self-describing Agent Skill for Douyin. It drives your local Chrome / Chromium / Edge browser over native WebSocket CDP (without `Runtime.enable`) to read and write conversations, messages, images, system events, user videos, and comments via in-page Protobuf and Web API protocols, backed by CDP Accessibility Tree (`AXTree`) controls for login and a serialized per-profile broker for two-phase confirmed writes.
 
 ### Requirements & Installation
 
@@ -73,9 +73,9 @@ Layout & overrides:
 - **Self-describing CLI**: `doudou cli search <query>` and `doudou cli schema [command]` introspect the live `clap` command tree directly — no external markdown CLI reference to drift out of sync.
 - **Stealth CDP transport**: Never enables `Runtime.enable` or `Console.enable`; evaluates scripts in an isolated world (`Page.createIsolatedWorld`), launches without `--enable-automation`, and strips `HeadlessChrome` user-agent leaks.
 - **Per-profile single-flight broker**: Each profile runs one loopback TCP JSON-line broker (16 MiB frame limit, constant-time auth token, idle auto-exit) shared across working directories. When login or verification appears, the broker switches the same profile to a visible headed Chrome window for human takeover and returns to headless mode afterward.
-- **Protocol-first reads**: Conversations, stranger message requests, messages, images (AES-256-GCM decrypted + MD5 verified), user identities (`/aweme/v1/web/search/sug/`), user video lists, and checkpointed comment/reply trees are captured from structured HTTP/Protobuf responses.
+- **Protocol-first reads & writes**: Conversations, stranger message requests, messages, images (AES-256-GCM decrypted + MD5 verified), user identities (`/aweme/v1/web/search/sug/`), user video lists, and checkpointed comment/reply trees run over structured in-page HTTP/Protobuf APIs. Chat sends, replies, and likes execute once via direct IM Protobuf (`cmd 100` / `cmd 705`) with `cmd 203` ticket resolution; video comments, replies, and likes execute once via `HEAD` `x-secsdk-csrf-token` handshake + Web API form `POST`.
 - **Two-phase write safety**: Every write command (`chat`/`protocol send`, `reply`, `send-batch`, `like`, `video comment`, `reply`, `like`) first generates a preview plan and executes once with `--confirm --plan-id <id>`. The strict `ConfirmationRequired -> Executing -> Sent | Failed | Unknown` state machine and RAII execution guards prevent crash-retry duplicate sends (`PLAN_ALREADY_USED`). On `WRITE_RESULT_UNKNOWN`, never auto-retry — run a read-only check first.
-- **Drift-safe UI adapters**: Controls are verified for semantics, local component structure, visibility, enabled state, and geometry/occlusion before clicking; ambiguous or drifted controls fail closed with `PAGE_ADAPTER_DRIFTED`.
+- **AXTree-backed auth & diagnostics**: Headless QR and primary/secondary SMS authentication inspect modal-scoped CDP `Accessibility.getFullAXTree` nodes, `DOM.getContentQuads` coordinates, trusted key events, and Passport network telemetry without `Runtime.enable` or brittle CSS selector scrapers.
 
 ### Common Commands
 
@@ -92,7 +92,7 @@ doudou video collect --profile work --sec-uid <sec_uid> --aweme-id <aweme-id>
 doudou page-doctor --profile work --conversation "<conversation-name-or-id>"
 ```
 
-See [`doudou/SKILL.md`](doudou/SKILL.md) for the agent orchestration rules and [`PORTING.md`](PORTING.md) for the 7-crate workspace architecture and legacy Python → Rust mapping.
+See [`doudou/SKILL.md`](doudou/SKILL.md) for the agent orchestration rules and [`PORTING.md`](PORTING.md) for the workspace architecture and legacy Python → Rust mapping.
 
 ### Development Verification
 
@@ -109,7 +109,7 @@ cargo build --release -p doudou-cli
 
 ## 中文
 
-Doudou 是基于 Rust + 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill。通过本机 Chrome / Chromium / Edge（原生 WebSocket CDP，禁止 `Runtime.enable`）读取抖音群聊、私聊、陌生人消息请求、图片、系统事件、用户视频与全量评论，并通过串行单飞行 broker 执行经确认的受控页面写操作。
+Doudou 是基于 Rust + 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill。通过本机 Chrome / Chromium / Edge（原生 WebSocket CDP，禁止 `Runtime.enable`）以页面内 Protobuf 与 Web API 协议直接读写抖音群聊、私聊、陌生人消息请求、图片、系统事件、用户视频与全量评论，并通过 CDP 无障碍树（`AXTree`）处理登录验证、经串行单飞行 broker 执行两阶段确认写操作。
 
 ### 环境要求与安装
 
@@ -174,9 +174,9 @@ Profile、Chrome 用户数据、broker 状态以及采集记录默认统一存�
 - **自解释 CLI**：`doudou cli search <query>` 与 `doudou cli schema [command]` 直接从运行时的 `clap` 命令树实时生成帮助和 JSON Schema，单一事实源不漂移。
 - **隐身 CDP 传输**：运行时强制禁止 `Runtime.enable` 与 `Console.enable`，通过 `Page.createIsolatedWorld` 隔离执行脚本，启动不带 `--enable-automation`，并剥离 `HeadlessChrome` UA 特征。
 - **单飞行本机 Broker**：每个 Profile 维护一个 loopback TCP JSON-line broker（16 MiB 帧上限、常时间 token 校验、空闲自动退出），可跨项目目录复用；遇到登录、短信、滑块或 Passkey 验证时切换同一 Profile 到可见有头窗口人工接管，完成后恢复无头模式。
-- **协议优先读取**：会话列表、陌生人消息请求、消息、图片（AES-256-GCM 解密 + MD5 校验）、抖音号解析（`/aweme/v1/web/search/sug/`）、作者视频列表及带断点的全量评论/子回复均通过结构化 HTTP/Protobuf 响应读取。
+- **协议优先读写**：会话列表、陌生人消息请求、消息、图片（AES-256-GCM 解密 + MD5 校验）、抖音号解析（`/aweme/v1/web/search/sug/`）、作者视频列表及带断点的全量评论/子回复均通过结构化 HTTP/Protobuf 接口读取；聊天发信/引用回复/点赞通过 IM Protobuf（`cmd 100` / `cmd 705` + `cmd 203` 票据）单次直发，视频评论/回复/点赞通过 `HEAD` `x-secsdk-csrf-token` 握手 + Web API 表单 `POST` 单次直发。
 - **两阶段写安全**：所有写命令先生成一次性预览计划，经人工确认后带 `--confirm --plan-id <id>` 执行一次。严格单次状态机（`ConfirmationRequired -> Executing -> Sent | Failed | Unknown`）与 RAII 守卫确保崩溃或重试不会二次外发（`PLAN_ALREADY_USED`）；出现 `WRITE_RESULT_UNKNOWN` 时必须先只读复查，严禁自动重试。
-- **防漂移页面组件**：每次写点击前校验稳定语义、组件结构、唯一可见启用状态与几何/遮挡边界，异常时直接返回 `PAGE_ADAPTER_DRIFTED`，不猜测点击。
+- **无障碍树登录与诊断**：无头扫码、主短信与二次短信验证通过弹窗隔离的 CDP `Accessibility.getFullAXTree`、`DOM.getContentQuads` 坐标、可信按键事件与 Passport 网络遥测驱动，不依赖脆弱 CSS 选择器且绝不启用 `Runtime.enable`。
 
 ### 常用命令
 
@@ -193,7 +193,7 @@ doudou video collect --profile work --sec-uid <sec_uid> --aweme-id <视频ID>
 doudou page-doctor --profile work --conversation "<会话名称或ID>"
 ```
 
-Agent 编排约束见 [`doudou/SKILL.md`](doudou/SKILL.md)，7-crate 架构与原 Python 版本映射见 [`PORTING.md`](PORTING.md)。
+Agent 编排约束见 [`doudou/SKILL.md`](doudou/SKILL.md)，workspace 架构与原 Python 版本映射见 [`PORTING.md`](PORTING.md)。
 
 ### 开发验证
 

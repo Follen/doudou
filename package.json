@@ -1,6 +1,6 @@
 {
   "name": "@follenfang/doudou",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Self-describing Douyin Chrome CDP CLI (Rust) and Agent Skill.",
   "type": "module",
   "bin": {

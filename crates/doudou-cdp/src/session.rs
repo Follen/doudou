@@ -787,6 +787,16 @@ impl ChromeSession {
             .with_header("x-secsdk-csrf-request", "1")
             .with_header("x-secsdk-csrf-version", "1.2.22");
         let resp = self.page_fetch(&request).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(DoudouError::new(
+                "CSRF_TOKEN_UNAVAILABLE",
+                "Douyin HEAD CSRF handshake returned a non-success HTTP status.",
+            )
+            .with_details(json!({
+                "url": endpoint_url,
+                "http_status": resp.status,
+            })));
+        }
         let raw_header = resp
             .headers
             .iter()

@@ -1,10 +1,73 @@
-//! Page-generated write request field validation and response classification.
+//! Web write request encoding, field validation, and response classification.
 
 use std::collections::BTreeMap;
 
 use doudou_core::{DoudouError, Result, sha256_bytes};
 use serde_json::{Map, Value, json};
 use url::Url;
+
+/// Common query parameters for Douyin's PC web endpoints.
+pub const WEB_COMMON_QUERY: &str = "device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC";
+
+/// Build a Douyin Web API URL and form-encode any extra query pairs.
+pub fn build_web_api_url(path: &str, extra_query: &[(&str, &str)]) -> String {
+    let mut url = Url::parse("https://www.douyin.com").expect("valid Douyin origin");
+    url.set_path(path);
+    url.set_query(Some(WEB_COMMON_QUERY));
+    url.query_pairs_mut().extend_pairs(extra_query);
+    url.into()
+}
+
+/// Extract the token from the second segment of an `x-ware-csrf-token` header.
+pub fn parse_secsdk_csrf_token(header_value: &str) -> Option<String> {
+    header_value
+        .split(',')
+        .nth(1)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+}
+
+/// Build a top-level comment or a reply to a root or nested comment.
+pub fn build_comment_publish_form(
+    aweme_id: &str,
+    text: &str,
+    reply_id: Option<&str>,
+    reply_to_reply_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut fields = vec![
+        ("aweme_id", aweme_id),
+        ("text", text),
+        ("comment_send_celltime", "2340"),
+        ("comment_video_celltime", "5120"),
+        ("one_level_comment_rank", "-1"),
+        ("paste_edit_method", "non_paste"),
+    ];
+    for (key, id) in [
+        ("reply_id", reply_id),
+        ("reply_to_reply_id", reply_to_reply_id),
+    ] {
+        if let Some(id) = id.filter(|s| !s.is_empty()) {
+            fields.push((key, id));
+        }
+    }
+    fields
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect()
+}
+
+/// Build a like or unlike form for one comment.
+pub fn build_comment_digg_form(aweme_id: &str, cid: &str, like: bool) -> Vec<(String, String)> {
+    [
+        ("aweme_id", aweme_id),
+        ("cid", cid),
+        ("digg_type", if like { "1" } else { "2" }),
+        ("channel_id", "0"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into()
+}
 
 /// Decode query and JSON/form request fields used to verify page-generated writes.
 pub fn request_fields(raw_url: &str, body: &[u8]) -> BTreeMap<String, String> {
@@ -238,4 +301,90 @@ pub fn response_comment(value: &Map<String, Value>) -> Option<&Map<String, Value
             .and_then(|d| d.get("comment"))
             .and_then(Value::as_object)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::web_path;
+
+    #[test]
+    fn csrf_header_requires_a_nonempty_second_segment() {
+        assert_eq!(
+            parse_secsdk_csrf_token("0, 001-test "),
+            Some("001-test".into())
+        );
+        assert_eq!(
+            parse_secsdk_csrf_token("0,second,third").as_deref(),
+            Some("second")
+        );
+        for header in ["", "only-one", "0,", "0,  ,third"] {
+            assert_eq!(parse_secsdk_csrf_token(header), None);
+        }
+    }
+
+    #[test]
+    fn web_url_preserves_common_query_and_encodes_extra_pairs() {
+        let path = web_path("comment_delete").unwrap();
+        assert_eq!(path, "/aweme/v1/web/comment/delete/");
+        let base = build_web_api_url(path, &[]);
+        assert_eq!(
+            base,
+            "https://www.douyin.com/aweme/v1/web/comment/delete/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC"
+        );
+        let url = build_web_api_url(path, &[("a&b", "中 +%"), ("a&b", "")]);
+        assert_eq!(url, format!("{base}&a%26b=%E4%B8%AD+%2B%25&a%26b="));
+    }
+
+    fn decode_form(endpoint: &str, form: &[(String, String)]) -> BTreeMap<String, String> {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form)
+            .finish();
+        let url = build_web_api_url(web_path(endpoint).unwrap(), &[]);
+        request_fields(&url, body.as_bytes())
+    }
+
+    #[test]
+    fn comment_publish_forms_match_root_reply_and_nested_reply_plans() {
+        let text = "你好 + & =\n";
+        for (root, parent) in [
+            (None, None),
+            (Some(""), Some("")),
+            (Some("10"), None),
+            (Some("10"), Some("20")),
+        ] {
+            let form = build_comment_publish_form("123", text, root, parent);
+            let fields = decode_form("comment_publish", &form);
+            assert_eq!(fields["comment_send_celltime"], "2340");
+            assert_eq!(fields["comment_video_celltime"], "5120");
+            assert_eq!(fields["one_level_comment_rank"], "-1");
+            assert_eq!(fields["paste_edit_method"], "non_paste");
+            let root = root.filter(|s| !s.is_empty());
+            let parent = parent.filter(|s| !s.is_empty());
+            assert_eq!(fields.get("reply_id").map(String::as_str), root);
+            assert_eq!(fields.get("reply_to_reply_id").map(String::as_str), parent);
+            let verified = validate_comment_request_with_parent(
+                &fields,
+                "123",
+                Some(text),
+                root,
+                parent,
+                None,
+            )
+            .unwrap();
+            assert_eq!(verified["text"], text);
+        }
+    }
+
+    #[test]
+    fn comment_digg_forms_match_like_and_unlike_plans() {
+        for (like, expected) in [(true, "1"), (false, "2")] {
+            let fields = decode_form("comment_digg", &build_comment_digg_form("123", "33", like));
+            assert_eq!(fields["channel_id"], "0");
+            let verified =
+                validate_comment_request(&fields, "123", None, Some("33"), Some(expected)).unwrap();
+            assert_eq!(verified["comment_id"], "33");
+            assert_eq!(verified["digg_type"], expected);
+        }
+    }
 }

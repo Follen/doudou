@@ -13,6 +13,46 @@ use crate::protobuf::{
 
 const MAX_NESTED_PROTOBUF_BYTES: usize = 10 * 1024 * 1024;
 
+pub const SEND_MESSAGE_CMD: u32 = 100;
+pub const INIT_V2_CMD: u32 = 203;
+pub const SET_PROPERTY_CMD: u32 = 705;
+pub const DEFAULT_LIKE_PROPERTY_KEY: &str = "se:[爱心]";
+
+/// Reference attached to an outgoing text reply (field 11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendMessageReference {
+    pub referenced_message_id: u64,
+    pub hint: String,
+    pub ref_message_type: u64,
+    pub referenced_message_status: u64,
+}
+
+/// Fields for one text message in an established conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendTextMessageParams<'a> {
+    pub conversation_id: &'a str,
+    pub conversation_type: u64,
+    pub conversation_short_id: u64,
+    pub text: &'a str,
+    pub ticket: &'a str,
+    pub client_message_id: &'a str,
+    pub reference: Option<SendMessageReference>,
+}
+
+/// Fields for adding or removing a property on one server message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetPropertyParams<'a> {
+    pub conversation_id: &'a str,
+    pub conversation_type: u64,
+    pub conversation_short_id: u64,
+    pub server_message_id: u64,
+    pub client_message_id: &'a str,
+    pub ticket: &'a str,
+    pub property_key: &'a str,
+    pub idempotent_id: &'a str,
+    pub remove: bool,
+}
+
 /// Map stranger-inbox command ID (`1001` or `1002`) to its body field number (`1000` or `1001`).
 pub fn stranger_body_field(command: u32) -> Result<u32> {
     match command {
@@ -102,6 +142,106 @@ pub fn build_command_request(
     Ok(encode_fields(&outer))
 }
 
+/// Encode the JSON hint carried alongside the referenced server message ID.
+pub fn build_reference_hint(
+    text: &str,
+    refmsg_content: &str,
+    refmsg_type: u64,
+    refmsg_uid: &str,
+    refmsg_sec_uid: &str,
+    nickname: &str,
+) -> String {
+    json!({
+        "content": text,
+        "is_edit": false,
+        "itemId": "",
+        "nickname": nickname,
+        "refmsg_content": refmsg_content,
+        "refmsg_sec_uid": refmsg_sec_uid,
+        "refmsg_type": refmsg_type,
+        "refmsg_uid": refmsg_uid,
+        "scene_type": 1,
+        "version": 1,
+    })
+    .to_string()
+}
+
+/// Encode a text send or reply in the supplied IM envelope.
+pub fn build_send_text_message_request(
+    envelope_template: &[u8],
+    params: &SendTextMessageParams<'_>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let content = json!({"text": params.text, "aweType": 700, "type": 0, "richTextInfos": []});
+    let mut fields = vec![
+        string_field(1, params.conversation_id),
+        varint_field(2, params.conversation_type),
+        varint_field(3, params.conversation_short_id),
+        string_field(4, &content.to_string()),
+        map_entry_field(5, "a:biz", "douyin_web"),
+        map_entry_field(5, "a:access", "web_sdk"),
+        map_entry_field(5, "a:plv", "0"),
+        map_entry_field(5, "a:sync2dx", "1"),
+        map_entry_field(5, "a:msg_scene", "1"),
+        map_entry_field(5, "source_aid", "1128"),
+        map_entry_field(5, "chat_scene", "normal"),
+        map_entry_field(5, "s:client_message_id", params.client_message_id),
+        varint_field(6, 7),
+        string_field(7, params.ticket),
+        string_field(8, params.client_message_id),
+    ];
+    if let Some(reference) = &params.reference {
+        fields.push(bytes_field(
+            11,
+            encode_fields(&[
+                varint_field(1, reference.referenced_message_id),
+                string_field(2, &reference.hint),
+                varint_field(3, reference.ref_message_type),
+                varint_field(4, reference.referenced_message_status),
+            ]),
+        ));
+    }
+    build_command_request(
+        envelope_template,
+        SEND_MESSAGE_CMD,
+        &encode_fields(&fields),
+        sequence,
+    )
+}
+
+/// Encode an add/remove operation for a message reaction.
+pub fn build_set_property_request(
+    envelope_template: &[u8],
+    params: &SetPropertyParams<'_>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let content = encode_fields(&[
+        varint_field(1, u64::from(params.remove)),
+        string_field(2, params.property_key),
+        string_field(4, params.idempotent_id),
+    ]);
+    let property = encode_fields(&[
+        string_field(1, params.conversation_id),
+        varint_field(2, params.conversation_type),
+        varint_field(3, params.conversation_short_id),
+        varint_field(4, params.server_message_id),
+        string_field(5, params.client_message_id),
+        bytes_field(6, content),
+    ]);
+    let body = encode_fields(&[bytes_field(1, property), string_field(2, params.ticket)]);
+    build_command_request(envelope_template, SET_PROPERTY_CMD, &body, sequence)
+}
+
+/// Request the IM init page starting at `cursor`.
+pub fn build_init_v2_request(
+    envelope_template: &[u8],
+    cursor: u64,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let body = encode_fields(&[varint_field(1, cursor)]);
+    build_command_request(envelope_template, INIT_V2_CMD, &body, sequence)
+}
+
 /// Parse an outer IM Protobuf (or JSON gateway) response for `command`.
 pub fn response_body(data: &[u8], command: u32) -> Result<ImResponse> {
     let trimmed = trim_leading_ascii_whitespace(data);
@@ -146,6 +286,14 @@ fn trim_leading_ascii_whitespace(data: &[u8]) -> &[u8] {
         .position(|b| !b.is_ascii_whitespace())
         .unwrap_or(data.len());
     &data[idx..]
+}
+
+/// Encode one length-delimited `map<string, string>` entry.
+pub fn map_entry_field(field_number: u32, key: &str, value: &str) -> Field {
+    bytes_field(
+        field_number,
+        encode_fields(&[string_field(1, key), string_field(2, value)]),
+    )
 }
 
 /// Parse repeated `map<string, string>` entries at `field_number`.
@@ -308,101 +456,63 @@ pub fn parse_stranger_messages(body: &[u8], conversation_id: Option<&str>) -> Ve
 
 /// Walk an IM init response payload and extract all established direct/group conversations.
 pub fn find_conversations(data: &[u8]) -> Vec<Value> {
-    let mut found: BTreeMap<String, Value> = BTreeMap::new();
-    let mut pending: Vec<(&[u8], usize)> = vec![(data, 0)];
-    while let Some((value, depth)) = pending.pop() {
-        if depth > 10 || value.is_empty() {
-            continue;
-        }
-        let Ok(fields) = decode_fields(value) else {
-            continue;
-        };
-        let identity = text_value(get_field(&fields, 1, Some(2)));
-        let short = get_field(&fields, 2, Some(0)).and_then(Field::as_varint);
-        let kind = get_field(&fields, 3, Some(0)).and_then(Field::as_varint);
-        let ticket = text_value(get_field(&fields, 4, Some(2)));
-        if let (Some(id), Some(short_id), Some(kind_val), Some(_)) = (identity, short, kind, ticket)
-            && matches!(kind_val, 1 | 2)
-        {
-            let mut display_name: Option<String> = None;
-            if let Some(core_bytes) = get_field(&fields, 50, Some(2)).and_then(Field::as_bytes)
-                && let Ok(core_fields) = decode_fields(core_bytes)
-                && text_value(get_field(&core_fields, 1, Some(2))).as_deref() == Some(id.as_str())
-            {
-                display_name = text_value(get_field(&core_fields, 5, Some(2)));
-            }
-            let participants_bytes = get_field(&fields, 6, Some(2))
-                .and_then(Field::as_bytes)
-                .unwrap_or(&[]);
-            found.insert(
-                id.clone(),
-                json!({
-                    "conversation_id": id,
-                    "conversation_short_id": short_id.to_string(),
-                    "conversation_type": kind_val,
-                    "kind": conversation_kind(kind_val as i64),
-                    "inbox": "established",
-                    "display_name": display_name.unwrap_or_else(|| id.clone()),
-                    "participants": parse_participants_page(participants_bytes),
-                }),
-            );
-        }
-        for item in fields {
-            if item.wire == 2
-                && let Some(bytes) = item.as_bytes()
-                && bytes.len() <= MAX_NESTED_PROTOBUF_BYTES
-            {
-                // Owned recursion via helper to avoid borrowing local `fields`.
-                find_conversations_nested(bytes, depth + 1, &mut found);
-            }
-        }
-    }
+    let mut found = BTreeMap::new();
+    visit_conversations(data, 0, &mut |fields, id, short_id, kind, _ticket| {
+        let display_name = get_field(fields, 50, Some(2))
+            .and_then(Field::as_bytes)
+            .and_then(|bytes| decode_fields(bytes).ok())
+            .filter(|core| text_value(get_field(core, 1, Some(2))).as_deref() == Some(&id))
+            .and_then(|core| text_value(get_field(&core, 5, Some(2))));
+        let participants = get_field(fields, 6, Some(2))
+            .and_then(Field::as_bytes)
+            .unwrap_or_default();
+        let record = json!({
+            "conversation_id": id,
+            "conversation_short_id": short_id.to_string(),
+            "conversation_type": kind,
+            "kind": conversation_kind(kind as i64),
+            "inbox": "established",
+            "display_name": display_name.as_ref().unwrap_or(&id),
+            "participants": parse_participants_page(participants),
+        });
+        found.insert(id, record);
+    });
     found.into_values().collect()
 }
 
-fn find_conversations_nested(data: &[u8], depth: usize, found: &mut BTreeMap<String, Value>) {
+/// Extract transient tickets separately from the JSON records used by the index.
+pub fn find_conversation_tickets(data: &[u8]) -> BTreeMap<String, String> {
+    let mut tickets = BTreeMap::new();
+    visit_conversations(data, 0, &mut |_, id, _, _, ticket| {
+        tickets.insert(id, ticket);
+    });
+    tickets
+}
+
+fn visit_conversations(
+    data: &[u8],
+    depth: usize,
+    visit: &mut impl FnMut(&[Field], String, u64, u64, String),
+) {
     if depth > 10 || data.is_empty() {
         return;
     }
     let Ok(fields) = decode_fields(data) else {
         return;
     };
-    let identity = text_value(get_field(&fields, 1, Some(2)));
-    let short = get_field(&fields, 2, Some(0)).and_then(Field::as_varint);
-    let kind = get_field(&fields, 3, Some(0)).and_then(Field::as_varint);
-    let ticket = text_value(get_field(&fields, 4, Some(2)));
-    if let (Some(id), Some(short_id), Some(kind_val), Some(_)) = (identity, short, kind, ticket)
-        && matches!(kind_val, 1 | 2)
+    if let Some(kind @ (1 | 2)) = get_field(&fields, 3, Some(0)).and_then(Field::as_varint)
+        && let Some(short_id) = get_field(&fields, 2, Some(0)).and_then(Field::as_varint)
+        && let Some(id) = text_value(get_field(&fields, 1, Some(2)))
+        && let Some(ticket) = text_value(get_field(&fields, 4, Some(2)))
     {
-        let mut display_name: Option<String> = None;
-        if let Some(core_bytes) = get_field(&fields, 50, Some(2)).and_then(Field::as_bytes)
-            && let Ok(core_fields) = decode_fields(core_bytes)
-            && text_value(get_field(&core_fields, 1, Some(2))).as_deref() == Some(id.as_str())
-        {
-            display_name = text_value(get_field(&core_fields, 5, Some(2)));
-        }
-        let participants_bytes = get_field(&fields, 6, Some(2))
-            .and_then(Field::as_bytes)
-            .unwrap_or(&[]);
-        found.insert(
-            id.clone(),
-            json!({
-                "conversation_id": id,
-                "conversation_short_id": short_id.to_string(),
-                "conversation_type": kind_val,
-                "kind": conversation_kind(kind_val as i64),
-                "inbox": "established",
-                "display_name": display_name.unwrap_or_else(|| id.clone()),
-                "participants": parse_participants_page(participants_bytes),
-            }),
-        );
+        visit(&fields, id, short_id, kind, ticket);
     }
     for item in fields {
         if item.wire == 2
             && let Some(bytes) = item.as_bytes()
             && bytes.len() <= MAX_NESTED_PROTOBUF_BYTES
         {
-            find_conversations_nested(bytes, depth + 1, found);
+            visit_conversations(bytes, depth + 1, visit);
         }
     }
 }
@@ -546,7 +656,7 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Parse field 18 (`reference_info`) of an IM message.
+/// Parse the reference attached to a received message or an outgoing reply.
 pub fn parse_reference_info(item: Option<&Field>) -> Option<Value> {
     let field = item?;
     if field.wire != 2 {
@@ -802,7 +912,7 @@ pub fn parse_send_request(data: &[u8]) -> Result<Value> {
             )
         })?;
     let command_fields = decode_fields(command_wrapper)?;
-    let body = get_field(&command_fields, 100, Some(2))
+    let body = get_field(&command_fields, SEND_MESSAGE_CMD, Some(2))
         .and_then(Field::as_bytes)
         .ok_or_else(|| DoudouError::new("INVALID_PROTOBUF", "send request body is missing"))?;
     let fields = decode_fields(body)?;
@@ -811,11 +921,7 @@ pub fn parse_send_request(data: &[u8]) -> Result<Value> {
         Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
         None => Value::Null,
     };
-    let reference_id = get_field(&fields, 11, Some(2))
-        .and_then(Field::as_bytes)
-        .and_then(|b| decode_fields(b).ok())
-        .and_then(|rf| get_field(&rf, 1, Some(0)).and_then(Field::as_varint))
-        .map(|v| v.to_string());
+    let reference = parse_reference_info(get_field(&fields, 11, Some(2)));
     let mentioned: Vec<String> = get_fields(&fields, 9, Some(0))
         .into_iter()
         .filter_map(Field::as_varint)
@@ -830,13 +936,14 @@ pub fn parse_send_request(data: &[u8]) -> Result<Value> {
         "message_type": get_field(&fields, 6, Some(0)).and_then(Field::as_varint),
         "client_message_id": text_value(get_field(&fields, 8, Some(2))),
         "mentioned_users": mentioned,
-        "referenced_message_id": reference_id,
+        "referenced_message_id": reference.as_ref().and_then(|r| r.get("referenced_message_id")),
+        "reference_info": reference,
     }))
 }
 
 /// Parse a `/v1/message/send` Protobuf (or JSON gateway) response envelope.
 pub fn parse_send_response(data: &[u8]) -> Result<Value> {
-    let resp = response_body(data, 100)?;
+    let resp = response_body(data, SEND_MESSAGE_CMD)?;
     if let Some(gateway) = resp.gateway {
         return Ok(json!({
             "protobuf_status": resp.status,
@@ -857,4 +964,238 @@ pub fn parse_send_response(data: &[u8]) -> Result<Value> {
         "client_message_id": text_value(get_field(&body_fields, 4, Some(2))),
         "check_code": get_field(&body_fields, 5, Some(0)).and_then(Field::as_varint),
     }))
+}
+
+/// Decode the gateway response or the IM status for a message property update.
+pub fn parse_set_property_response(data: &[u8]) -> Result<Value> {
+    let resp = response_body(data, SET_PROPERTY_CMD)?;
+    let mut result = json!({
+        "protobuf_status": resp.status,
+        "status_text": resp.status_text,
+        "gateway": resp.gateway,
+    });
+    if resp.gateway.is_none() {
+        let fields = decode_fields(resp.body.as_deref().unwrap_or_default())?;
+        result["modify_status"] = json!(get_field(&fields, 1, Some(0)).and_then(Field::as_varint));
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template() -> Vec<u8> {
+        encode_fields(&[
+            varint_field(1, 99),
+            varint_field(2, 1),
+            string_field(3, "test-sdk"),
+            bytes_field(8, encode_fields(&[bytes_field(99, vec![])])),
+        ])
+    }
+
+    fn submessage(fields: &[Field], number: u32) -> Vec<Field> {
+        let field = get_field(fields, number, Some(2)).expect("missing submessage");
+        decode_fields(field.as_bytes().unwrap()).unwrap()
+    }
+
+    fn request_body(request: &[u8], command: u32) -> Vec<Field> {
+        let outer = decode_fields(request).unwrap();
+        assert_eq!(
+            get_fields(&outer, 1, None),
+            vec![&varint_field(1, u64::from(command))]
+        );
+        assert_eq!(get_fields(&outer, 2, None), vec![&varint_field(2, 42)]);
+        assert_eq!(
+            text_value(get_field(&outer, 3, Some(2))).as_deref(),
+            Some("test-sdk")
+        );
+        let wrapper = submessage(&outer, 8);
+        assert_eq!(wrapper.len(), 1);
+        submessage(&wrapper, command)
+    }
+
+    #[test]
+    fn text_and_reply_round_trip_through_send_receipt_parser() {
+        let text = "hello \"世界\"\n🦀";
+        let quoted = r#"{"text":"原文"}"#;
+        let mut params = SendTextMessageParams {
+            conversation_id: "chat",
+            conversation_type: 2,
+            conversation_short_id: 123,
+            text,
+            ticket: "test-ticket",
+            client_message_id: "client-id",
+            reference: None,
+        };
+        let request = build_send_text_message_request(&template(), &params, Some(42)).unwrap();
+        let plain = parse_send_request(&request).unwrap();
+        assert_eq!(plain["conversation_id"], "chat");
+        assert_eq!(plain["conversation_type"], 2);
+        assert_eq!(plain["conversation_short_id"], "123");
+        assert_eq!(plain["message_type"], 7);
+        assert_eq!(plain["client_message_id"], "client-id");
+        assert_eq!(
+            plain["content"],
+            json!({"text": text, "aweType": 700, "type": 0, "richTextInfos": []})
+        );
+        assert_eq!(
+            plain["ext"],
+            json!({
+                "a:biz": "douyin_web", "a:access": "web_sdk", "a:plv": "0",
+                "a:sync2dx": "1", "a:msg_scene": "1", "source_aid": "1128",
+                "chat_scene": "normal", "s:client_message_id": "client-id",
+            })
+        );
+        let body = request_body(&request, 100);
+        assert_eq!(
+            text_value(get_field(&body, 7, Some(2))).as_deref(),
+            Some("test-ticket")
+        );
+        assert!(get_field(&body, 11, None).is_none());
+        assert!(plain["reference_info"].is_null());
+
+        params.reference = Some(SendMessageReference {
+            referenced_message_id: u64::MAX,
+            hint: build_reference_hint(text, quoted, 7, "u", "s", "小李"),
+            ref_message_type: 7,
+            referenced_message_status: 0,
+        });
+        let request = build_send_text_message_request(&template(), &params, Some(42)).unwrap();
+        let reply = parse_send_request(&request).unwrap();
+        let reference = &reply["reference_info"];
+        assert_eq!(reply["referenced_message_id"], u64::MAX.to_string());
+        assert_eq!(
+            reference["referenced_message_id"],
+            reply["referenced_message_id"]
+        );
+        assert_eq!(reference["ref_message_type"], 7);
+        assert_eq!(reference["referenced_message_status"], 0);
+        assert_eq!(
+            reference["hint"],
+            json!({
+                "content": text, "is_edit": false, "itemId": "", "nickname": "小李",
+                "refmsg_content": quoted, "refmsg_sec_uid": "s", "refmsg_type": 7,
+                "refmsg_uid": "u", "scene_type": 1, "version": 1,
+            })
+        );
+    }
+
+    #[test]
+    fn property_add_and_remove_encode_message_identity_and_operation() {
+        for (remove, operation) in [(false, 0), (true, 1)] {
+            let params = SetPropertyParams {
+                conversation_id: "group",
+                conversation_type: 2,
+                conversation_short_id: 321,
+                server_message_id: 9876,
+                client_message_id: "client-msg",
+                ticket: "test-ticket",
+                property_key: DEFAULT_LIKE_PROPERTY_KEY,
+                idempotent_id: "reaction-id",
+                remove,
+            };
+            let request = build_set_property_request(&template(), &params, Some(42)).unwrap();
+            let body = request_body(&request, 705);
+            assert_eq!(
+                text_value(get_field(&body, 2, Some(2))).as_deref(),
+                Some("test-ticket")
+            );
+            let property = submessage(&body, 1);
+            assert!(property.contains(&string_field(1, "group")));
+            assert!(property.contains(&varint_field(2, 2)));
+            assert!(property.contains(&varint_field(3, 321)));
+            assert!(property.contains(&varint_field(4, 9876)));
+            assert!(property.contains(&string_field(5, "client-msg")));
+            let content = submessage(&property, 6);
+            assert!(content.contains(&varint_field(1, operation)));
+            assert!(content.contains(&string_field(2, "se:[爱心]")));
+            assert!(content.contains(&string_field(4, "reaction-id")));
+        }
+    }
+
+    #[test]
+    fn property_response_distinguishes_modify_status_absence_and_gateway() {
+        for status in [Some(0), Some(3), None] {
+            let body = status.map_or_else(Vec::new, |s| encode_fields(&[varint_field(1, s)]));
+            let response = encode_fields(&[
+                varint_field(3, 0),
+                string_field(4, "OK"),
+                bytes_field(6, encode_fields(&[bytes_field(705, body)])),
+            ]);
+            assert_eq!(
+                parse_set_property_response(&response).unwrap(),
+                json!({
+                    "protobuf_status": 0, "status_text": "OK", "gateway": null, "modify_status": status,
+                })
+            );
+        }
+        let gateway = br#" {"decision":"KICK"}"#;
+        assert_eq!(
+            parse_set_property_response(gateway).unwrap(),
+            json!({
+                "protobuf_status": -1, "status_text": "json gateway", "gateway": {"decision": "KICK"},
+            })
+        );
+    }
+
+    fn conversation(id: &str, kind: u64, ticket: &str) -> Vec<u8> {
+        encode_fields(&[
+            string_field(1, id),
+            varint_field(2, 246),
+            varint_field(3, kind),
+            string_field(4, ticket),
+            bytes_field(
+                50,
+                encode_fields(&[string_field(1, id), string_field(5, "display")]),
+            ),
+        ])
+    }
+
+    #[test]
+    fn init_cursor_and_embedded_tickets_are_separate_from_conversation_indexes() {
+        let request = build_init_v2_request(&template(), 8193, Some(42)).unwrap();
+        assert_eq!(request_body(&request, 203), [varint_field(1, 8193)]);
+
+        let page = encode_fields(&[
+            bytes_field(1, conversation("group", 2, "ticket-g")),
+            bytes_field(1, conversation("direct", 1, "ticket-d")),
+            bytes_field(1, conversation("unknown", 3, "ticket-u")),
+            bytes_field(1, conversation("empty", 1, "")),
+            bytes_field(1, vec![0x80]),
+        ]);
+        let payload = encode_fields(&[bytes_field(6, encode_fields(&[bytes_field(203, page)]))]);
+        assert_eq!(
+            find_conversation_tickets(&payload),
+            BTreeMap::from([
+                ("group".to_owned(), "ticket-g".to_owned()),
+                ("direct".to_owned(), "ticket-d".to_owned()),
+            ])
+        );
+        let records = find_conversations(&payload);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["conversation_id"], "direct");
+        assert_eq!(records[1]["conversation_id"], "group");
+        assert_eq!(records[1]["display_name"], "display");
+        assert!(!serde_json::to_string(&records).unwrap().contains("ticket"));
+    }
+
+    #[test]
+    fn ticket_search_obeys_conversation_nesting_limits() {
+        let mut nested = conversation("nested", 2, "ticket");
+        for _ in 0..10 {
+            nested = encode_fields(&[bytes_field(1, nested)]);
+        }
+        assert_eq!(find_conversation_tickets(&nested)["nested"], "ticket");
+        nested = encode_fields(&[bytes_field(1, nested)]);
+        assert!(find_conversation_tickets(&nested).is_empty());
+
+        let mut oversized = conversation("oversized", 2, "ticket");
+        oversized.extend(encode_fields(&[bytes_field(
+            90,
+            vec![0; MAX_NESTED_PROTOBUF_BYTES],
+        )]));
+        let payload = encode_fields(&[bytes_field(1, oversized)]);
+        assert!(find_conversation_tickets(&payload).is_empty());
+    }
 }

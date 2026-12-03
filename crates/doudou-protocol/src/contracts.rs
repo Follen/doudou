@@ -14,6 +14,7 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "comment_reply" => Some("/aweme/v1/web/comment/list/reply/"),
         "comment_publish" => Some("/aweme/v1/web/comment/publish/"),
         "comment_digg" => Some("/aweme/v1/web/comment/digg/"),
+        "comment_delete" => Some("/aweme/v1/web/comment/delete/"),
         "user_info" => Some("/aweme/v1/web/im/user/info/"),
         _ => None,
     }

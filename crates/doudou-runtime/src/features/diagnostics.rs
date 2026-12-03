@@ -660,7 +660,10 @@ mod tests {
         );
         let file = Path::new(report["report_path"].as_str().unwrap());
         assert!(file.is_absolute() && file.is_file());
-        assert_eq!(root.join(report["report"].as_str().unwrap()), file);
+        assert_eq!(
+            std::fs::canonicalize(root.join(report["report"].as_str().unwrap())).unwrap(),
+            std::fs::canonicalize(file).unwrap()
+        );
         let mut changed = shape;
         changed["scripts"] = json!(["https://example.test/c.js"]);
         page.push_eval_result("document.scripts", changed);

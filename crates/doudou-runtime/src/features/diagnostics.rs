@@ -1,33 +1,26 @@
-//! Runtime environment `doctor`, chat/video UI adapter probes (`ui_probe` / `page_doctor`),
+//! Runtime environment `doctor`, chat/video protocol and accessibility probes,
 //! and headed protocol capture diagnostics.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use doudou_cdp::{
-    AuthPolicy, CdpBrowser, CdpPageOps, ChromeLaunchOptions, ChromeSession, EvalWorld, LaunchMode,
-    PreserveUrl, SessionMode, discover_all_chromes, discover_chrome,
+    AuthPolicy, AxNode, CdpBrowser, CdpPageOps, ChromeLaunchOptions, ChromeSession, EvalWorld,
+    LaunchMode, PreserveUrl, SessionMode, discover_all_chromes, discover_chrome,
 };
 use doudou_core::{
     DoudouError, Result, absolutize_path, atomic_write_bytes, atomic_write_json, is_dir_writable,
     profile_paths, random_id, read_json, sha256_bytes, sha256_str, utc_now,
 };
 use doudou_storage::list_profiles;
-use doudou_ui::{
-    AuthChallengeComponent, CaptureFilter, ChatComposerComponent, CommentItemComponent,
-    ComponentContext, ConversationListComponent, ImagePreviewComponent, MessageItemComponent,
-    TutorialDialogComponent, UiPage, VideoCommentComposerComponent, VideoCommentsPanelComponent,
-    not_exercised_probe, visible_candidates,
-};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::broker::registry::list_brokers;
-use crate::cdp_ui_bridge::CdpUiPage;
 use crate::lock::lock_is_live;
 
 /// Options controlling [`doctor`] runtime health checks.
@@ -78,7 +71,7 @@ async fn run_launch_probe(chrome_binary: Option<&Path>) -> Value {
         let webdriver = page
             .eval_json(
                 "typeof navigator.webdriver === 'undefined' || navigator.webdriver === false",
-                EvalWorld::Main,
+                EvalWorld::Isolated,
             )
             .await?;
         let _ = page.close().await;
@@ -244,7 +237,7 @@ where
     }
 }
 
-/// Run bounded UI component & adapter drift probes (`page.doctor` / `ui_probe`) on the current page.
+/// Run bounded readiness probes on the active page and persist a comparable report.
 pub async fn ui_probe(
     session: &Arc<AsyncMutex<ChromeSession>>,
     home: &Path,
@@ -252,284 +245,168 @@ pub async fn ui_probe(
     profile: &str,
     params: &Value,
 ) -> Result<Value> {
-    let paths = profile_paths(home, data_root, profile)?;
+    let data_root = absolutize_path(data_root);
+    let paths = profile_paths(home, &data_root, profile)?;
     let report_root = paths.diagnostics.join("page-doctor");
-    let stage_path = report_root.join("active-stage.json");
-
-    let _ = atomic_write_json(
-        &stage_path,
-        &json!({ "stage": "ensure_ready", "updated_at": utc_now() }),
-        None,
-    );
-    let ready = doctor_stage("ensure_ready", 60, async {
-        let mut guard = session.lock().await;
-        let login = guard.ensure_authenticated(AuthPolicy::FailFast).await?;
-        let status = guard.status().await;
-        Ok(json!({
-            "status": "ready",
-            "login": login,
-            "page_url": status.page_url,
-            "initialization_count": status.context_generation,
-        }))
-    })
-    .await?;
-
-    let exercise = params
-        .get("conversation")
-        .and_then(Value::as_str)
+    let baseline = load_baseline_report(params["baseline"].as_str(), &data_root, &report_root)?;
+    let previous_sha = baseline.as_ref().and_then(extract_report_script_sha);
+    let exercise = params["conversation"]
+        .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let mut exercise_result = Value::Null;
-
-    let cdp_page = {
-        let mut guard = session.lock().await;
-        let page = guard.ensure_page().await?;
-        let cur_url = page.current_url().await.unwrap_or_default();
-        if exercise.is_some() && !cur_url.starts_with("https://www.douyin.com/chat") {
-            let _ = atomic_write_json(
-                &stage_path,
-                &json!({ "stage": "open_chat", "updated_at": utc_now() }),
-                None,
-            );
-            let _ = doctor_stage("open_chat", 60, async {
-                guard.navigate_douyin("https://www.douyin.com/chat").await
-            })
-            .await?;
-        }
-        guard.ensure_page().await?
-    };
-
-    let page = CdpUiPage::new(cdp_page);
-    let _ = atomic_write_json(
-        &stage_path,
-        &json!({ "stage": "page_shape", "updated_at": utc_now() }),
-        None,
-    );
-    let mut shape = doctor_stage("page_shape", 10, async {
-        page.eval_json(
-            r"() => ({
-              url_path: location.pathname,
-              scripts: [...document.scripts].map(item => item.src).filter(Boolean).slice(0, 300).map(value => {
-                try { const url = new URL(value); return { origin: url.origin, path: url.pathname }; }
-                catch (_) { return { origin: '', path: value }; }
-              }),
-            })",
-            None,
-        )
-        .await
-    })
-    .await?;
-
-    let mut scripts_set = BTreeSet::new();
-    if let Some(arr) = shape
-        .as_object_mut()
-        .and_then(|m| m.remove("scripts"))
-        .and_then(|v| v.as_array().cloned())
+        .filter(|s| !s.is_empty());
+    let mut guard = session.lock().await;
+    if exercise.is_some()
+        && !guard
+            .ensure_page()
+            .await?
+            .current_url()
+            .await?
+            .starts_with("https://www.douyin.com/chat")
     {
-        for item in arr {
-            let origin = item.get("origin").and_then(Value::as_str).unwrap_or("");
-            let path = item.get("path").and_then(Value::as_str).unwrap_or("");
-            scripts_set.insert(format!("{origin}{path}"));
-        }
+        doctor_stage("open_chat", 60, guard.navigate_douyin("/chat")).await?;
     }
-    let scripts: Vec<String> = scripts_set.into_iter().collect();
-    let script_set_sha256 = sha256_str(&scripts.join("\n"));
-
-    let baseline_param = params.get("baseline").and_then(Value::as_str);
-    let previous = load_baseline_report(baseline_param, &report_root)?;
-    let previous_sha = previous.as_ref().and_then(extract_report_script_sha);
-
-    let mut component_reports: Vec<Value> = Vec::new();
-    let _ = atomic_write_json(
-        &stage_path,
-        &json!({ "stage": "auth_probe", "updated_at": utc_now() }),
-        None,
-    );
-    let auth_reports = doctor_stage("auth_probe", 10, async {
-        AuthChallengeComponent::new(&page).probe(true).await
-    })
+    let login = doctor_stage(
+        "ensure_ready",
+        60,
+        guard.ensure_authenticated(AuthPolicy::FailFast),
+    )
     .await?;
-    component_reports.extend(auth_reports);
-
-    let url_path = shape
-        .get("url_path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
-
-    if url_path.starts_with("/chat") {
-        let conv_list = ConversationListComponent::new(&page);
-        let _ = atomic_write_json(
-            &stage_path,
-            &json!({ "stage": "conversation_list_probe", "updated_at": utc_now() }),
-            None,
-        );
-        component_reports
-            .push(doctor_stage("conversation_list_probe", 20, conv_list.probe(true)).await?);
-        if let Some(ref conv_name) = exercise {
-            let _ = atomic_write_json(
-                &stage_path,
-                &json!({ "stage": "conversation_select", "updated_at": utc_now() }),
-                None,
-            );
-            let ops = doctor_stage("conversation_select", 40, conv_list.open(conv_name)).await?;
-            page.sleep_ms(500).await?;
-            exercise_result = json!({
-                "capability": "chat.conversation.open",
-                "conversation": conv_name,
-                "dom_operations": ops,
-                "selected": true,
-            });
-        }
-        let composer = ChatComposerComponent::new(&page);
-        let comp_cands = composer.candidates().await?;
-        let selected = !visible_candidates(&page, &comp_cands, 20).await?.is_empty();
-        let _ = atomic_write_json(
-            &stage_path,
-            &json!({ "stage": "chat_composer_probes", "updated_at": utc_now() }),
-            None,
-        );
-        let comp_probes = doctor_stage(
-            "chat_composer_probes",
-            15,
-            composer.operation_probes(selected),
-        )
-        .await?;
-        component_reports.extend(comp_probes);
-
-        let message_items = MessageItemComponent::new(&page);
-        component_reports.push(not_exercised_probe(
-            &ComponentContext::new(
-                MessageItemComponent::NAME,
-                MessageItemComponent::VERSION,
-                "chat.message.target",
-                "protocol message -> local message item",
-            ),
-            "protocol_target_not_bound",
-        ));
-        component_reports.push(message_items.context_menu_probe().await?);
-        let image_preview = ImagePreviewComponent::new(&page);
-        component_reports.push(image_preview.probe(selected).await?);
-        component_reports.push(image_preview.preview_probe().await?);
-    } else if url_path.starts_with("/video/") || url_path.starts_with("/note/") {
-        component_reports.push(TutorialDialogComponent.probe(&page).await?);
-        component_reports.push(VideoCommentsPanelComponent.probe(&page, true).await?);
-
-        let composer = VideoCommentComposerComponent::new(&page);
-        let comp_cands = composer.candidates().await?;
-        let comp_visible = !visible_candidates(&page, &comp_cands, 20).await?.is_empty();
-        let comment_items = CommentItemComponent::new(&page);
-        let item_cands = comment_items.candidates().await?;
-        let list_visible = !visible_candidates(&page, &item_cands, 20).await?.is_empty();
-
-        component_reports.push(composer.probe(comp_visible).await?);
-        component_reports.push(comment_items.probe(list_visible).await?);
-        component_reports.push(not_exercised_probe(
-            &ComponentContext::new(
-                CommentItemComponent::NAME,
-                CommentItemComponent::VERSION,
-                "video.comment.reply",
-                "protocol comment -> local reply action",
-            ),
-            "protocol_target_not_bound",
-        ));
-        component_reports.push(not_exercised_probe(
-            &ComponentContext::new(
-                CommentItemComponent::NAME,
-                CommentItemComponent::VERSION,
-                "video.comment.like",
-                "protocol comment -> local stats/like action",
-            ),
-            "protocol_target_not_bound",
-        ));
-    }
-
-    let component_drift: Vec<Value> = component_reports
-        .iter()
-        .filter(|item| item.get("status").and_then(Value::as_str) == Some("drifted"))
-        .cloned()
-        .collect();
-    let not_exercised: Vec<Value> = component_reports
-        .iter()
-        .filter(|item| item.get("status").and_then(Value::as_str) == Some("not_exercised"))
-        .cloned()
-        .collect();
-    let adapter_reports: Vec<Value> = component_reports
-        .iter()
-        .map(|item| {
-            json!({
-                "name": item.get("component").cloned().unwrap_or(Value::Null),
-                "version": item.get("component_version").cloned().unwrap_or(Value::Null),
-                "capability": item.get("capability").cloned().unwrap_or(Value::Null),
-                "status": item.get("status").cloned().unwrap_or(Value::Null),
-            })
-        })
-        .collect();
-
-    let (init_req_bytes, init_resp_bytes) = {
-        let guard = session.lock().await;
-        match guard.captured_im_init() {
-            Some((req, resp)) => (req.len(), resp.len()),
-            None => (0, 0),
-        }
+    let status = guard.status().await;
+    let page = guard.ensure_page().await?;
+    let mut nodes = doctor_stage("accessibility", 10, guard.ax_tree()).await?;
+    let exercise_result = if let Some(name) = exercise {
+        let id = conversation_row(&nodes, name)?;
+        doctor_stage("conversation_select", 10, guard.click_ax_node(id)).await?;
+        nodes = doctor_stage("accessibility", 10, guard.ax_tree()).await?;
+        let heading_visible = nodes
+            .iter()
+            .any(|n| !n.ignored && n.role == "heading" && n.name.trim() == name);
+        json!({"capability": "chat.conversation.open", "conversation": name, "dom_operations": 1,
+            "clicked": true, "selected": heading_visible.then_some(true)})
+    } else {
+        Value::Null
     };
-
-    let bundle_changed = previous_sha
-        .as_deref()
-        .is_some_and(|prev| prev != script_set_sha256);
-    let has_drift = !component_drift.is_empty();
-
+    let shape = doctor_stage(
+        "page_shape",
+        10,
+        page.eval_json(
+            r"(() => ({
+            url_path: location.pathname,
+            webdriver_hidden: navigator.webdriver === undefined || navigator.webdriver === false,
+            bdms_present: typeof window.bdms !== 'undefined' ? window.bdms != null : null,
+            scripts: Array.from(document.scripts, s => s.src).filter(Boolean).map(src => {
+                const url = new URL(src); return url.origin + url.pathname;
+            })
+        }))()",
+            EvalWorld::Isolated,
+        ),
+    )
+    .await?;
+    let scripts: BTreeSet<_> = shape["scripts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let script_set_sha256 = sha256_str(&scripts.iter().copied().collect::<Vec<_>>().join("\n"));
+    let script_set_changed = previous_sha
+        .as_ref()
+        .is_some_and(|old| old != &script_set_sha256);
+    let on_chat = shape["url_path"]
+        .as_str()
+        .is_some_and(|p| p == "/chat" || p.starts_with("/chat/"));
+    let envelope_present = on_chat.then(|| guard.captured_im_envelope().is_some());
+    let mut roles = BTreeMap::<&str, usize>::new();
+    for n in nodes.iter().filter(|n| !n.ignored) {
+        if matches!(
+            n.role.as_str(),
+            "button"
+                | "textbox"
+                | "searchbox"
+                | "tab"
+                | "link"
+                | "checkbox"
+                | "combobox"
+                | "radio"
+                | "switch"
+                | "menuitem"
+                | "option"
+                | "spinbutton"
+                | "slider"
+        ) {
+            *roles.entry(&n.role).or_default() += 1;
+        }
+    }
+    let accessibility_ready = nodes.iter().any(|n| !n.ignored && n.role != "RootWebArea");
+    let webdriver_hidden = shape["webdriver_hidden"].as_bool();
+    // Page-owned globals can be invisible in an isolated world. Keep the observed
+    // global and the presence of a BDMS script separate in the report.
+    let bdms_present = shape["bdms_present"].as_bool();
+    let drift = !accessibility_ready
+        || webdriver_hidden != Some(true)
+        || envelope_present == Some(false)
+        || bdms_present == Some(false);
     let record = json!({
-        "schema": "doudou.page-doctor.v1",
-        "completed_at": utc_now(),
-        "profile_id": paths.profile_id,
-        "ready": ready,
-        "page": shape,
-        "exercise": exercise,
-        "exercise_result": exercise_result,
-        "adapters": adapter_reports,
-        "components": component_reports,
-        "adapter_status": if has_drift { "drifted" } else { "compatible" },
-        "adapter_findings": component_drift,
-        "not_exercised": not_exercised,
-        "adapter_error_code": if has_drift { json!("PAGE_ADAPTER_DRIFTED") } else { Value::Null },
-        "script_count": scripts.len(),
-        "script_set_sha256": script_set_sha256,
-        "previous_script_set_sha256": previous_sha,
-        "bundle_changed": bundle_changed,
-        "im": {
-            "request_bytes": init_req_bytes,
-            "response_bytes": init_resp_bytes,
-        },
-        "react_fiber_traversal": false,
+        "schema": "doudou.page-doctor.v1", "completed_at": utc_now(), "profile_id": profile,
+        "ready": { "status": "ready", "login": login, "page_url": status.page_url, "initialization_count": status.context_generation },
+        "page": { "url_path": shape["url_path"] }, "exercise": exercise, "exercise_result": exercise_result,
+        "stealth": { "webdriver_hidden": webdriver_hidden, "runtime_enable_used": false },
+        "protocol": { "bdms_present": bdms_present, "bdms_observation_world": "isolated",
+            "bdms_script_present": scripts.iter().any(|src| src.to_ascii_lowercase().contains("bdms")),
+            "im_envelope_present": envelope_present },
+        "accessibility": { "ready": accessibility_ready, "node_count": nodes.len(),
+            "interactive_count": roles.values().sum::<usize>(), "interactive_roles": roles },
+        "adapter_status": if drift { "drifted" } else { "compatible" },
+        "adapter_error_code": drift.then_some("PAGE_ADAPTER_DRIFTED"),
+        "script_count": scripts.len(), "script_set_sha256": script_set_sha256,
+        "previous_script_set_sha256": previous_sha, "script_set_changed": script_set_changed,
+        "bundle_changed": script_set_changed, "react_fiber_traversal": false,
     });
-
-    let report_dir = report_root.join(random_id("doctor"));
-    let report_file = report_dir.join("report.json");
+    drop(guard);
+    let report_file = report_root.join(random_id("doctor")).join("report.json");
     atomic_write_json(&report_file, &record, None)?;
-    let _ = fs::remove_file(&stage_path);
-
-    let report_rel = report_file
-        .strip_prefix(data_root)
-        .unwrap_or(&report_file)
-        .display()
-        .to_string();
-
-    let mut out = record.as_object().cloned().unwrap_or_default();
-    out.insert(
-        "status".to_owned(),
-        json!(if has_drift { "adapter_drifted" } else { "ok" }),
-    );
-    out.insert("report".to_owned(), json!(report_rel));
-    out.insert(
-        "report_path".to_owned(),
-        json!(report_file.display().to_string()),
-    );
-    Ok(Value::Object(out))
+    let mut out = record;
+    out["status"] = json!(if drift { "adapter_drifted" } else { "ok" });
+    out["report"] = json!(report_file.strip_prefix(&data_root).unwrap_or(&report_file));
+    out["report_path"] = json!(absolutize_path(&report_file));
+    Ok(out)
 }
 
-/// Navigate to `/chat` and run chat component probes (optionally exercising one conversation).
+// A row can carry its accessible name directly or expose the name in a descendant.
+fn conversation_row(nodes: &[AxNode], name: &str) -> Result<i64> {
+    let by_id: BTreeMap<_, _> = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
+    let mut matches = BTreeSet::new();
+    for label in nodes.iter().filter(|n| !n.ignored && n.name.trim() == name) {
+        let mut candidate = Some(label);
+        while let Some(n) = candidate {
+            if matches!(n.role.as_str(), "listitem" | "option" | "treeitem") {
+                if !n.ignored
+                    && !n.disabled
+                    && let Some(id) = n.backend_dom_node_id
+                {
+                    matches.insert(id);
+                }
+                break;
+            }
+            candidate = n
+                .parent_id
+                .as_ref()
+                .and_then(|id| by_id.get(id.as_str()).copied());
+        }
+    }
+    if matches.len() == 1
+        && let Some(id) = matches.first()
+    {
+        return Ok(*id);
+    }
+    Err(DoudouError::new(
+        "PAGE_ADAPTER_DRIFTED",
+        "Could not resolve a unique accessible conversation row.",
+    )
+    .with_details(json!({"match_count": matches.len()})))
+}
+
+/// Inspect chat readiness and optionally open one conversation.
 pub async fn diagnose_chat(
     session: &Arc<AsyncMutex<ChromeSession>>,
     home: &Path,
@@ -548,7 +425,7 @@ pub async fn diagnose_chat(
     ui_probe(session, home, data_root, profile, &params).await
 }
 
-/// Navigate to `/video/{aweme_id}` and run video component probes.
+/// Navigate to a video and inspect the page's protocol and accessibility readiness.
 pub async fn diagnose_video(
     session: &Arc<AsyncMutex<ChromeSession>>,
     home: &Path,
@@ -574,83 +451,97 @@ pub async fn protocol_capture(
     profile: &str,
     timeout_seconds: f64,
 ) -> Result<Value> {
-    let page = {
-        let mut guard = session.lock().await;
-        let _ = guard
-            .switch_mode(SessionMode::HeadedTakeover, PreserveUrl::KeepDouyinUrl)
-            .await?;
-        let _ = guard.ensure_authenticated(AuthPolicy::FailFast).await?;
-        guard.ensure_page().await?
-    };
-
-    let ui_page = CdpUiPage::new(page);
-    let handle = ui_page
-        .start_network_capture(CaptureFilter::contains(["/v1/message/send"]))
+    const SEND: &str = "/v1/message/send";
+    let mut guard = session.lock().await;
+    guard
+        .switch_mode(SessionMode::HeadedTakeover, PreserveUrl::KeepDouyinUrl)
         .await?;
-
-    let deadline = Instant::now() + Duration::from_secs_f64(timeout_seconds.max(0.1));
-    while Instant::now() < deadline {
-        let snap = handle.snapshot().await?;
-        if !snap.responses.is_empty() {
-            break;
+    let setup = async {
+        guard.ensure_authenticated(AuthPolicy::FailFast).await?;
+        let buffer = guard
+            .ensure_page()
+            .await?
+            .enable_network_capture(vec![SEND.to_owned()])
+            .await?;
+        let previous = buffer.request_ids();
+        Ok::<_, DoudouError>((buffer, previous))
+    }
+    .await;
+    drop(guard);
+    let result = match setup {
+        Ok((buffer, previous)) => {
+            let is_send = |e: &doudou_cdp::CapturedNetworkExchange| {
+                !previous.contains(&e.request_id)
+                    && !e.method.eq_ignore_ascii_case("OPTIONS")
+                    && url::Url::parse(&e.url)
+                        .is_ok_and(|url| url.path().trim_end_matches('/') == SEND)
+            };
+            buffer
+                .wait_for(Duration::from_secs_f64(timeout_seconds.max(0.1)), |e| {
+                    is_send(e) && e.response_body.is_some() && e.status.is_some()
+                })
+                .await;
+            Ok(buffer.filter_cloned(is_send))
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-
-    let snapshot = handle.stop().await?;
-    {
-        let mut guard = session.lock().await;
-        let _ = guard
-            .switch_mode(SessionMode::Headless, PreserveUrl::KeepDouyinUrl)
-            .await;
-    }
-
-    let send_requests: Vec<&[u8]> = snapshot
-        .requests
+        Err(err) => Err(err),
+    };
+    session
+        .lock()
+        .await
+        .switch_mode(SessionMode::Headless, PreserveUrl::KeepDouyinUrl)
+        .await?;
+    let exchanges = result?;
+    let response_count = exchanges
         .iter()
-        .filter(|r| r.path.contains("/v1/message/send"))
-        .map(|r| r.body.as_slice())
-        .collect();
-    let send_responses: Vec<&[u8]> = snapshot
-        .responses
-        .iter()
-        .filter(|r| r.path.contains("/v1/message/send"))
-        .map(|r| r.body.as_slice())
-        .collect();
-
-    if send_requests.len() != 1 || send_responses.len() != 1 {
+        .filter(|e| e.response_body.is_some() && e.status.is_some())
+        .count();
+    let complete = exchanges.first().and_then(|e| {
+        Some((
+            e,
+            e.request_body.as_ref()?,
+            e.response_body.as_ref()?,
+            e.status?,
+        ))
+    });
+    let Some((exchange, request, response, status)) = complete.filter(|_| exchanges.len() == 1)
+    else {
         return Err(DoudouError::new(
             "CAPTURE_INCOMPLETE",
-            "Capture did not observe exactly one complete normal page send.",
+            "Expected exactly one complete page send.",
         )
-        .with_details(json!({
-            "request_count": send_requests.len(),
-            "response_count": send_responses.len(),
-        })));
-    }
-
+        .with_details(
+            json!({ "request_count": exchanges.len(), "response_count": response_count }),
+        ));
+    };
+    let url = url::Url::parse(&exchange.url)
+        .map_err(|e| DoudouError::new("INVALID_URL", e.to_string()))?;
+    let endpoint = json!({"origin": url.origin().ascii_serialization(), "path": url.path(),
+        "query_keys": url.query_pairs().map(|(k,_)| k.into_owned()).collect::<BTreeSet<_>>()});
     let paths = profile_paths(home, data_root, profile)?;
     let directory = paths
         .diagnostics
         .join("captures")
         .join(random_id("capture"));
-    atomic_write_bytes(&directory.join("request.bin"), send_requests[0], None)?;
-    atomic_write_bytes(&directory.join("response.bin"), send_responses[0], None)?;
+    atomic_write_bytes(&directory.join("request.bin"), request, None)?;
+    atomic_write_bytes(&directory.join("response.bin"), response, None)?;
+    let request_sha = sha256_bytes(request);
+    let response_sha = sha256_bytes(response);
     let manifest = json!({
         "schema": "doudou.protocol-capture.v1",
         "completed_at": utc_now(),
         "complete": true,
         "request": {
             "file": "request.bin",
-            "bytes": send_requests[0].len(),
-            "sha256": sha256_bytes(send_requests[0]),
+            "bytes": request.len(),
+            "sha256": request_sha,
         },
         "response": {
             "file": "response.bin",
-            "bytes": send_responses[0].len(),
-            "sha256": sha256_bytes(send_responses[0]),
+            "bytes": response.len(),
+            "sha256": response_sha,
         },
-        "network": snapshot.to_network_json(),
+        "network": { "requests": [{ "method": exchange.method, "endpoint": endpoint, "bytes": request.len(), "sha256": request_sha }],
+            "responses": [{ "http_status": status, "endpoint": endpoint, "bytes": response.len(), "sha256": response_sha }] },
     });
     atomic_write_json(&directory.join("manifest.json"), &manifest, None)?;
     let rel = directory
@@ -670,8 +561,7 @@ fn extract_report_script_sha(report: &Value) -> Option<String> {
     let raw = report
         .get("script_set_sha256")
         .or_else(|| report.pointer("/result/script_set_sha256"))
-        .and_then(Value::as_str)
-        .map(str::trim)?;
+        .and_then(Value::as_str)?;
     if raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit()) {
         Some(raw.to_ascii_lowercase())
     } else {
@@ -679,9 +569,13 @@ fn extract_report_script_sha(report: &Value) -> Option<String> {
     }
 }
 
-fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Option<Value>> {
+fn load_baseline_report(
+    baseline: Option<&str>,
+    data_root: &Path,
+    report_root: &Path,
+) -> Result<Option<Value>> {
     if let Some(raw) = baseline.map(str::trim).filter(|s| !s.is_empty()) {
-        let path = Path::new(raw);
+        let path = data_root.join(raw);
         if !path.is_file() {
             return Err(DoudouError::new(
                 "IO_ERROR",
@@ -689,7 +583,7 @@ fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Op
             )
             .with_details(json!({ "baseline": path.display().to_string() })));
         }
-        let report = read_json(path, false)?.ok_or_else(|| {
+        let report = read_json(&path, false)?.ok_or_else(|| {
             DoudouError::new(
                 "INVALID_JSON",
                 format!("Baseline report is empty: {}", path.display()),
@@ -700,7 +594,7 @@ fn load_baseline_report(baseline: Option<&str>, report_root: &Path) -> Result<Op
             return Err(DoudouError::new(
                 "INVALID_JSON",
                 format!(
-                    "Baseline file is not a valid page-doctor report (missing script_set_sha256): {}",
+                    "Baseline file is not a valid page-doctor report (expected a 64-hex script_set_sha256): {}",
                     path.display()
                 ),
             )
@@ -732,6 +626,70 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    #[tokio::test]
+    async fn probe_reports_protocol_ax_summary_and_reuses_relative_report_as_baseline() {
+        use doudou_cdp::{FakeBrowserSession, parse_ax_tree_nodes};
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("data");
+        let paths = profile_paths(dir.path(), &root, "work").unwrap();
+        let fake = FakeBrowserSession::authenticated(paths);
+        let page = Arc::clone(fake.fake_page());
+        page.set_ax_tree(parse_ax_tree_nodes(&json!({"nodes":[
+            {"nodeId":"1","role":{"value":"RootWebArea"}},
+            {"nodeId":"2","role":{"value":"button"},"parentId":"1"},
+            {"nodeId":"3","role":{"value":"textbox"},"parentId":"1","ignored":true}
+        ]})));
+        let shape = json!({"url_path":"/chat","webdriver_hidden":true,"bdms_present":null,
+            "scripts":["https://example.test/b.js","https://example.test/a.js","https://example.test/a.js"]});
+        page.push_eval_result("document.scripts", shape.clone());
+        let session = Arc::new(AsyncMutex::new(fake.into_chrome_session()));
+        let report = ui_probe(&session, dir.path(), &root, "work", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["protocol"]["im_envelope_present"], true);
+        assert_eq!(report["accessibility"]["node_count"], 3);
+        assert_eq!(
+            report["accessibility"]["interactive_roles"],
+            json!({"button":1})
+        );
+        assert!(report["previous_script_set_sha256"].is_null());
+        assert_eq!(
+            report["script_set_sha256"],
+            sha256_str("https://example.test/a.js\nhttps://example.test/b.js")
+        );
+        let file = Path::new(report["report_path"].as_str().unwrap());
+        assert!(file.is_absolute() && file.is_file());
+        assert_eq!(root.join(report["report"].as_str().unwrap()), file);
+        let mut changed = shape;
+        changed["scripts"] = json!(["https://example.test/c.js"]);
+        page.push_eval_result("document.scripts", changed);
+        let params = json!({"baseline":report["report"]});
+        let same = ui_probe(&session, dir.path(), &root, "work", &params)
+            .await
+            .unwrap();
+        assert_eq!(same["script_set_changed"], false);
+        let next = ui_probe(&session, dir.path(), &root, "work", &params)
+            .await
+            .unwrap();
+        assert_eq!(
+            next["previous_script_set_sha256"],
+            report["script_set_sha256"]
+        );
+        assert_eq!(next["script_set_changed"], true);
+        assert_eq!(
+            read_json(Path::new(next["report_path"].as_str().unwrap()), false)
+                .unwrap()
+                .unwrap()["script_set_changed"],
+            true
+        );
+        assert!(
+            page.evaluations()
+                .iter()
+                .all(|e| e.world == EvalWorld::Isolated)
+        );
+    }
+
     #[test]
     fn load_baseline_report_prefers_explicit_path_over_newer_history_report() {
         let dir = TempDir::new().expect("tempdir");
@@ -749,7 +707,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&report_b, format!(r#"{{"script_set_sha256":"{sha_b}"}}"#)).expect("write b");
 
-        let latest = load_baseline_report(None, &report_root)
+        let latest = load_baseline_report(None, dir.path(), &report_root)
             .expect("latest baseline")
             .expect("report");
         assert_eq!(
@@ -757,30 +715,49 @@ mod tests {
             Some(sha_b.as_str())
         );
 
-        let explicit = load_baseline_report(Some(&report_a.display().to_string()), &report_root)
-            .expect("explicit baseline")
-            .expect("report");
+        let explicit = load_baseline_report(
+            Some("page-doctor/run-a/report.json"),
+            dir.path(),
+            &report_root,
+        )
+        .expect("explicit baseline")
+        .expect("report");
         assert_eq!(
             extract_report_script_sha(&explicit).as_deref(),
             Some(sha_a.as_str())
         );
 
         let missing = dir.path().join("missing.json");
-        let err = load_baseline_report(Some(&missing.display().to_string()), &report_root)
-            .expect_err("missing explicit baseline must fail");
+        let err = load_baseline_report(
+            Some(&missing.display().to_string()),
+            dir.path(),
+            &report_root,
+        )
+        .expect_err("missing explicit baseline must fail");
         assert_eq!(err.code, "IO_ERROR");
 
         let unrelated = dir.path().join("package.json");
         fs::write(&unrelated, r#"{"name":"doudou","version":"0.2.2"}"#).expect("write package");
-        let bad_err = load_baseline_report(Some(&unrelated.display().to_string()), &report_root)
-            .expect_err("non-report JSON baseline must fail");
+        let bad_err = load_baseline_report(
+            Some(&unrelated.display().to_string()),
+            dir.path(),
+            &report_root,
+        )
+        .expect_err("non-report JSON baseline must fail");
         assert_eq!(bad_err.code, "INVALID_JSON");
 
         let corrupt_sha = dir.path().join("corrupt.json");
-        fs::write(&corrupt_sha, r#"{"script_set_sha256":"sha-A"}"#).expect("write corrupt");
-        let corrupt_err =
-            load_baseline_report(Some(&corrupt_sha.display().to_string()), &report_root)
-                .expect_err("malformed non-64-hex script_set_sha256 must fail");
+        fs::write(
+            &corrupt_sha,
+            format!(r#"{{"script_set_sha256":"{}"}}"#, "g".repeat(64)),
+        )
+        .expect("write corrupt");
+        let corrupt_err = load_baseline_report(
+            Some(&corrupt_sha.display().to_string()),
+            dir.path(),
+            &report_root,
+        )
+        .expect_err("malformed non-64-hex script_set_sha256 must fail");
         assert_eq!(corrupt_err.code, "INVALID_JSON");
     }
 }

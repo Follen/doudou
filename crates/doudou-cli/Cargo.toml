@@ -17,7 +17,6 @@ doudou-core = { path = "../doudou-core" }
 doudou-protocol = { path = "../doudou-protocol" }
 doudou-runtime = { path = "../doudou-runtime" }
 doudou-storage = { path = "../doudou-storage" }
-doudou-ui = { path = "../doudou-ui" }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -47,6 +47,10 @@ pub const DETERMINISTIC_WRITE_ERRORS: &[&str] = &[
     "MESSAGE_TARGET_NOT_VISIBLE",
     "MESSAGE_TARGET_AMBIGUOUS",
     "COMMENT_TARGET_NOT_VISIBLE",
+    "CSRF_TOKEN_UNAVAILABLE",
+    "CONVERSATION_TICKET_MISSING",
+    "IM_INITIALIZATION_MISSING",
+    "AX_NODE_NOT_VISIBLE",
 ];
 
 /// Command execution semantics governing retry, timeout, and verification recovery policies.

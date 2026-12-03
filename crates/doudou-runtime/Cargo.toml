@@ -13,7 +13,6 @@ doudou-cdp = { path = "../doudou-cdp" }
 doudou-core = { path = "../doudou-core" }
 doudou-protocol = { path = "../doudou-protocol" }
 doudou-storage = { path = "../doudou-storage" }
-doudou-ui = { path = "../doudou-ui" }
 futures-util.workspace = true
 rand.workspace = true
 regex.workspace = true

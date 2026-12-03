@@ -1,5 +1,5 @@
 //! Batch send spacing/fail-closed tests, stranger chat integration tests,
-//! video interaction planning/verification tests, and CDP-to-UI bridge tests.
+//! video interaction planning/verification tests, and headless auth flows.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -12,7 +12,6 @@ use doudou_protocol::{
     bytes_field, decode_fields, encode_fields, get_field, stranger_messages_request,
     stranger_request, string_field, varint_field,
 };
-use doudou_runtime::cdp_ui_bridge::{CdpUiPage, parse_key_spec};
 use doudou_runtime::features::chat::{
     execute_batch_with, execute_like_with_readback, execute_send_with_readback,
     plan_batch_from_conversations, plan_like_for_conversation, plan_send_for_conversation,
@@ -30,7 +29,6 @@ use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, PlanStatus, create_plan, create_profile, load_plan,
     read_conversation_index, write_conversation_index, write_video,
 };
-use doudou_ui::{CaptureFilter, MouseButton, SelectorQuery, UiPage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -954,71 +952,6 @@ fn video_interaction_plans_and_readback_verification_work() {
         })],
     );
     assert_eq!(send_ver["passed"], true);
-}
-
-#[tokio::test]
-async fn cdp_ui_page_bridge_translates_queries_clicks_keys_and_network_capture() {
-    let fake = Arc::new(FakeCdpPage::new());
-    fake.set_url("https://www.douyin.com/chat");
-    fake.push_eval_result("querySelectorAll", json!(["el-1"]));
-    fake.push_eval_result(
-        "getBoundingClientRect",
-        json!({ "x": 10.0, "y": 20.0, "width": 100.0, "height": 40.0 }),
-    );
-
-    let ui = CdpUiPage::new(Arc::clone(&fake) as Arc<dyn doudou_cdp::CdpPageOps>);
-    assert_eq!(ui.url().await.expect("url"), "https://www.douyin.com/chat");
-
-    let nodes = ui
-        .query_all(None, &SelectorQuery::css("div.item"), 10)
-        .await
-        .expect("query");
-    assert_eq!(nodes.len(), 1);
-
-    let bbox = ui
-        .bounding_box(&nodes[0])
-        .await
-        .expect("bbox")
-        .expect("some");
-    assert!((bbox.x - 10.0).abs() < f64::EPSILON);
-
-    ui.click_element(&nodes[0], MouseButton::Left, 1_000)
-        .await
-        .expect("click");
-    assert_eq!(fake.clicks().len(), 1);
-    assert!((fake.clicks()[0].x - 60.0).abs() < f64::EPSILON);
-
-    ui.press_key("Control+A", 1_000).await.expect("press key");
-    let keys = fake.dispatched_keys();
-    assert_eq!(keys.len(), 1);
-    assert!(keys[0].modifiers.ctrl);
-    assert_eq!(keys[0].code.as_deref(), Some("KeyA"));
-
-    let spec = parse_key_spec("Shift+Enter");
-    assert!(spec.modifiers.shift);
-    assert_eq!(spec.key, "Enter");
-
-    let handle = ui
-        .start_network_capture(CaptureFilter::contains(["/v1/message/send"]))
-        .await
-        .expect("capture");
-    fake.push_captured_exchange(CapturedNetworkExchange {
-        request_id: "r1".to_owned(),
-        url: "https://imapi.douyin.com/v1/message/send".to_owned(),
-        method: "POST".to_owned(),
-        status: Some(200),
-        mime_type: Some("application/x-protobuf".to_owned()),
-        request_headers: BTreeMap::new(),
-        response_headers: BTreeMap::new(),
-        request_body: Some(b"req".to_vec()),
-        response_body: Some(b"resp".to_vec()),
-        resource_type: Some("Fetch".to_owned()),
-        timestamp: doudou_core::utc_now(),
-    });
-    let snap = handle.stop().await.expect("stop");
-    assert_eq!(snap.requests.len(), 1);
-    assert_eq!(snap.responses.len(), 1);
-    assert_eq!(snap.responses[0].body, b"resp");
 }
 
 #[tokio::test]

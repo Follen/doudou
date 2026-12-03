@@ -1,9 +1,8 @@
 //! Doudou runtime layer: cross-platform process identity, atomic profile locks,
-//! loopback TCP broker server/client/registry, CDP-to-UI bridge, protocol reads,
-//! and chat/video/diagnostic feature services.
+//! loopback TCP broker server/client/registry, protocol reads and writes,
+//! `AXTree` auth flows, and diagnostic feature services.
 
 pub mod broker;
-pub mod cdp_ui_bridge;
 pub mod features;
 pub mod lock;
 pub mod process;
@@ -17,10 +16,6 @@ pub use broker::{
     MAX_COMMAND_TIMEOUT_SECONDS, MAX_FRAME_BYTES, MIN_COMMAND_TIMEOUT_SECONDS, broker_status,
     command_timeout_seconds, constant_time_eq, descriptor_is_live, list_brokers, read_bounded_line,
     register_broker, registration_path, stop_all_brokers, stop_broker, unregister_broker,
-};
-pub use cdp_ui_bridge::{
-    CdpNetworkCaptureHandle, CdpUiPage, CdpUiSession, CssSelectorClause, CssTextFilter,
-    parse_css_clauses, parse_key_spec,
 };
 pub use features::{
     DefaultBrokerHandler, DoctorOptions, diagnose_chat, diagnose_video, doctor, protocol_capture,

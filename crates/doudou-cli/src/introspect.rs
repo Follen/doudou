@@ -1071,6 +1071,24 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             recovery: "Run `doudou video collect` for the video first and pass an exact collected `cid`.",
         },
         ErrorCodeDoc {
+            code: "CSRF_TOKEN_UNAVAILABLE",
+            category: "WRITE",
+            description: "The pre-send HEAD handshake did not return a valid `x-ware-csrf-token` header.",
+            recovery: "Confirm the Profile session is authenticated and create a fresh write plan.",
+        },
+        ErrorCodeDoc {
+            code: "CONVERSATION_TICKET_MISSING",
+            category: "WRITE",
+            description: "No live IM conversation ticket was found for the target conversation before sending.",
+            recovery: "Run `doudou conversations refresh --profile <name> --force` and create a fresh write plan.",
+        },
+        ErrorCodeDoc {
+            code: "AX_NODE_NOT_VISIBLE",
+            category: "CDP",
+            description: "The resolved Accessibility Tree node had no visible content quad in the viewport.",
+            recovery: "Re-check `doudou session auth status` or inspect the active page state.",
+        },
+        ErrorCodeDoc {
             code: "COMMENT_TARGET_DRIFTED",
             category: "WRITE",
             description: "An expected comment attribute (`--comment-text`, `--digg-count`, or `--already-liked`) does not match the collected record.",

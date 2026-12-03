@@ -3,7 +3,7 @@
   "package_name": "@follenfang/doudou",
   "package_version": "0.3.2",
   "skill_version": "0.3.2",
-  "tree_sha256": "7848fb130800391df74e729f225a106def105e8f030142b6acf0225ee22dfef8",
+  "tree_sha256": "bb316695ec5c98ed758d60c64f3ee34d03093f4363e48697c7a2654d736eff8f",
   "files": [
     {
       "path": "agents/openai.yaml",
@@ -12,8 +12,8 @@
     },
     {
       "path": "SKILL.md",
-      "bytes": 1562,
-      "sha256": "a7af98194139a756bb1de090754013c54c5d5ace7383f6ccefeec050be53893a"
+      "bytes": 1945,
+      "sha256": "412c77103fefd7577ee57f7880f565bc0292d262d56d15f78721e0a4379b82be"
     }
   ]
 }

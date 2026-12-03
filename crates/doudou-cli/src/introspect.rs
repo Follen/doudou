@@ -180,6 +180,7 @@ fn command_contract(path: &str) -> CommandContract {
                 "AUTH_LOGIN_REQUIRED",
                 "AUTH_LOGIN_TIMEOUT",
                 "AUTH_QR_NOT_READY",
+                "AUTH_QR_REJECTED",
                 "LOGIN_REQUIRED",
                 "VERIFICATION_REQUIRED",
                 "BROKER_START_TIMEOUT",
@@ -225,6 +226,7 @@ fn command_contract(path: &str) -> CommandContract {
             error_codes: &[
                 "PROFILE_NOT_FOUND",
                 "AUTH_QR_NOT_READY",
+                "AUTH_QR_REJECTED",
                 "VERIFICATION_REQUIRED",
             ],
             keywords: &["headless", "qr", "qrcode", "scan", "login", "sms", "auth"],
@@ -240,7 +242,7 @@ fn command_contract(path: &str) -> CommandContract {
             semantics: "control",
             broker_command: Some("session.auth.refresh_qr"),
             two_phase_write: false,
-            error_codes: &["PROFILE_NOT_FOUND", "AUTH_QR_NOT_READY"],
+            error_codes: &["PROFILE_NOT_FOUND", "AUTH_QR_NOT_READY", "AUTH_QR_REJECTED"],
             keywords: &["headless", "qr", "qrcode", "refresh", "expired", "login"],
         },
         "session auth sms-send" => CommandContract {
@@ -274,6 +276,7 @@ fn command_contract(path: &str) -> CommandContract {
             two_phase_write: false,
             error_codes: &[
                 "AUTH_LOGIN_TIMEOUT",
+                "AUTH_QR_REJECTED",
                 "VERIFICATION_REQUIRED",
                 "PROFILE_NOT_FOUND",
             ],
@@ -685,6 +688,12 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             category: "AUTH",
             description: "The headless Douyin login page did not render a QR code or SMS form within the wait budget.",
             recovery: "Retry `doudou session auth start --profile <name> --reload` or fall back to headed `doudou session login`.",
+        },
+        ErrorCodeDoc {
+            code: "AUTH_QR_REJECTED",
+            category: "AUTH",
+            description: "Douyin Passport rejected the QR login request (for example error_code 4031 on cloud/datacenter IPs).",
+            recovery: "Stop retrying QR login; run doudou on a local residential/desktop host, configure a non-datacenter proxy via `--chrome-flags`, or sign in locally and transfer cookies via `doudou session auth export` / `import` (note flagged datacenter IPs may still receive gateway KICK).",
         },
         ErrorCodeDoc {
             code: "AUTH_SMS_SEND_FAILED",

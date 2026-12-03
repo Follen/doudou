@@ -1020,6 +1020,15 @@ impl QrConnectStatus {
     }
 }
 
+const QR_REJECTED_MESSAGE: &str = "Douyin rejected the QR login request.";
+
+#[derive(Debug, serde::Serialize)]
+struct QrRequestError {
+    error_code: Option<i64>,
+    description: String,
+    http_status: Option<u16>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PassportTelemetry {
     qrcode_png: Option<Vec<u8>>,
@@ -1027,9 +1036,17 @@ pub(crate) struct PassportTelemetry {
     qr_token_sha256: Option<String>,
     expire_time: Option<i64>,
     qr_status: Option<QrConnectStatus>,
+    qr_request_error: Option<QrRequestError>,
+    qr_response_pending: bool,
     send_code: Option<SmsSendReceipt>,
     sms_login_requested: bool,
     sms_login_error: Option<String>,
+}
+
+impl PassportTelemetry {
+    fn blocks_qr_artifacts(&self) -> bool {
+        self.qr_request_error.is_some() || self.qr_response_pending
+    }
 }
 
 #[derive(Debug)]
@@ -1061,20 +1078,50 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
         let path = url.path().trim_end_matches('/');
         out.sms_login_requested |= matches!(path, "/passport/web/sms_login" | "/sms_login")
             && ex.method.eq_ignore_ascii_case("POST");
-        let Some(body) = ex.response_body.as_deref() else {
-            return;
-        };
-        let Ok(json) = serde_json::from_slice::<Value>(body) else {
-            return;
+        let is_qr_request = matches!(path, "/passport/web/get_qrcode" | "/get_qrcode");
+        let json = match ex
+            .response_body
+            .as_deref()
+            .and_then(|body| serde_json::from_slice(body).ok())
+        {
+            Some(json) => json,
+            None if is_qr_request => Value::Null,
+            None => return,
         };
         let data = json.get("data").and_then(Value::as_object);
-        if matches!(path, "/passport/web/get_qrcode" | "/get_qrcode") {
+        if is_qr_request {
+            out.qrcode_png = None;
+            out.qrcode_index_url = None;
+            out.qr_token_sha256 = None;
+            out.expire_time = None;
+            out.qr_status = None;
+            out.qr_request_error = None;
+            out.qr_response_pending = ex.response_body.is_none();
+            let error_code = data
+                .and_then(|d| d.get("error_code"))
+                .and_then(Value::as_i64);
+            let msg = json
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if error_code.is_some_and(|c| c != 0)
+                || ex.status.is_some_and(|s| !(200..300).contains(&s))
+                || msg == "error"
+            {
+                let description = data
+                    .and_then(|d| d.get("description"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(QR_REJECTED_MESSAGE);
+                out.qr_request_error = Some(QrRequestError {
+                    error_code,
+                    description: description.to_owned(),
+                    http_status: ex.status,
+                });
+                return;
+            }
             if let Some(d) = data {
-                out.qrcode_png = None;
-                out.qrcode_index_url = None;
-                out.qr_token_sha256 = None;
-                out.expire_time = None;
-                out.qr_status = None;
                 if let Some(b64) = d.get("qrcode").and_then(Value::as_str)
                     && let Some(bytes) =
                         decode_data_image_url(b64).or_else(|| BASE64.decode(b64.trim()).ok())
@@ -1103,14 +1150,15 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
                 }
             }
         } else if matches!(path, "/passport/web/check_qrconnect" | "/check_qrconnect") {
-            if let Some(st) = data
-                .and_then(|d| d.get("status"))
-                .and_then(|v| {
-                    v.as_str()
-                        .map(str::to_owned)
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                })
-                .filter(|s| !s.is_empty())
+            if !out.blocks_qr_artifacts()
+                && let Some(st) = data
+                    .and_then(|d| d.get("status"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .filter(|s| !s.is_empty())
             {
                 out.qr_status = Some(QrConnectStatus::parse(&st));
             }
@@ -1156,6 +1204,23 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
         }
     });
     out
+}
+
+fn qr_rejected_error(
+    profile_name: &str,
+    err: &QrRequestError,
+    page_url: &str,
+    sms_available: bool,
+) -> DoudouError {
+    DoudouError::new("AUTH_QR_REJECTED", QR_REJECTED_MESSAGE).with_details(json!({
+        "profile_id": profile_name,
+        "error_code": err.error_code,
+        "description": err.description,
+        "http_status": err.http_status,
+        "page_url": page_url,
+        "sms_available": sms_available,
+        "recommended_action": "Stop retrying QR login; run doudou on a local desktop/residential network, configure a non-datacenter proxy via `--chrome-flags`, or sign in locally and transfer cookies with `doudou session auth export` / `session auth import` (flagged datacenter IPs may still receive gateway KICK).",
+    }))
 }
 
 fn persist_qr_png(
@@ -1342,8 +1407,9 @@ fn classify_auth_state_at(
     {
         return AuthSurfaceState::PrimarySmsRequired;
     }
-    if !panel.has_current_qr(login.verification_kind, on_douyin_page, telemetry)
-        && !has_live_qr_artifact
+    if telemetry.blocks_qr_artifacts()
+        || (!panel.has_current_qr(login.verification_kind, on_douyin_page, telemetry)
+            && !has_live_qr_artifact)
     {
         return AuthSurfaceState::LoginRequired;
     }
@@ -1386,6 +1452,9 @@ async fn resolve_qr_artifact(
     panel: &Panel,
     telemetry: &PassportTelemetry,
 ) -> Option<ResolvedQrArtifact> {
+    if telemetry.blocks_qr_artifacts() {
+        return None;
+    }
     if let Some(bytes) = telemetry.qrcode_png.as_deref()
         && let Some(qr) = decode_qr_from_png(bytes)
     {
@@ -1534,6 +1603,14 @@ pub async fn auth_start(
                 }
             }
             _ if on_douyin_page => {
+                if let Some(err) = &telemetry.qr_request_error {
+                    return Err(qr_rejected_error(
+                        profile_name,
+                        err,
+                        &page_url,
+                        panel.sms_available(),
+                    ));
+                }
                 let artifact = resolve_qr_artifact(page.as_ref(), &panel, &telemetry).await;
                 let state = classify_auth_state(
                     on_douyin_page,
@@ -1613,13 +1690,13 @@ pub async fn auth_status(
     let mut guard = session.lock().await;
     let paths = profile_paths(home, data_root, profile_name)?;
     let latest_qr = paths.diagnostics.join("auth").join("latest-qr.png");
-    let latest_qr_opt = latest_qr.is_file().then(|| latest_qr.display().to_string());
 
     if let Some(login) = check_and_settle_authenticated(&mut guard, Duration::from_secs(5)).await? {
         let status = guard.status().await;
         return Ok(json!({
             "status": "authenticated",
             "profile_id": profile_name,
+            "qr_error": inspect_passport_capture(&guard.capture_buffer()).qr_request_error,
             "login": login,
             "page_url": status.page_url,
             "checked_at": utc_now(),
@@ -1639,7 +1716,8 @@ pub async fn auth_status(
     let on_douyin_page = on_douyin(&page_url);
 
     let mut qr_image_path_opt: Option<String> = None;
-    let mut qr_latest_path_opt = latest_qr_opt;
+    let mut qr_latest_path_opt = (!telemetry.blocks_qr_artifacts() && latest_qr.is_file())
+        .then(|| latest_qr.display().to_string());
     let mut qr_sha256_opt: Option<String> = None;
     let mut qr_source_opt: Option<&'static str> = None;
     let mut qr_url = None;
@@ -1692,6 +1770,7 @@ pub async fn auth_status(
     Ok(json!({
         "status": state.status_str(),
         "profile_id": profile_name,
+        "qr_error": telemetry.qr_request_error,
         "qr_image_path": qr_image_path_opt,
         "qr_latest_path": qr_latest_path_opt,
         "qr_sha256": qr_sha256_opt,
@@ -2155,6 +2234,11 @@ pub async fn auth_wait(
                     "Headless authentication encountered a slider or passkey challenge. Use `doudou session login` in a local desktop terminal.",
                 )
                 .with_details(snap));
+            }
+            _ if snap["qr_error"].is_object() => {
+                return Err(
+                    DoudouError::new("AUTH_QR_REJECTED", QR_REJECTED_MESSAGE).with_details(snap)
+                );
             }
             "qr_expired" => {
                 if auto_refresh && refresh_count < 3 {

@@ -7,24 +7,56 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
+  lint:
+    name: Format & Package Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Install Rustfmt
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Check Skill manifest and npm package inventory
+        run: |
+          npm run check:manifest
+          npm run test:pack
+
   check:
     name: Build & Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - ubuntu-22.04
-          - windows-latest
-          - macos-latest
+        include:
+          - os: ubuntu-22.04
+            build_release: true
+          - os: windows-latest
+            build_release: false
+          - os: macos-latest
+            build_release: false
     steps:
       - uses: actions/checkout@v5
 
@@ -35,39 +67,44 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+        with:
+          key: ci-${{ matrix.os }}
+          cache-on-failure: "true"
 
       - name: Run Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Run workspace tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
 
-      - name: Build release binary
-        run: cargo build --release -p doudou-cli
+      - name: Build release binary (Linux GLIBC gate)
+        if: ${{ matrix.build_release }}
+        run: cargo build --locked --release -p doudou-cli
 
-      - name: Run npm wrapper tests and package checks
-        run: |
-          npm run check:manifest
-          npm test
-          npm run test:pack
+      - name: Run npm wrapper tests
+        run: npm test
 
-      - name: Smoke-check CLI discovery
+      - name: Smoke-check CLI discovery and binary ABI
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/release/doudou"
-          if [ -f "target/release/doudou.exe" ]; then
-            BIN="target/release/doudou.exe"
+          if [ "${{ matrix.build_release }}" = "true" ]; then
+            PROFILE_DIR="target/release"
+          else
+            PROFILE_DIR="target/debug"
           fi
+          BIN="${PROFILE_DIR}/doudou"
+          if [ -f "${PROFILE_DIR}/doudou.exe" ]; then
+            BIN="${PROFILE_DIR}/doudou.exe"
+          fi
+          test -f "$BIN"
           "$BIN" --version
           "$BIN" cli search send --json > /dev/null
+          "$BIN" cli search CSRF_TOKEN_UNAVAILABLE > /dev/null
           "$BIN" cli schema doctor > /dev/null
           DOUDOU_BINARY="$BIN" DOUDOU_HOME="${{ runner.temp }}/doudou-home" \
             node npm/bin/doudou.mjs --skill-dir "${{ runner.temp }}/doudou-skill" cli schema doctor > /dev/null

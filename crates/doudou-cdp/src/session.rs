@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use tracing::{debug, info};
 
 use crate::cdp::{
-    CapturedNetworkExchange, CdpBrowser, CdpPageOps, EvalWorld, FetchRequest, FetchResponse,
-    LoadWait, MediaBlockMode, NetworkCaptureBuffer,
+    AxNode, CapturedNetworkExchange, CdpBrowser, CdpPageOps, EvalWorld, FetchRequest,
+    FetchResponse, LoadWait, MediaBlockMode, MouseButton, NetworkCaptureBuffer,
 };
 use crate::chrome::{ChromeLaunchOptions, DEFAULT_STARTUP_TIMEOUT, LaunchMode};
 
@@ -462,6 +462,27 @@ impl ChromeSession {
             .await?;
         let title = page.title().await.unwrap_or_default();
         Ok(NavigationResult { url, title })
+    }
+
+    /// Return the active document's accessibility tree.
+    pub async fn ax_tree(&mut self) -> Result<Vec<AxNode>> {
+        self.ensure_page().await?.ax_tree().await
+    }
+
+    /// Left-click a DOM node and return the viewport coordinates used.
+    pub async fn click_ax_node(&mut self, backend_dom_node_id: i64) -> Result<(f64, f64)> {
+        let page = self.ensure_page().await?;
+        let (x, y) = page
+            .content_quad_center(backend_dom_node_id)
+            .await?
+            .ok_or_else(|| {
+                DoudouError::new(
+                    "AX_NODE_NOT_VISIBLE",
+                    format!("DOM node {backend_dom_node_id} has no visible content quad."),
+                )
+            })?;
+        page.click_xy(x, y, MouseButton::Left, 1).await?;
+        Ok((x, y))
     }
 
     /// Detect any visible login, captcha, slider, SMS, or passkey modal on the active page.
@@ -952,9 +973,16 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
   if (anyVisible('iframe[src*="captcha" i], [class*="captcha" i] [class*="slide" i], [class*="captcha" i] [class*="drag" i]')) {
     return 'slider';
   }
-  const secondVerifySms = anyVisible('.second-verify-mask input');
-  if (secondVerifySms) {
-    return 'sms_code';
+  const buttons = document.querySelectorAll('[role="dialog"] button, [class*="login" i] button, .second-verify-mask button');
+  const hasPasskey = Array.from(buttons).some(b => isVisible(b) && /Passkey|通行密钥/i.test(b.innerText || ''));
+  const mask = anyVisible('.second-verify-mask');
+  if (mask) {
+    if (hasPasskey) return 'passkey';
+    const inputs = mask.querySelectorAll('input:not([type="hidden"]):not([placeholder*="手机号"])');
+    if (Array.from(inputs).some(isVisible)) return 'sms_code';
+    const hasSmsAction = Array.from(mask.querySelectorAll('*')).some(el =>
+      isVisible(el) && (el.innerText || '').trim() === '接收短信验证码');
+    return hasSmsAction ? 'sms_code' : 'generic_verification';
   }
   const qr = anyVisible('#douyin_login_comp_scan_code_qrcode img, [id*="qrcode" i] img, [class*="login" i] img[src*="qr" i], [class*="login" i] canvas[class*="qr" i], [class*="qrcode" i] img, [class*="qr-code" i] img');
   if (qr) {
@@ -966,11 +994,10 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
     const text = (dialog && dialog.innerText) || '';
     return text.includes('快捷登录') ? 'quick_login_sms' : 'sms_code';
   }
-  const buttons = Array.from(document.querySelectorAll('[role="dialog"] button, [class*="login" i] button')).filter(isVisible);
-  if (buttons.some((b) => /Passkey|通行密钥/i.test(b.innerText || ''))) {
+  if (hasPasskey) {
     return 'passkey';
   }
-  const generic = anyVisible('iframe[src*="verify" i], .second-verify-mask, [role="dialog"][class*="verify" i]');
+  const generic = anyVisible('iframe[src*="verify" i], [role="dialog"][class*="verify" i]');
   if (generic) {
     if (generic.tagName === 'IFRAME') return 'generic_verification';
     const text = (generic.innerText || '').toLowerCase();
@@ -1003,4 +1030,119 @@ async fn check_chat_loaded(page: &dyn CdpPageOps) -> bool {
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a locally installed Chrome or Chromium"]
+    async fn operates_on_visible_ax_nodes_in_chrome() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = doudou_core::profile_paths(dir.path(), dir.path(), "test").unwrap();
+        let mut session = ChromeSession::new(SessionConfig::new(paths));
+        let page = session.ensure_page().await.unwrap();
+        page.eval_json(
+            r#"document.body.innerHTML = '<div style="height:300vh"></div><button>Count</button><input aria-label="Attachment" type="file">';
+               document.querySelector('button').onclick = () => document.title = 'clicked'; true"#,
+            EvalWorld::Isolated,
+        ).await.unwrap();
+        let nodes = session.ax_tree().await.unwrap();
+        let button_id = |name: &str| {
+            nodes
+                .iter()
+                .find(|node| node.name == name && node.role == "button")
+                .and_then(|node| node.backend_dom_node_id)
+                .expect("button with a DOM node")
+        };
+        let count = button_id("Count");
+        session.click_ax_node(count).await.unwrap();
+        assert_eq!(page.title().await.unwrap(), "clicked");
+        let attachment = dir.path().join("sample.txt");
+        std::fs::write(&attachment, "fixture").unwrap();
+        page.set_file_input_files_by_backend_node(button_id("Attachment"), &[attachment])
+            .await
+            .unwrap();
+        assert_eq!(
+            page.eval_json(
+                "document.querySelector('input').files[0].name",
+                EvalWorld::Isolated
+            )
+            .await
+            .unwrap(),
+            "sample.txt"
+        );
+        page.eval_json(
+            "document.querySelector('button').hidden = true",
+            EvalWorld::Isolated,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            session.click_ax_node(count).await.unwrap_err().code,
+            "AX_NODE_NOT_VISIBLE"
+        );
+        session.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a locally installed Chrome or Chromium"]
+    async fn classifies_verification_over_a_background_qr_in_chrome() {
+        use VerificationKind::{
+            GenericVerification, Passkey, QrLogin, QuickLoginSms, Slider, SmsCode,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let options = ChromeLaunchOptions::new(dir.path().to_owned(), LaunchMode::Headless);
+        let mut browser = CdpBrowser::launch(options).await.unwrap();
+        let page = browser.open_page().await.unwrap();
+        let qr = r#"<div class="qrcode"><img width="40" height="40"></div>"#;
+        for (html, expected) in [
+            ("", QrLogin),
+            (
+                r#"<div class="second-verify-mask"><button> 接收短信验证码 </button></div>"#,
+                SmsCode,
+            ),
+            (r#"<div class="second-verify-mask"><input></div>"#, SmsCode),
+            (
+                r#"<div class="second-verify-mask"><input><button>通行密钥</button></div>"#,
+                Passkey,
+            ),
+            (
+                r#"<div class="second-verify-mask"><input placeholder="手机号"><input type="hidden"><button hidden>接收短信验证码</button></div>"#,
+                GenericVerification,
+            ),
+            (
+                r#"<div class="second-verify-mask"><button>接收短信验证码</button></div><div class="captcha"><button class="slide">滑块</button></div>"#,
+                Slider,
+            ),
+            (
+                r#"<div class="second-verify-mask" hidden><input></div>"#,
+                QrLogin,
+            ),
+            (
+                r#"<div role="dialog">快捷登录<input maxlength="6"></div>"#,
+                QuickLoginSms,
+            ),
+        ] {
+            let markup = if expected == QuickLoginSms {
+                html.to_owned()
+            } else {
+                format!("{qr}{html}")
+            };
+            page.eval_json(
+                &format!("document.body.innerHTML = {}", json!(markup)),
+                EvalWorld::Isolated,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                detect_verification_on_page(&page).await.unwrap(),
+                Some(expected),
+                "{html}"
+            );
+        }
+        browser.close().await.unwrap();
+    }
 }

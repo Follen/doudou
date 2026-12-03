@@ -11,7 +11,7 @@ use doudou_core::{DoudouError, ProfilePaths, Result};
 use serde_json::{Value, json};
 
 use crate::cdp::{
-    CapturedNetworkExchange, CdpPageOps, Cookie, EvalWorld, FetchRequest, FetchResponse,
+    AxNode, CapturedNetworkExchange, CdpPageOps, Cookie, EvalWorld, FetchRequest, FetchResponse,
     KeyEventSpec, LoadWait, MediaBlockMode, MouseButton, NetworkCaptureBuffer,
 };
 use crate::session::{
@@ -62,10 +62,19 @@ pub struct RecordedFileUpload {
     pub files: Vec<PathBuf>,
 }
 
+/// Files assigned to a backend DOM node in a fake page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedNodeFileUpload {
+    pub backend_dom_node_id: i64,
+    pub files: Vec<PathBuf>,
+}
+
 #[derive(Debug)]
 struct FakePageState {
     url: String,
     title: String,
+    ax_tree: Vec<AxNode>,
+    content_centers: BTreeMap<i64, (f64, f64)>,
     cookies: Vec<Cookie>,
     screenshot_png: Vec<u8>,
     blocked_media_requests: usize,
@@ -81,6 +90,7 @@ struct FakePageState {
     inserted_texts: Vec<String>,
     dispatched_keys: Vec<KeyEventSpec>,
     uploaded_files: Vec<RecordedFileUpload>,
+    node_file_uploads: Vec<RecordedNodeFileUpload>,
     media_abort_modes: Vec<MediaBlockMode>,
     network_capture_patterns: Vec<Vec<String>>,
     closed: bool,
@@ -91,6 +101,8 @@ impl Default for FakePageState {
         Self {
             url: "about:blank".to_owned(),
             title: "Fake Chrome".to_owned(),
+            ax_tree: Vec::new(),
+            content_centers: BTreeMap::new(),
             cookies: Vec::new(),
             screenshot_png: b"\x89PNG\r\n\x1a\nFAKE".to_vec(),
             blocked_media_requests: 0,
@@ -106,6 +118,7 @@ impl Default for FakePageState {
             inserted_texts: Vec::new(),
             dispatched_keys: Vec::new(),
             uploaded_files: Vec::new(),
+            node_file_uploads: Vec::new(),
             media_abort_modes: Vec::new(),
             network_capture_patterns: Vec::new(),
             closed: false,
@@ -143,6 +156,20 @@ impl FakeCdpPage {
     /// Set the current document title.
     pub fn set_title(&self, title: impl Into<String>) {
         self.state.lock().expect("fake page lock poisoned").title = title.into();
+    }
+
+    /// Replace the document's accessibility snapshot.
+    pub fn set_ax_tree(&self, nodes: Vec<AxNode>) {
+        self.state.lock().expect("fake page lock poisoned").ax_tree = nodes;
+    }
+
+    /// Give a backend DOM node a clickable center in viewport coordinates.
+    pub fn set_content_quad_center(&self, backend_dom_node_id: i64, center: (f64, f64)) {
+        self.state
+            .lock()
+            .expect("fake page lock poisoned")
+            .content_centers
+            .insert(backend_dom_node_id, center);
     }
 
     /// Replace the stored cookie jar.
@@ -293,6 +320,15 @@ impl FakeCdpPage {
             .clone()
     }
 
+    /// Return the file assignments made by backend DOM node ID.
+    pub fn node_file_uploads(&self) -> Vec<RecordedNodeFileUpload> {
+        self.state
+            .lock()
+            .expect("fake page lock poisoned")
+            .node_file_uploads
+            .clone()
+    }
+
     /// Return all configured media abort modes.
     pub fn media_abort_modes(&self) -> Vec<MediaBlockMode> {
         self.state
@@ -319,6 +355,41 @@ impl FakeCdpPage {
 
 #[async_trait]
 impl CdpPageOps for FakeCdpPage {
+    async fn ax_tree(&self) -> Result<Vec<AxNode>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("fake page lock poisoned")
+            .ax_tree
+            .clone())
+    }
+
+    async fn content_quad_center(&self, backend_dom_node_id: i64) -> Result<Option<(f64, f64)>> {
+        Ok(self
+            .state
+            .lock()
+            .expect("fake page lock poisoned")
+            .content_centers
+            .get(&backend_dom_node_id)
+            .copied())
+    }
+
+    async fn set_file_input_files_by_backend_node(
+        &self,
+        backend_dom_node_id: i64,
+        files: &[PathBuf],
+    ) -> Result<()> {
+        self.state
+            .lock()
+            .expect("fake page lock poisoned")
+            .node_file_uploads
+            .push(RecordedNodeFileUpload {
+                backend_dom_node_id,
+                files: files.to_vec(),
+            });
+        Ok(())
+    }
+
     async fn goto(&self, url: &str, _wait: LoadWait, _timeout: Duration) -> Result<String> {
         let mut guard = self.state.lock().expect("fake page lock poisoned");
         url.clone_into(&mut guard.url);
@@ -695,6 +766,47 @@ mod tests {
 
         page.close().await.expect("close");
         assert!(page.is_closed());
+    }
+
+    #[tokio::test]
+    async fn session_reads_ax_nodes_and_clicks_only_nodes_with_a_center() {
+        let (_dir, paths) = test_paths();
+        let mut fake = FakeBrowserSession::authenticated(paths);
+        let page = Arc::clone(fake.fake_page());
+        page.set_ax_tree(crate::parse_ax_tree_nodes(&json!({ "nodes": [
+            { "nodeId": "ax-1", "name": {"value": "Choose file"}, "backendDOMNodeId": 17 }
+        ] })));
+        let tree = fake.session_mut().ax_tree().await.unwrap();
+        assert_eq!(tree[0].name, "Choose file");
+        let id = tree[0].backend_dom_node_id.unwrap();
+        let error = fake.session_mut().click_ax_node(id).await.unwrap_err();
+        assert_eq!(error.code, "AX_NODE_NOT_VISIBLE");
+        assert_eq!(page.clicks(), []);
+        page.set_content_quad_center(id, (11.5, 23.0));
+        assert_eq!(
+            fake.session_mut().click_ax_node(id).await.unwrap(),
+            (11.5, 23.0)
+        );
+        assert_eq!(
+            page.clicks(),
+            [RecordedClick {
+                x: 11.5,
+                y: 23.0,
+                button: MouseButton::Left,
+                click_count: 1
+            }]
+        );
+        let files = vec![PathBuf::from("photo.png")];
+        page.set_file_input_files_by_backend_node(id, &files)
+            .await
+            .unwrap();
+        assert_eq!(
+            page.node_file_uploads(),
+            [RecordedNodeFileUpload {
+                backend_dom_node_id: id,
+                files
+            }]
+        );
     }
 
     #[tokio::test]

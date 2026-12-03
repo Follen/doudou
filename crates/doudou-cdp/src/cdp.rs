@@ -17,7 +17,7 @@ use doudou_core::{DoudouError, Result, utc_now};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Notify, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Notify, OnceCell, RwLock, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, trace, warn};
@@ -71,6 +71,91 @@ pub struct CdpEvent {
     pub params: Value,
     /// Attached target session id when the event originates from a flattened session.
     pub session_id: Option<String>,
+}
+
+/// An accessibility node from a single page snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxNode {
+    pub node_id: String,
+    pub parent_id: Option<String>,
+    pub role: String,
+    pub name: String,
+    pub description: String,
+    pub value: String,
+    pub disabled: bool,
+    pub focused: bool,
+    pub ignored: bool,
+    pub backend_dom_node_id: Option<i64>,
+    pub child_ids: Vec<String>,
+}
+
+/// Decode the nodes of an `Accessibility.getFullAXTree` response in the order Chrome returns them.
+pub fn parse_ax_tree_nodes(result: &Value) -> Vec<AxNode> {
+    let Some(nodes) = result["nodes"].as_array() else {
+        return Vec::new();
+    };
+    nodes
+        .iter()
+        .filter_map(|node| {
+            let node_id = node["nodeId"].as_str()?.to_owned();
+            let text = |field: &str| match &node[field]["value"] {
+                Value::String(s) => s.clone(),
+                value @ (Value::Number(_) | Value::Bool(_)) => value.to_string(),
+                _ => String::new(),
+            };
+            let mut disabled = false;
+            let mut focused = false;
+            if let Some(properties) = node["properties"].as_array() {
+                for property in properties {
+                    let enabled = property["value"]["value"].as_bool().unwrap_or(false);
+                    match property["name"].as_str() {
+                        Some("disabled") => disabled = enabled,
+                        Some("focused") => focused = enabled,
+                        _ => {}
+                    }
+                }
+            }
+            Some(AxNode {
+                node_id,
+                parent_id: node["parentId"].as_str().map(str::to_owned),
+                role: text("role"),
+                name: text("name"),
+                description: text("description"),
+                value: text("value"),
+                disabled,
+                focused,
+                ignored: node["ignored"].as_bool().unwrap_or(false),
+                backend_dom_node_id: node["backendDOMNodeId"].as_i64(),
+                child_ids: node["childIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
+            })
+        })
+        .collect()
+}
+
+/// Average the four vertices of a content quad with visible width, height and area.
+pub fn quad_center(quad: &[f64]) -> Option<(f64, f64)> {
+    let &[x1, y1, x2, y2, x3, y3, x4, y4] = quad else {
+        return None;
+    };
+    if !quad.iter().all(|value| value.is_finite()) {
+        return None;
+    }
+    let width = x1.max(x2).max(x3).max(x4) - x1.min(x2).min(x3).min(x4);
+    let height = y1.max(y2).max(y3).max(y4) - y1.min(y2).min(y3).min(y4);
+    let twice_area = (x3 - x1) * (y4 - y2) - (y3 - y1) * (x4 - x2);
+    if width <= 1.0 || height <= 1.0 || twice_area == 0.0 {
+        return None;
+    }
+    Some((
+        x1.midpoint(x3).midpoint(x2.midpoint(x4)),
+        y1.midpoint(y3).midpoint(y2.midpoint(y4)),
+    ))
 }
 
 /// JavaScript execution world selector for [`CdpPageOps::eval_json`].
@@ -234,6 +319,38 @@ impl FetchRequest {
             timeout_ms: 15_000,
             response_kind: FetchResponseKind::Text,
         }
+    }
+
+    /// Create a bodyless request for response headers.
+    pub fn head(url: impl Into<String>) -> Self {
+        Self {
+            method: "HEAD".to_owned(),
+            ..Self::get_text(url)
+        }
+    }
+
+    /// Encode ordered form pairs, including repeated names, as a UTF-8 form body.
+    pub fn post_form(url: impl Into<String>, form_pairs: &[(String, String)]) -> Self {
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form_pairs)
+            .finish();
+        Self::post_bytes(
+            url,
+            "application/x-www-form-urlencoded; charset=UTF-8",
+            body.as_bytes(),
+        )
+        .with_response_kind(FetchResponseKind::Text)
+        .with_header("accept", "application/json, text/plain, */*")
+    }
+
+    /// Insert or replace a request header using a case-insensitive name.
+    #[must_use]
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        let key = key.into().to_ascii_lowercase();
+        self.headers
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(&key));
+        self.headers.insert(key, value.into());
+        self
     }
 
     /// Create a `POST` request with raw binary payload (e.g. `application/x-protobuf`).
@@ -656,6 +773,12 @@ pub trait CdpPageOps: Send + Sync {
     /// Return the current document title.
     async fn title(&self) -> Result<String>;
 
+    /// Read the accessibility tree for the current document.
+    async fn ax_tree(&self) -> Result<Vec<AxNode>>;
+
+    /// Scroll a DOM node into view and return its first usable content quad's center.
+    async fn content_quad_center(&self, backend_dom_node_id: i64) -> Result<Option<(f64, f64)>>;
+
     /// Evaluate a JavaScript expression returning JSON in either [`EvalWorld::Main`] or [`EvalWorld::Isolated`].
     async fn eval_json(&self, expression: &str, world: EvalWorld) -> Result<Value>;
 
@@ -682,6 +805,13 @@ pub trait CdpPageOps: Send + Sync {
 
     /// Populate an `<input type="file">` matching `css_selector` with local file paths.
     async fn set_file_input_files(&self, css_selector: &str, files: &[PathBuf]) -> Result<()>;
+
+    /// Set the local files on a file input identified by its backend DOM node ID.
+    async fn set_file_input_files_by_backend_node(
+        &self,
+        backend_dom_node_id: i64,
+        files: &[PathBuf],
+    ) -> Result<()>;
 
     /// Capture a PNG screenshot of the current viewport.
     async fn screenshot_png(&self) -> Result<Vec<u8>>;
@@ -1051,6 +1181,7 @@ pub struct CdpPage {
     session_id: String,
     main_frame_id: RwLock<String>,
     isolated_context_id: RwLock<Option<i64>>,
+    dom_enabled: OnceCell<()>,
     capture_buffer: NetworkCaptureBuffer,
     capture_patterns: Arc<Mutex<CapturePatternState>>,
     capture_started: AtomicBool,
@@ -1208,6 +1339,7 @@ impl CdpPage {
             session_id,
             main_frame_id: RwLock::new(main_frame_id),
             isolated_context_id: RwLock::new(None),
+            dom_enabled: OnceCell::new(),
             capture_buffer: NetworkCaptureBuffer::new(),
             capture_patterns: Arc::new(Mutex::new(CapturePatternState::Unconfigured)),
             capture_started: AtomicBool::new(false),
@@ -1219,6 +1351,13 @@ impl CdpPage {
     /// Return the CDP target id.
     pub fn target_id(&self) -> &str {
         &self.target_id
+    }
+
+    async fn ensure_dom_enabled(&self) -> Result<()> {
+        self.dom_enabled
+            .get_or_try_init(|| async { self.send("DOM.enable", json!({})).await.map(|_| ()) })
+            .await
+            .copied()
     }
 
     /// Return the flattened CDP session id.
@@ -1320,6 +1459,41 @@ impl Drop for CdpPage {
 
 #[async_trait]
 impl CdpPageOps for CdpPage {
+    async fn ax_tree(&self) -> Result<Vec<AxNode>> {
+        let result = self.send("Accessibility.getFullAXTree", json!({})).await?;
+        Ok(parse_ax_tree_nodes(&result))
+    }
+
+    async fn content_quad_center(&self, backend_dom_node_id: i64) -> Result<Option<(f64, f64)>> {
+        self.ensure_dom_enabled().await?;
+        let node = json!({ "backendNodeId": backend_dom_node_id });
+        let _ = self.send("DOM.scrollIntoViewIfNeeded", node.clone()).await;
+        let result = self.send("DOM.getContentQuads", node).await?;
+        Ok(result["quads"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find_map(|quad| {
+                let coordinates = <[f64; 8]>::deserialize(quad).ok()?;
+                quad_center(&coordinates)
+            }))
+    }
+
+    async fn set_file_input_files_by_backend_node(
+        &self,
+        backend_dom_node_id: i64,
+        files: &[PathBuf],
+    ) -> Result<()> {
+        self.ensure_dom_enabled().await?;
+        let paths: Vec<_> = files.iter().map(|p| p.to_string_lossy()).collect();
+        self.send(
+            "DOM.setFileInputFiles",
+            json!({ "backendNodeId": backend_dom_node_id, "files": paths }),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn goto(&self, url: &str, wait: LoadWait, timeout: Duration) -> Result<String> {
         let mut events = self.conn.subscribe();
         self.invalidate_isolated_world().await;
@@ -2137,6 +2311,81 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn ax_tree_preserves_relationships_values_and_properties() {
+        let nodes = parse_ax_tree_nodes(&json!({ "nodes": [
+            { "nodeId": "root", "ignored": true, "childIds": ["input"] },
+            { "nodeId": "input", "parentId": "root", "role": { "value": "spinbutton" },
+              "name": { "value": "份数" }, "description": { "value": "选择数量" },
+              "value": { "value": 2 }, "backendDOMNodeId": 99,
+              "properties": [
+                  { "name": "disabled", "value": { "value": true } },
+                  { "name": "focused", "value": { "value": true } }
+              ] },
+            { "ignored": true }
+        ] }));
+        assert_eq!(nodes.len(), 2);
+        assert!(nodes[0].ignored);
+        assert_eq!(nodes[0].parent_id, None);
+        assert_eq!(nodes[0].backend_dom_node_id, None);
+        assert!(!nodes[0].focused);
+        assert_eq!(nodes[0].child_ids, ["input"]);
+        assert_eq!(
+            nodes[1],
+            AxNode {
+                node_id: "input".into(),
+                parent_id: Some("root".into()),
+                role: "spinbutton".into(),
+                name: "份数".into(),
+                description: "选择数量".into(),
+                value: "2".into(),
+                disabled: true,
+                focused: true,
+                ignored: false,
+                backend_dom_node_id: Some(99),
+                child_ids: vec![],
+            }
+        );
+        assert_eq!(parse_ax_tree_nodes(&json!({})), []);
+    }
+
+    #[test]
+    fn quad_center_uses_all_vertices_and_rejects_unusable_quads() {
+        assert_eq!(
+            quad_center(&[0., 0., 8., 0., 6., 4., 2., 8.]),
+            Some((4., 3.))
+        );
+        assert_eq!(quad_center(&[0., 0., 1., 0., 1., 6., 0., 6.]), None);
+        assert_eq!(quad_center(&[0., 0., 3., 0., 3., 1., 0., 1.]), None);
+        assert_eq!(quad_center(&[0., 0., 2., 2., 4., 4., 6., 6.]), None);
+        assert_eq!(quad_center(&[0., 0., 8., 0., f64::NAN, 4., 0., 4.]), None);
+        assert_eq!(quad_center(&[0.; 6]), None);
+    }
+
+    #[test]
+    fn form_and_head_requests_have_the_expected_wire_format() {
+        let head = FetchRequest::head("https://example.org/form");
+        assert_eq!(head.method, "HEAD");
+        assert_eq!(head.body_base64, None);
+        assert_eq!(head.response_kind, FetchResponseKind::Text);
+        let pairs = [("a b".into(), "你&+".into()), ("a b".into(), String::new())];
+        let form = FetchRequest::post_form("https://example.org/form", &pairs);
+        assert_eq!(form.method, "POST");
+        assert_eq!(form.response_kind, FetchResponseKind::Text);
+        assert_eq!(
+            form.headers["content-type"],
+            "application/x-www-form-urlencoded; charset=UTF-8"
+        );
+        assert_eq!(form.headers["accept"], "application/json, text/plain, */*");
+        assert_eq!(
+            BASE64.decode(form.body_base64.as_ref().unwrap()).unwrap(),
+            b"a+b=%E4%BD%A0%26%2B&a+b="
+        );
+        let form = form.with_header("Accept", "text/plain");
+        assert_eq!(form.headers.len(), 2);
+        assert_eq!(form.headers["accept"], "text/plain");
+    }
+
     /// Spawn a local mock CDP WebSocket server that records every received method and responds
     /// to standard Page/Target/Runtime/Network/Input/DOM/Fetch commands.
     async fn spawn_mock_cdp_server() -> (String, Arc<Mutex<Vec<String>>>) {
@@ -2287,6 +2536,24 @@ mod tests {
                     }),
                     "DOM.getDocument" => json!({ "root": { "nodeId": 1 } }),
                     "DOM.querySelector" => json!({ "nodeId": 9 }),
+                    "Accessibility.getFullAXTree" => json!({ "nodes": [
+                        { "nodeId": "ax-7", "role": { "value": "button" }, "backendDOMNodeId": 7 }
+                    ] }),
+                    "DOM.scrollIntoViewIfNeeded" => {
+                        assert_eq!(req["params"], json!({ "backendNodeId": 7 }));
+                        json!({})
+                    }
+                    "DOM.getContentQuads" => {
+                        assert_eq!(req["params"], json!({ "backendNodeId": 7 }));
+                        json!({ "quads": [[null], [0,0,0,0,0,0,0,0], [0,0,10,0,10,4,0,4]] })
+                    }
+                    "DOM.setFileInputFiles" if req["params"].get("backendNodeId").is_some() => {
+                        assert_eq!(
+                            req["params"],
+                            json!({ "backendNodeId": 7, "files": ["one.txt", "two.txt"] })
+                        );
+                        json!({})
+                    }
                     "Fetch.enable" => {
                         let reply = json!({ "id": id, "result": {} });
                         sink.send(Message::text(reply.to_string())).await.unwrap();
@@ -2400,6 +2667,13 @@ mod tests {
             .await
             .expect("set_file_input_files");
 
+        let nodes = page.ax_tree().await.expect("read AX tree");
+        assert_eq!(nodes[0].backend_dom_node_id, Some(7));
+        assert_eq!(page.content_quad_center(7).await.unwrap(), Some((5., 2.)));
+        page.set_file_input_files_by_backend_node(7, &["one.txt".into(), "two.txt".into()])
+            .await
+            .unwrap();
+
         // Network capture & getResponseBody verification.
         let buffer = page
             .enable_network_capture(vec!["/v1/message/get_message_by_init".to_owned()])
@@ -2430,6 +2704,7 @@ mod tests {
 
         // Final stealth audit: Runtime.enable and Console.enable were NEVER sent on the wire.
         let methods = recorded.lock().expect("recorded methods").clone();
+        assert_eq!(methods.iter().filter(|m| *m == "DOM.enable").count(), 1);
         assert!(
             !methods
                 .iter()

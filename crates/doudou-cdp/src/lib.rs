@@ -7,10 +7,10 @@ pub mod fake;
 pub mod session;
 
 pub use cdp::{
-    CapturedNetworkExchange, CdpBrowser, CdpConnection, CdpEvent, CdpPage, CdpPageOps, Cookie,
-    DEFAULT_COMMAND_TIMEOUT, EvalWorld, FORBIDDEN_CDP_METHODS, FetchRequest, FetchResponse,
+    AxNode, CapturedNetworkExchange, CdpBrowser, CdpConnection, CdpEvent, CdpPage, CdpPageOps,
+    Cookie, DEFAULT_COMMAND_TIMEOUT, EvalWorld, FORBIDDEN_CDP_METHODS, FetchRequest, FetchResponse,
     FetchResponseKind, ISOLATED_WORLD_NAME, KeyEventSpec, KeyModifiers, LoadWait, MediaBlockMode,
-    MouseButton, NetworkCaptureBuffer, ScreenshotClip,
+    MouseButton, NetworkCaptureBuffer, ScreenshotClip, parse_ax_tree_nodes, quad_center,
 };
 pub use chrome::{
     BrowserBrand, CHROME_BIN_ENV, ChromeBinary, ChromeLaunchOptions, ChromeProcess, DEFAULT_LANG,
@@ -20,7 +20,8 @@ pub use chrome::{
     parse_version_string, poll_json_version, probe_chrome_version,
 };
 pub use fake::{
-    FakeBrowserSession, FakeCdpPage, RecordedClick, RecordedEval, RecordedFileUpload, RecordedWheel,
+    FakeBrowserSession, FakeCdpPage, RecordedClick, RecordedEval, RecordedFileUpload,
+    RecordedNodeFileUpload, RecordedWheel,
 };
 pub use session::{
     AuthPolicy, ChromeSession, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN, IM_INIT_PATH_MARKER,

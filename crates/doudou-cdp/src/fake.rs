@@ -476,6 +476,29 @@ impl CdpPageOps for FakeCdpPage {
         Ok(filtered)
     }
 
+    async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        let mut guard = self.state.lock().expect("fake page lock poisoned");
+        for incoming in cookies {
+            guard.cookies.retain(|existing| {
+                !(existing.name == incoming.name
+                    && existing.domain.eq_ignore_ascii_case(&incoming.domain)
+                    && existing.path == incoming.path)
+            });
+            guard.cookies.push(incoming.clone());
+        }
+        Ok(())
+    }
+
+    async fn delete_cookie(&self, name: &str, domain: &str, path: &str) -> Result<()> {
+        let mut guard = self.state.lock().expect("fake page lock poisoned");
+        guard.cookies.retain(|existing| {
+            !(existing.name == name
+                && existing.domain.eq_ignore_ascii_case(domain)
+                && existing.path == path)
+        });
+        Ok(())
+    }
+
     async fn click_xy(&self, x: f64, y: f64, button: MouseButton, click_count: u32) -> Result<()> {
         self.state
             .lock()

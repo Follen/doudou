@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use doudou_cdp::{
-    AuthPolicy, AxNode, CdpBrowser, CdpPageOps, ChromeLaunchOptions, ChromeSession, EvalWorld,
-    LaunchMode, PreserveUrl, SessionMode, discover_all_chromes, discover_chrome,
+    AuthPolicy, AxNode, CHROME_FLAGS_ENV, CdpBrowser, CdpPageOps, ChromeLaunchOptions,
+    ChromeSession, EvalWorld, LaunchMode, PreserveUrl, SessionMode, discover_all_chromes,
+    discover_chrome, is_linux_container, is_running_as_root, parse_chrome_flags,
 };
 use doudou_core::{
     DoudouError, Result, absolutize_path, atomic_write_bytes, atomic_write_json, is_dir_writable,
@@ -31,6 +32,8 @@ pub struct DoctorOptions {
     pub launch_probe: bool,
     /// Optional explicit Chrome executable override for discovery and launch probing.
     pub chrome_binary: Option<PathBuf>,
+    /// Additional Chrome launch flags forwarded to the launch probe (e.g. `--no-sandbox`).
+    pub chrome_flags: Vec<String>,
 }
 
 impl DoctorOptions {
@@ -52,13 +55,21 @@ impl DoctorOptions {
         self.chrome_binary = Some(binary);
         self
     }
+
+    /// Append extra Chrome launch flags used during probing.
+    #[must_use]
+    pub fn with_chrome_flags(mut self, flags: impl IntoIterator<Item = String>) -> Self {
+        self.chrome_flags.extend(flags);
+        self
+    }
 }
 
-async fn run_launch_probe(chrome_binary: Option<&Path>) -> Value {
+async fn run_launch_probe(chrome_binary: Option<&Path>, chrome_flags: &[String]) -> Value {
     let temp_root =
         std::env::temp_dir().join(format!("doudou-launch-probe-{}", random_id("probe")));
     let mut opts = ChromeLaunchOptions::new(temp_root.clone(), LaunchMode::Headless)
-        .with_startup_timeout(Duration::from_secs(20));
+        .with_startup_timeout(Duration::from_secs(20))
+        .with_extra_args(chrome_flags.iter().cloned());
     if let Some(bin) = chrome_binary {
         opts = opts.with_binary(bin.to_path_buf());
     }
@@ -94,6 +105,7 @@ async fn run_launch_probe(chrome_binary: Option<&Path>) -> Value {
             "ok": false,
             "error_code": err.code,
             "message": err.message,
+            "details": err.details,
         }),
     }
 }
@@ -126,10 +138,31 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
     };
 
     let launch_probe = if options.launch_probe {
-        Some(run_launch_probe(options.chrome_binary.as_deref()).await)
+        Some(run_launch_probe(options.chrome_binary.as_deref(), &options.chrome_flags).await)
     } else {
         None
     };
+    let running_as_root = is_running_as_root();
+    let in_linux_container = is_linux_container();
+    let env_chrome_flags = std::env::var(CHROME_FLAGS_ENV)
+        .ok()
+        .map(|raw| parse_chrome_flags(&raw))
+        .unwrap_or_default();
+    let mut effective_extra_flags = Vec::new();
+    if running_as_root {
+        effective_extra_flags.push("--no-sandbox".to_owned());
+    }
+    if running_as_root || in_linux_container {
+        effective_extra_flags.push("--disable-dev-shm-usage".to_owned());
+    }
+    for flag in env_chrome_flags
+        .into_iter()
+        .chain(options.chrome_flags.iter().cloned())
+    {
+        if !effective_extra_flags.contains(&flag) {
+            effective_extra_flags.push(flag);
+        }
+    }
     let launch_verified = launch_probe
         .as_ref()
         .and_then(|p| p.get("ok"))
@@ -146,6 +179,9 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
                 "brand": bin.brand,
                 "version": bin.version,
                 "source": bin.source,
+                "running_as_root": running_as_root,
+                "in_linux_container": in_linux_container,
+                "extra_flags": effective_extra_flags,
             }),
         ),
         Err(err) => (

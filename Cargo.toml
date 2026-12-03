@@ -26,6 +26,7 @@ dirs = "6"
 futures-util = "0.3"
 hex = "0.4"
 md-5 = "0.10"
+qrcode = { version = "0.15", default-features = false }
 rand = "0.9"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

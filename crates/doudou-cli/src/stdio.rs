@@ -15,7 +15,7 @@ use crate::args::{
     BrokerCommand, ChatCommand, Cli, CliMetaCommand, Commands, ProfileCommand, SessionAuthCommand,
     SessionCommand, VideoCommand,
 };
-use crate::dispatch::{command_name, dispatch_with_roots};
+use crate::dispatch::{command_name, dispatch_with_options};
 use crate::introspect::{build_schema, search_cli};
 
 /// Single NDJSON request line consumed by `doudou stdio`.
@@ -179,7 +179,14 @@ pub async fn execute_stdio_request(
     let home = doudou_home(home_override);
     let data_root = resolve_data_root(data_root_override, &home);
 
-    match dispatch_with_roots(&parsed.command, &home, &data_root).await {
+    match dispatch_with_options(
+        &parsed.command,
+        &home,
+        &data_root,
+        parsed.chrome_flags.as_deref(),
+    )
+    .await
+    {
         Ok(result) => {
             let failed = result.get("status").and_then(Value::as_str) == Some("failed");
             json!({

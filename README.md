@@ -12,7 +12,8 @@ Doudou is a Rust CLI and self-describing Agent Skill for Douyin. It drives your 
 
 ### Requirements & Installation
 
-- Local Chrome, Chromium, or Edge installed on the machine (auto-discovered, or override via `DOUDOU_CHROME_BIN`)
+- Local Chrome, Chromium, or Edge installed on the machine (auto-discovered, or override via `DOUDOU_CHROME_BIN`; extra Chrome flags can be passed via `--chrome-flags` or `DOUDOU_CHROME_FLAGS`, and running as `root` on Linux automatically appends `--no-sandbox` and `--disable-dev-shm-usage`).
+- **Headless / Linux containers & SSH**: transfer an authenticated desktop session into a container via `doudou session auth export --profile work --output auth.json` and `doudou session auth import --profile default --input auth.json` (or `--stdin`), or run protocol-first headless QR login (`doudou session login --profile work --headless --terminal-qr`, which encodes `qrcode_index_url` directly in Rust). If a slider/passkey challenge requires headed takeover (`doudou session login`) on a Linux server without a display server, start a virtual X display first (e.g. `Xvfb :0 -screen 0 1280x900x24 -ac & export DISPLAY=:0`).
 - **Via npm (recommended, Node.js `>= 18.18`)** — automatically installs the Agent Skill into `~/.agents/skills/doudou/` and downloads the SHA-256 verified native Rust binary for Windows x64, Linux x64 (glibc `>= 2.35`, e.g. Ubuntu 22.04+), macOS arm64, or macOS x64 from GitHub Releases (zero runtime dependencies, no Python or Camoufox):
 
 ```bash
@@ -113,7 +114,8 @@ Doudou 是基于 Rust + 原生 Chrome CDP 的抖音 CLI 与自解释 Agent Skill
 
 ### 环境要求与安装
 
-- 本机已安装 Chrome、Chromium 或 Edge（自动探测，也可用 `DOUDOU_CHROME_BIN` 指定）
+- 本机已安装 Chrome、Chromium 或 Edge（自动探测，也可用 `DOUDOU_CHROME_BIN` 指定；可通过 `--chrome-flags` 或 `DOUDOU_CHROME_FLAGS` 注入额外启动参数，Linux 下以 `root` 运行会自动追加 `--no-sandbox` 与 `--disable-dev-shm-usage`）。
+- **无头 / Linux 容器与 SSH 环境**：推荐在本地桌面登录后用 `doudou session auth export --profile work --output auth.json` 导出凭证，再通过 `doudou session auth import --profile default --input auth.json`（或 `--stdin`）导入容器；也可直接运行无头扫码（`doudou session login --profile work --headless --terminal-qr`，直接用协议返回的 `qrcode_index_url` 在 Rust 本地生成终端码与 PNG）。若遇到滑块/Passkey 需在无桌面 Linux 服务器上有头接管，请先启动虚拟显示服务（如 `Xvfb :0 -screen 0 1280x900x24 -ac & export DISPLAY=:0`）。
 - **通过 npm 安装（推荐，需 Node.js `>= 18.18`）**——自动将精简 Agent Skill 安装到 `~/.agents/skills/doudou/`，并从 GitHub Releases 下载经 SHA-256 校验的原生 Rust 二进制（支持 Windows x64 / Linux x64（glibc `>= 2.35`，如 Ubuntu 22.04+）/ macOS arm64 / macOS x64，零 npm 依赖，无需 Python 或 Camoufox）：
 
 ```bash

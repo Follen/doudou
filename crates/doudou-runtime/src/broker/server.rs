@@ -118,6 +118,8 @@ pub struct BrokerServerConfig {
     pub fake_browser: bool,
     /// Optional explicit Chrome executable override.
     pub chrome_binary: Option<PathBuf>,
+    /// Additional Chrome launch flags forwarded to [`SessionConfig::chrome_flags`].
+    pub chrome_flags: Vec<String>,
     /// Maximum time to wait during interactive takeover recovery on reads.
     pub takeover_timeout: Duration,
 }
@@ -132,6 +134,7 @@ impl BrokerServerConfig {
             idle_timeout: Duration::from_secs(1200),
             fake_browser: false,
             chrome_binary: None,
+            chrome_flags: Vec::new(),
             takeover_timeout: Duration::from_secs(600),
         }
     }
@@ -154,6 +157,13 @@ impl BrokerServerConfig {
     #[must_use]
     pub fn with_chrome_binary(mut self, binary: PathBuf) -> Self {
         self.chrome_binary = Some(binary);
+        self
+    }
+
+    /// Append extra Chrome launch flags (e.g. `--no-sandbox`).
+    #[must_use]
+    pub fn with_chrome_flags(mut self, flags: impl IntoIterator<Item = String>) -> Self {
+        self.chrome_flags.extend(flags);
         self
     }
 
@@ -225,6 +235,9 @@ impl BrokerState {
     }
 
     async fn refresh_descriptor(&self) {
+        if self.is_stopped() {
+            return;
+        }
         let Ok(Some(mut desc)) = read_json(&self.paths.broker_descriptor, true) else {
             return;
         };
@@ -232,10 +245,12 @@ impl BrokerState {
         if desc.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
             return;
         }
-        let status = {
+        let status = tokio::time::timeout(Duration::from_secs(2), async {
             let guard = self.session.lock().await;
             guard.status().await
-        };
+        })
+        .await
+        .ok();
         let last_activity = self
             .last_completed_at
             .lock()
@@ -243,14 +258,16 @@ impl BrokerState {
             .clone();
         if let Some(obj) = desc.as_object_mut() {
             obj.insert("last_activity_at".to_owned(), json!(last_activity));
-            obj.insert("mode".to_owned(), json!(session_mode_label(status.mode)));
-            obj.insert(
-                "takeover".to_owned(),
-                json!({
-                    "active": status.takeover.active,
-                    "verification_kind": status.takeover.verification_kind,
-                }),
-            );
+            if let Some(status) = status {
+                obj.insert("mode".to_owned(), json!(session_mode_label(status.mode)));
+                obj.insert(
+                    "takeover".to_owned(),
+                    json!({
+                        "active": status.takeover.active,
+                        "verification_kind": status.takeover.verification_kind,
+                    }),
+                );
+            }
             let _ = atomic_write_json(&self.paths.broker_descriptor, &desc, Some(0o600));
         }
     }
@@ -333,7 +350,7 @@ impl BrokerState {
 
         self.queue_count.fetch_add(1, Ordering::SeqCst);
         let queue_guard = QueueDecrementGuard(&self.queue_count);
-        let Ok(_cmd_guard) = tokio::time::timeout(
+        let Ok(cmd_guard) = tokio::time::timeout(
             Duration::from_secs_f64(command_timeout),
             self.command_lock.lock(),
         )
@@ -472,6 +489,7 @@ impl BrokerState {
                 .lock()
                 .expect("last_completed_at lock poisoned") = utc_now();
         }
+        drop(cmd_guard);
         self.refresh_descriptor().await;
         response
     }
@@ -878,7 +896,9 @@ impl BrokerServer {
         let session = if config.fake_browser {
             doudou_cdp::FakeBrowserSession::authenticated(paths).into_chrome_session()
         } else {
-            let mut sc = SessionConfig::new(paths).with_mode(SessionMode::Headless);
+            let mut sc = SessionConfig::new(paths)
+                .with_mode(SessionMode::Headless)
+                .with_chrome_flags(config.chrome_flags.iter().cloned());
             if let Some(bin) = &config.chrome_binary {
                 sc = sc.with_chrome_binary(bin.clone());
             }

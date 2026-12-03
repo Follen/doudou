@@ -36,6 +36,17 @@ pub struct Cli {
     )]
     pub data_root: Option<PathBuf>,
 
+    /// Additional Chrome launch flags (e.g. `--no-sandbox --disable-gpu`); also read from `DOUDOU_CHROME_FLAGS`.
+    #[arg(
+        long = "chrome-flags",
+        global = true,
+        allow_hyphen_values = true,
+        value_name = "FLAGS",
+        help = "Extra Chrome launch flags (or set DOUDOU_CHROME_FLAGS); root auto-adds --no-sandbox",
+        long_help = "Whitespace-separated extra CLI flags forwarded when launching Chrome (also read from DOUDOU_CHROME_FLAGS). Running as root on Unix automatically appends --no-sandbox and --disable-dev-shm-usage. --enable-automation is always rejected."
+    )]
+    pub chrome_flags: Option<String>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
@@ -421,6 +432,42 @@ pub enum SessionAuthCommand {
         /// Disable automatic QR code refresh when the QR expires during wait.
         #[arg(long = "no-auto-refresh")]
         no_auto_refresh: bool,
+    },
+
+    /// Export authenticated Douyin session cookies (`doudou.auth-bundle.v1`) for transfer to a headless server or container.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou session auth export --profile work --output ./douyin-auth.json\n  doudou session auth export --profile work --stdout | ssh server doudou session auth import --profile default --stdin"
+    )]
+    Export {
+        /// Profile name.
+        #[arg(long, value_name = "NAME")]
+        profile: String,
+
+        /// Write the `doudou.auth-bundle.v1` JSON file with `0600` permissions (stdout emits metadata only, never secrets).
+        #[arg(long, value_name = "PATH", conflicts_with = "stdout")]
+        output: Option<PathBuf>,
+
+        /// Include the raw `doudou.auth-bundle.v1` JSON inside the result payload for piping directly into `session auth import --stdin`.
+        #[arg(long)]
+        stdout: bool,
+    },
+
+    /// Import a Douyin auth cookie bundle (`doudou.auth-bundle.v1` or cookie-editor JSON) into a profile and verify the live session.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou session auth import --profile default --input ./douyin-auth.json\n  cat douyin-auth.json | doudou session auth import --profile default --stdin"
+    )]
+    Import {
+        /// Profile name.
+        #[arg(long, value_name = "NAME")]
+        profile: String,
+
+        /// Path to a `doudou.auth-bundle.v1` or browser cookie JSON file.
+        #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+        input: Option<PathBuf>,
+
+        /// Read the cookie bundle JSON from standard input instead of a file path.
+        #[arg(long)]
+        stdin: bool,
     },
 }
 

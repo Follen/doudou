@@ -16,6 +16,32 @@ use crate::cdp::{
 };
 use crate::chrome::{ChromeLaunchOptions, DEFAULT_STARTUP_TIMEOUT, LaunchMode};
 
+/// Douyin origins inspected when exporting or clearing authenticated cookies.
+pub const DOUYIN_COOKIE_URLS: &[&str] = &[
+    "https://www.douyin.com/",
+    "https://imapi.douyin.com/",
+    "https://sso.douyin.com/",
+    "https://douyin.com/",
+];
+
+/// Return `true` when `domain` is strictly `douyin.com` or a subdomain of `.douyin.com`.
+pub fn is_allowed_douyin_cookie_domain(domain: &str) -> bool {
+    let normalized = domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    normalized == "douyin.com" || normalized.ends_with(".douyin.com")
+}
+
+/// Return `true` when `cookies` contain at least one non-empty Douyin auth session cookie.
+pub fn contains_douyin_auth_cookie(cookies: &[crate::cdp::Cookie]) -> bool {
+    cookies.iter().any(|c| {
+        !c.value.is_empty()
+            && is_allowed_douyin_cookie_domain(&c.domain)
+            && matches!(
+                c.name.as_str(),
+                "sessionid" | "sessionid_ss" | "sid_tt" | "uid_tt"
+            )
+    })
+}
+
 /// Douyin web home origin.
 pub const DOUYIN_WEB_ORIGIN: &str = "https://www.douyin.com";
 
@@ -195,6 +221,8 @@ pub struct SessionConfig {
     pub initial_mode: SessionMode,
     /// Optional explicit Chrome binary override.
     pub chrome_binary: Option<PathBuf>,
+    /// Additional Chrome CLI flags forwarded into [`ChromeLaunchOptions::extra_args`].
+    pub chrome_flags: Vec<String>,
     /// Media/asset blocking policy applied on page startup.
     pub media_block: Option<MediaBlockMode>,
     /// Substring patterns for automatic network response capture.
@@ -210,6 +238,7 @@ impl SessionConfig {
             paths,
             initial_mode: SessionMode::Headless,
             chrome_binary: None,
+            chrome_flags: Vec::new(),
             media_block: Some(MediaBlockMode::MediaOnly),
             capture_url_patterns: vec![
                 IM_INIT_PATH_MARKER.to_owned(),
@@ -232,6 +261,13 @@ impl SessionConfig {
     #[must_use]
     pub fn with_chrome_binary(mut self, binary: PathBuf) -> Self {
         self.chrome_binary = Some(binary);
+        self
+    }
+
+    /// Append extra Chrome launch flags (e.g. `--no-sandbox`).
+    #[must_use]
+    pub fn with_chrome_flags(mut self, flags: impl IntoIterator<Item = String>) -> Self {
+        self.chrome_flags.extend(flags);
         self
     }
 
@@ -353,7 +389,23 @@ impl ChromeSession {
     }
 
     /// Return the live page handle, launching Chrome and attaching a stealth page if needed.
+    ///
+    /// Automatically detects dead Chrome processes or closed CDP `WebSockets` and relaunches
+    /// cleanly instead of returning a wedged page handle.
     pub async fn ensure_page(&mut self) -> Result<Arc<dyn CdpPageOps>> {
+        if !self.fake_backend {
+            let browser_dead = self.browser.as_mut().is_some_and(|browser| {
+                browser.connection().is_closed() || !browser.process_mut().is_running()
+            });
+            if browser_dead {
+                debug!(
+                    profile = %self.config.paths.profile_id,
+                    "detected dead Chrome/CDP handle; resetting browser session"
+                );
+                let _ = self.close_browser_only().await;
+            }
+        }
+
         if let Some(page) = &self.page {
             return Ok(Arc::clone(page));
         }
@@ -369,7 +421,8 @@ impl ChromeSession {
             self.config.paths.browser_data.clone(),
             self.mode.to_launch_mode(),
         )
-        .with_startup_timeout(self.config.startup_timeout);
+        .with_startup_timeout(self.config.startup_timeout)
+        .with_extra_args(self.config.chrome_flags.iter().cloned());
         if let Some(bin) = &self.config.chrome_binary {
             options = options.with_binary(bin.clone());
         }
@@ -499,6 +552,15 @@ impl ChromeSession {
         detect_verification_on_page(page.as_ref()).await
     }
 
+    /// Return `true` when Douyin's `.second-verify-mask` secondary verification overlay is visible.
+    pub async fn has_secondary_verify_mask(&mut self) -> Result<bool> {
+        let page = self.ensure_page().await?;
+        let val = page
+            .eval_json(SECONDARY_VERIFY_MASK_JS, EvalWorld::Isolated)
+            .await?;
+        Ok(val.as_bool().unwrap_or(false))
+    }
+
     /// Classify the current page's login state using cookies, IM capture, chat DOM, and modal checks.
     pub async fn classify_login(&mut self) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
@@ -623,11 +685,9 @@ impl ChromeSession {
 
         let deadline = Instant::now() + timeout;
         let mut last_classification = initial;
-        let mut observed_challenge = last_classification.verification_visible;
         let mut last_chat_nav: Option<Instant> = None;
         while Instant::now() < deadline {
             let classification = self.classify_login().await?;
-            observed_challenge |= classification.verification_visible;
             if classification.valid {
                 self.takeover = TakeoverState::default();
                 let restore_mode = if previous_mode == SessionMode::Fake {
@@ -640,18 +700,24 @@ impl ChromeSession {
                     .await;
                 return Ok(classification);
             }
+            // Only redirect back to `/chat` AFTER authenticated cookies are set.
+            // Never reload `/chat` while unauthenticated, because scanning a QR code briefly
+            // hides the QR `<img>` ("扫描成功，请在手机上确认") before cookies arrive and a
+            // premature reload would invalidate the active QR session.
             if !self.fake_backend && !classification.verification_visible {
-                let current_url = match &self.page {
-                    Some(page) => page.current_url().await.unwrap_or_default(),
-                    None => String::new(),
-                };
-                let on_chat = current_url.starts_with("https://www.douyin.com/chat");
                 let has_auth_cookie = self.has_douyin_auth_cookie().await;
-                let can_navigate =
-                    last_chat_nav.is_none_or(|prev| prev.elapsed() >= Duration::from_secs(8));
-                if !on_chat && (observed_challenge || has_auth_cookie) && can_navigate {
-                    last_chat_nav = Some(Instant::now());
-                    let _ = self.navigate_douyin("/chat").await;
+                if has_auth_cookie {
+                    let current_url = match &self.page {
+                        Some(page) => page.current_url().await.unwrap_or_default(),
+                        None => String::new(),
+                    };
+                    let on_chat = current_url.starts_with("https://www.douyin.com/chat");
+                    let can_navigate =
+                        last_chat_nav.is_none_or(|prev| prev.elapsed() >= Duration::from_secs(8));
+                    if !on_chat && can_navigate {
+                        last_chat_nav = Some(Instant::now());
+                        let _ = self.navigate_douyin("/chat").await;
+                    }
                 }
             }
             last_classification = classification;
@@ -962,10 +1028,16 @@ impl ChromeSession {
         })
     }
 
-    /// Collect current session telemetry.
+    /// Collect current session telemetry with a bounded URL probe so hung pages cannot stall status.
     pub async fn status(&self) -> SessionStatus {
         let (page_url, blocked_media_requests) = match &self.page {
-            Some(page) => (page.current_url().await.ok(), page.blocked_media_requests()),
+            Some(page) => {
+                let url = tokio::time::timeout(Duration::from_secs(2), page.current_url())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                (url, page.blocked_media_requests())
+            }
             None => (None, 0),
         };
         SessionStatus {
@@ -1003,19 +1075,49 @@ impl ChromeSession {
         let Some(page) = &self.page else {
             return false;
         };
-        let Ok(cookies) = page
-            .cookies(&["https://www.douyin.com/", "https://imapi.douyin.com/"])
-            .await
-        else {
+        let Ok(cookies) = page.cookies(DOUYIN_COOKIE_URLS).await else {
             return false;
         };
-        cookies.iter().any(|c| {
-            !c.value.is_empty()
-                && matches!(
-                    c.name.as_str(),
-                    "sessionid" | "sessionid_ss" | "sid_tt" | "uid_tt"
-                )
-        })
+        contains_douyin_auth_cookie(&cookies)
+    }
+
+    /// Export all non-empty cookies scoped strictly to `douyin.com` / `*.douyin.com`.
+    pub async fn export_douyin_cookies(&mut self) -> Result<Vec<crate::cdp::Cookie>> {
+        let page = self.ensure_page().await?;
+        let cookies = page.cookies(DOUYIN_COOKIE_URLS).await?;
+        Ok(cookies
+            .into_iter()
+            .filter(|c| {
+                !c.name.is_empty()
+                    && !c.value.is_empty()
+                    && is_allowed_douyin_cookie_domain(&c.domain)
+            })
+            .collect())
+    }
+
+    /// Replace Douyin cookies with a pre-validated Douyin cookie set and clear stale captures.
+    pub async fn import_douyin_cookies(&mut self, cookies: &[crate::cdp::Cookie]) -> Result<usize> {
+        for cookie in cookies {
+            if cookie.name.trim().is_empty()
+                || cookie.value.is_empty()
+                || !is_allowed_douyin_cookie_domain(&cookie.domain)
+            {
+                return Err(DoudouError::new(
+                    "AUTH_BUNDLE_INVALID",
+                    "Cookie bundle contains an empty or non-Douyin cookie.",
+                ));
+            }
+        }
+        let page = self.ensure_page().await?;
+        let existing = page.cookies(DOUYIN_COOKIE_URLS).await.unwrap_or_default();
+        for old in existing {
+            if is_allowed_douyin_cookie_domain(&old.domain) {
+                let _ = page.delete_cookie(&old.name, &old.domain, &old.path).await;
+            }
+        }
+        page.set_cookies(cookies).await?;
+        self.capture_buffer.clear();
+        Ok(cookies.len())
     }
 
     fn record_login_state(&self, login: &LoginClassification) {
@@ -1150,6 +1252,18 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
   }
   return null;
 })()"#;
+
+/// Isolated-world DOM probe checking whether Douyin's `.second-verify-mask` overlay is visible.
+const SECONDARY_VERIFY_MASK_JS: &str = r"(() => {
+  const isVisible = (el) => {
+    if (!el) return false;
+    const style = window.getComputedStyle(el);
+    if (!style || style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 1 && rect.height > 1;
+  };
+  return Array.from(document.querySelectorAll('.second-verify-mask')).some(isVisible);
+})()";
 
 const CHAT_LOADED_DETECT_JS: &str = r#"(() => {
   if (!window.location.href.startsWith('https://www.douyin.com/chat')) return false;

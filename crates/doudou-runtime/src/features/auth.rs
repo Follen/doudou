@@ -24,15 +24,18 @@ use doudou_cdp::{
     AxNode, CdpPageOps, ChromeSession, EvalWorld, KeyEventSpec, KeyModifiers, LoginClassification,
     MouseButton, NetworkCaptureBuffer, SessionMode, VerificationKind,
 };
-use doudou_core::{DoudouError, Result, atomic_write_bytes, profile_paths, sha256_bytes, utc_now};
+use doudou_core::{
+    DoudouError, Result, atomic_write_bytes, profile_paths, sha256_bytes, sha256_str, utc_now,
+};
+use qrcode::{Color, EcLevel, QrCode};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 const PASSPORT_CAPTURE_PATTERNS: &[&str] = &[
-    "/passport/web/get_qrcode/",
-    "/passport/web/check_qrconnect/",
-    "/passport/web/send_code/",
-    "/passport/web/sms_login/",
+    "/get_qrcode",
+    "/check_qrconnect",
+    "/send_code",
+    "/sms_login",
 ];
 
 /// Login controls observed in one accessibility snapshot. IDs refer to the current document.
@@ -227,6 +230,30 @@ impl<'a> AuthTree<'a> {
         }
         found_marker.then(|| best.map(|(_, scope)| scope).unwrap_or_default())
     }
+
+    /// When a non-secondary login dialog (`role="dialog"` / `"alertdialog"`) wraps the QR or
+    /// primary login controls, scope primary control & expiry detection to that dialog so
+    /// background Douyin feed prose (e.g. video titles mentioning "过期" or "超时") and homepage
+    /// "刷新" buttons cannot falsely trigger QR expiration or clicks.
+    fn primary_login_dialog_scope(&self) -> Option<Vec<usize>> {
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        for (i, node) in self.nodes.iter().enumerate() {
+            if node.ignored || !matches!(node.role.as_str(), "dialog" | "alertdialog") {
+                continue;
+            }
+            let scope = self.subtree(i);
+            let is_login_dialog = scope.iter().any(|&j| {
+                let n = &self.nodes[j];
+                qr_label(n)
+                    || (textbox(n) && mentions(n, &["手机号", "验证码"]))
+                    || matches!(self.label(j), "短信登录" | "验证码登录" | "扫码登录")
+            });
+            if is_login_dialog && best.as_ref().is_none_or(|(len, _)| scope.len() < *len) {
+                best = Some((scope.len(), scope));
+            }
+        }
+        best.map(|(_, scope)| scope)
+    }
 }
 
 const SEND_LABELS: &[&str] = &[
@@ -245,12 +272,21 @@ pub fn resolve_ax_auth_controls(nodes: &[AxNode]) -> AxAuthControls {
             .expect("SMS countdown pattern")
     });
     let tree = AuthTree::new(nodes);
-    let scope = tree.secondary_scope();
+    let secondary_scope = tree.secondary_scope();
     let mut controls = AxAuthControls {
-        secondary_verification: scope.is_some(),
+        secondary_verification: secondary_scope.is_some(),
         ..Default::default()
     };
-    let scope = scope.unwrap_or_else(|| (0..nodes.len()).filter(|&i| !nodes[i].ignored).collect());
+    let (scope, in_login_dialog) = if let Some(sec) = secondary_scope {
+        (sec, true)
+    } else if let Some(primary) = tree.primary_login_dialog_scope() {
+        (primary, true)
+    } else {
+        (
+            (0..nodes.len()).filter(|&i| !nodes[i].ignored).collect(),
+            false,
+        )
+    };
     let mut best_send = usize::MAX;
     let mut numeric_input = None;
     let mut refresh = None;
@@ -260,10 +296,22 @@ pub fn resolve_ax_auth_controls(nodes: &[AxNode]) -> AxAuthControls {
         let role = node.role.as_str();
         if !controls.secondary_verification {
             controls.has_qr_panel |= qr_label(node);
-            controls.qr_expired |= matches!(
+            let expired_hit = matches!(
                 role,
                 "StaticText" | "heading" | "button" | "generic" | "alert"
-            ) && mentions(node, &["失效", "过期", "超时"]);
+            ) && (mentions(
+                node,
+                &[
+                    "二维码已失效",
+                    "二维码已过期",
+                    "二维码失效",
+                    "二维码过期",
+                    "重新获取二维码",
+                    "重新加载二维码",
+                ],
+            ) || (in_login_dialog
+                && mentions(node, &["已失效", "已过期"])));
+            controls.qr_expired |= expired_hit;
         }
         if matches!(
             role,
@@ -326,7 +374,9 @@ pub fn resolve_ax_auth_controls(nodes: &[AxNode]) -> AxAuthControls {
             best_send = rank;
             controls.get_code_button = Some(id);
         }
-        if label.contains("刷新") || matches!(label, "重新获取二维码" | "重新加载二维码")
+        if label.contains("刷新二维码")
+            || matches!(label, "重新获取二维码" | "重新加载二维码" | "点击刷新")
+            || (in_login_dialog && label.contains("刷新"))
         {
             refresh.get_or_insert(id);
         }
@@ -341,26 +391,46 @@ pub fn resolve_ax_auth_controls(nodes: &[AxNode]) -> AxAuthControls {
 // Sample the finder pattern to recover the module grid from the actual QR image.
 // Passport supplies the PNG when captured; the DOM lookup is only the image fallback.
 const QR_IMAGE_JS: &str = r#"(async (passportImage) => {
-  let image;
+  let image = null;
   if (passportImage) {
-    image = new Image();
-    image.src = passportImage;
-    await image.decode();
-  } else {
-    image = [...document.querySelectorAll('img[src^="data:image/"],canvas')].find(el =>
+    try {
+      const img = new Image();
+      img.src = passportImage;
+      await img.decode();
+      image = img;
+    } catch (_) {
+      image = null;
+    }
+  }
+  if (!image) {
+    image = [...document.querySelectorAll('img[src^="data:image/"],img[src^="blob:"],img[src*="qr" i],canvas')].find(el =>
       el.checkVisibility() && (el.closest('[id*="qrcode" i],[class*="qrcode" i],[class*="qr-code" i]') ||
         /二维码|扫码|qrcode/i.test(el.getAttribute('alt') || '')));
   }
   if (!image) return {};
-  const qrDataUrl = image.src || image.toDataURL('image/png');
   const w = image.naturalWidth || image.width, h = image.naturalHeight || image.height;
-  const result = { qr_data_url: qrDataUrl };
+  let qrDataUrl = (typeof image.src === 'string' && image.src.startsWith('data:image/')) ? image.src : null;
+  if (!qrDataUrl && typeof image.toDataURL === 'function') {
+    try { qrDataUrl = image.toDataURL('image/png'); } catch (_) {}
+  }
+  const result = {};
+  if (qrDataUrl) result.qr_data_url = qrDataUrl;
   if (Math.min(w,h) < 21 || Math.max(w,h) > 2048) return result;
   const canvas = document.createElement('canvas');
   canvas.width = w; canvas.height = h;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = 'white'; ctx.fillRect(0,0,w,h); ctx.drawImage(image,0,0);
-  const pixels = ctx.getImageData(0,0,w,h).data;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return result;
+  ctx.fillStyle = 'white'; ctx.fillRect(0,0,w,h);
+  try {
+    ctx.drawImage(image,0,0);
+    if (!result.qr_data_url) {
+      result.qr_data_url = canvas.toDataURL('image/png');
+    }
+  } catch (_) {
+    return result;
+  }
+  let pixels;
+  try { pixels = ctx.getImageData(0,0,w,h).data; } catch (_) { return result; }
   const dark = (x,y) => {
     const p = (w*y+x)*4; return pixels[p]+pixels[p+1]+pixels[p+2] < 384;
   };
@@ -369,10 +439,21 @@ const QR_IMAGE_JS: &str = r#"(async (passportImage) => {
     left=Math.min(left,x); right=Math.max(right,x); top=Math.min(top,y); bottom=Math.max(bottom,y);
   }
   const width=right-left+1, height=bottom-top+1;
-  let run=0;
-  while (left+run<=right && dark(left+run,top)) run++;
-  const estimate=7*width/run, size=21+4*Math.round((estimate-21)/4);
-  if (run && size>=21 && size<=177 && Math.abs(size-estimate)<1.5 && Math.abs(width-height)<=width*.05) {
+  if (width < 21 || height < 21) return result;
+  // Scan the upper finder band so rounded/anti-aliased QR finder corners still report the full 7-module run.
+  let bestRun = 0;
+  const bandEnd = Math.min(bottom, top + Math.max(2, Math.floor(height / 30)));
+  for (let y = top; y <= bandEnd; y++) {
+    let sx = left;
+    while (sx <= Math.min(right, left + 2) && !dark(sx, y)) sx++;
+    if (sx <= right && dark(sx, y)) {
+      let run = 0;
+      while (sx + run <= right && dark(sx + run, y)) run++;
+      if (run > bestRun) bestRun = run;
+    }
+  }
+  const estimate=7*width/bestRun, size=21+4*Math.round((estimate-21)/4);
+  if (bestRun && size>=21 && size<=177 && Math.abs(size-estimate)<1.5 && Math.abs(width-height)<=width*.05) {
     result.qr_matrix=Array.from({length:size}, (_,r) => Array.from({length:size}, (_,c) =>
       dark(left+Math.floor((c+.5)*width/size),top+Math.floor((r+.5)*height/size)) ? '1':'0').join(''));
   }
@@ -421,24 +502,42 @@ impl Target {
     }
 }
 
-struct Panel {
+pub(crate) struct Panel {
     ax: AxAuthControls,
     document_has_content: bool,
     recording: Value,
 }
 
+enum KnownVerification {
+    Unchecked,
+    Checked(Option<VerificationKind>),
+}
+
 impl Panel {
     async fn read(guard: &mut ChromeSession) -> Result<Self> {
+        Self::read_with_kind(guard, KnownVerification::Unchecked).await
+    }
+
+    async fn read_with_kind(
+        guard: &mut ChromeSession,
+        known_kind: KnownVerification,
+    ) -> Result<Self> {
         let nodes = guard.ax_tree().await?;
         let mut ax = resolve_ax_auth_controls(&nodes);
-        if !nodes.is_empty()
-            && !ax.secondary_verification
-            && guard.detect_verification_kind().await? == Some(VerificationKind::SmsCode)
-        {
-            ax = AxAuthControls {
-                secondary_verification: true,
-                ..Default::default()
+        if !nodes.is_empty() && !ax.secondary_verification {
+            let kind = match known_kind {
+                KnownVerification::Checked(k) => k,
+                KnownVerification::Unchecked => guard.detect_verification_kind().await?,
             };
+            // Only promote to secondary_verification when `.second-verify-mask` is actually
+            // visible in the DOM. Douyin's primary login modal renders SMS inputs alongside the
+            // QR panel before the QR <img> finishes loading and must NOT wipe primary AX controls.
+            if kind == Some(VerificationKind::SmsCode) && guard.has_secondary_verify_mask().await? {
+                ax = AxAuthControls {
+                    secondary_verification: true,
+                    ..Default::default()
+                };
+            }
         }
         let recording = if nodes.is_empty() && guard.mode() == SessionMode::Fake {
             qr_image(guard.ensure_page().await?.as_ref(), None).await
@@ -494,14 +593,15 @@ impl Panel {
     fn has_current_qr(
         &self,
         kind: Option<VerificationKind>,
-        url: &str,
+        on_douyin_page: bool,
         telemetry: &PassportTelemetry,
     ) -> bool {
         self.qr_visible()
             || kind == Some(VerificationKind::QrLogin)
-            || (self.document_has_content
-                && on_douyin(url)
-                && (telemetry.qrcode_png.is_some() || telemetry.qr_status.is_some()))
+            || (on_douyin_page
+                && (telemetry.qrcode_index_url.is_some()
+                    || (self.document_has_content
+                        && (telemetry.qrcode_png.is_some() || telemetry.qr_status.is_some()))))
     }
 
     fn verification_kind(&self, kind: Option<VerificationKind>) -> Option<&'static str> {
@@ -514,13 +614,11 @@ impl Panel {
 
     fn sms_active(&self, kind: Option<VerificationKind>) -> bool {
         self.ax.secondary_verification
-            || matches!(
-                kind,
-                Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
-            )
-            || (self.ax.code_input.is_some()
-                && !self.qr_visible()
-                && kind != Some(VerificationKind::QrLogin))
+            || (!self.qr_visible()
+                && (matches!(
+                    kind,
+                    Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
+                ) || (self.ax.code_input.is_some() && kind != Some(VerificationKind::QrLogin))))
     }
 }
 
@@ -637,11 +735,204 @@ pub fn render_qr_terminal(matrix: &[String]) -> Option<TerminalQr> {
     })
 }
 
+/// Encode `data` into a square binary QR module matrix (`'1'` = dark, `'0'` = light).
+pub fn encode_qr_matrix(data: &str) -> Option<Vec<String>> {
+    if data.is_empty() {
+        return None;
+    }
+    let code = QrCode::with_error_correction_level(data.as_bytes(), EcLevel::L).ok()?;
+    let size = code.width();
+    if !(21..=177).contains(&size) {
+        return None;
+    }
+    let colors = code.to_colors();
+    if colors.len() != size * size {
+        return None;
+    }
+    let rows: Vec<String> = colors
+        .chunks_exact(size)
+        .map(|chunk| {
+            chunk
+                .iter()
+                .map(|c| match c {
+                    Color::Dark => '1',
+                    Color::Light => '0',
+                })
+                .collect()
+        })
+        .collect();
+    (rows.len() == size).then_some(rows)
+}
+
+fn crc32_ieee(chunk_type: [u8; 4], data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &byte in chunk_type.iter().chain(data) {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD_ADLER: u32 = 65_521;
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &byte in data {
+        s1 = (s1 + u32::from(byte)) % MOD_ADLER;
+        s2 = (s2 + s1) % MOD_ADLER;
+    }
+    (s2 << 16) | s1
+}
+
+fn zlib_stored(raw: &[u8]) -> Vec<u8> {
+    const MAX_STORED_BLOCK: usize = 65_535;
+    let num_blocks = raw.len().div_ceil(MAX_STORED_BLOCK).max(1);
+    let mut out = Vec::with_capacity(2 + raw.len() + num_blocks * 5 + 4);
+    // Zlib header: CM=8 (DEFLATE), CINFO=7 (32K window), FCHECK=1 ((0x7801 % 31) == 0).
+    out.extend_from_slice(&[0x78, 0x01]);
+    if raw.is_empty() {
+        out.push(0x01);
+        out.extend_from_slice(&0_u16.to_le_bytes());
+        out.extend_from_slice(&0xFFFF_u16.to_le_bytes());
+    } else {
+        let mut chunks = raw.chunks(MAX_STORED_BLOCK).peekable();
+        while let Some(chunk) = chunks.next() {
+            let bfinal = u8::from(chunks.peek().is_none());
+            let len = chunk.len() as u16;
+            let nlen = !len;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&nlen.to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    out.extend_from_slice(&adler32(raw).to_be_bytes());
+    out
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(&chunk_type);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32_ieee(chunk_type, data).to_be_bytes());
+}
+
+/// Encode a square `"0"`/`"1"` QR module matrix into an 8-bit grayscale PNG with a 4-module white quiet zone.
+pub fn encode_qr_png(matrix: &[String], module_px: usize) -> Option<Vec<u8>> {
+    const QUIET_MODULES: usize = 4;
+    const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+
+    let size = matrix.len();
+    if !(21..=177).contains(&size) {
+        return None;
+    }
+    let mut grid = Vec::with_capacity(size);
+    for row in matrix {
+        if row.len() != size {
+            return None;
+        }
+        let mut bits = Vec::with_capacity(size);
+        for byte in row.bytes() {
+            match byte {
+                b'1' => bits.push(true),
+                b'0' => bits.push(false),
+                _ => return None,
+            }
+        }
+        grid.push(bits);
+    }
+
+    let scale = module_px.clamp(2, 16);
+    let total_modules = size + QUIET_MODULES * 2;
+    let dim = total_modules * scale;
+    let scanline_len = 1 + dim;
+    let mut raw = Vec::with_capacity(dim * scanline_len);
+
+    let mut white_scanline = vec![0xFF_u8; scanline_len];
+    white_scanline[0] = 0; // PNG filter type 0 (None).
+
+    for mod_r in 0..total_modules {
+        if mod_r < QUIET_MODULES || mod_r >= size + QUIET_MODULES {
+            for _ in 0..scale {
+                raw.extend_from_slice(&white_scanline);
+            }
+            continue;
+        }
+        let row_bits = &grid[mod_r - QUIET_MODULES];
+        let mut scanline = Vec::with_capacity(scanline_len);
+        scanline.push(0); // PNG filter type 0 (None).
+        scanline.resize(1 + QUIET_MODULES * scale, 0xFF);
+        for &dark in row_bits {
+            let color = if dark { 0x00_u8 } else { 0xFF_u8 };
+            scanline.resize(scanline.len() + scale, color);
+        }
+        scanline.resize(scanline_len, 0xFF);
+        for _ in 0..scale {
+            raw.extend_from_slice(&scanline);
+        }
+    }
+
+    let idat = zlib_stored(&raw);
+    let mut ihdr = [0_u8; 13];
+    ihdr[0..4].copy_from_slice(&(dim as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(dim as u32).to_be_bytes());
+    ihdr[8] = 8; // bit depth = 8
+    ihdr[9] = 0; // color type = 0 (grayscale)
+
+    let mut png = Vec::with_capacity(8 + 25 + 12 + idat.len() + 12);
+    png.extend_from_slice(&PNG_SIGNATURE);
+    push_png_chunk(&mut png, *b"IHDR", &ihdr);
+    push_png_chunk(&mut png, *b"IDAT", &idat);
+    push_png_chunk(&mut png, *b"IEND", &[]);
+    Some(png)
+}
+
+/// Normalized status returned by Douyin's `/passport/web/check_qrconnect` endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QrConnectStatus {
+    New,
+    Scanned,
+    Confirmed,
+    Refused,
+    Expired,
+    Other(String),
+}
+
+impl QrConnectStatus {
+    fn parse(raw: &str) -> Self {
+        match raw {
+            "1" | "new" => Self::New,
+            "2" | "scanned" => Self::Scanned,
+            "3" | "confirmed" => Self::Confirmed,
+            "4" | "refused" => Self::Refused,
+            "5" | "expired" => Self::Expired,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+
+    /// Return the canonical wire label for this QR connection status.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::New => "new",
+            Self::Scanned => "scanned",
+            Self::Confirmed => "confirmed",
+            Self::Refused => "refused",
+            Self::Expired => "expired",
+            Self::Other(other) => other.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-struct PassportTelemetry {
+pub(crate) struct PassportTelemetry {
     qrcode_png: Option<Vec<u8>>,
+    qrcode_index_url: Option<String>,
+    qr_token_sha256: Option<String>,
     expire_time: Option<i64>,
-    qr_status: Option<String>,
+    qr_status: Option<QrConnectStatus>,
     send_code: Option<SmsSendReceipt>,
     sms_login_requested: bool,
     sms_login_error: Option<String>,
@@ -673,8 +964,9 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
         {
             return;
         }
-        out.sms_login_requested |=
-            url.path() == "/passport/web/sms_login/" && ex.method.eq_ignore_ascii_case("POST");
+        let path = url.path().trim_end_matches('/');
+        out.sms_login_requested |= matches!(path, "/passport/web/sms_login" | "/sms_login")
+            && ex.method.eq_ignore_ascii_case("POST");
         let Some(body) = ex.response_body.as_deref() else {
             return;
         };
@@ -682,9 +974,11 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
             return;
         };
         let data = json.get("data").and_then(Value::as_object);
-        if url.path() == "/passport/web/get_qrcode/" {
+        if matches!(path, "/passport/web/get_qrcode" | "/get_qrcode") {
             if let Some(d) = data {
                 out.qrcode_png = None;
+                out.qrcode_index_url = None;
+                out.qr_token_sha256 = None;
                 out.expire_time = None;
                 out.qr_status = None;
                 if let Some(b64) = d.get("qrcode").and_then(Value::as_str)
@@ -694,19 +988,43 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
                 {
                     out.qrcode_png = Some(bytes);
                 }
+                if let Some(index_url) = d
+                    .get("qrcode_index_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| {
+                        s.starts_with("https://")
+                            && url::Url::parse(s)
+                                .is_ok_and(|u| u.scheme() == "https" && u.host_str().is_some())
+                    })
+                {
+                    out.qrcode_index_url = Some(index_url.to_owned());
+                }
+                if let Some(token) = d
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.qr_token_sha256 = Some(sha256_str(token));
+                }
                 if let Some(exp) = d.get("expire_time").and_then(Value::as_i64) {
                     out.expire_time = Some(exp);
                 }
             }
-        } else if url.path() == "/passport/web/check_qrconnect/" {
+        } else if matches!(path, "/passport/web/check_qrconnect" | "/check_qrconnect") {
             if let Some(st) = data
                 .and_then(|d| d.get("status"))
-                .and_then(Value::as_str)
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
                 .filter(|s| !s.is_empty())
             {
-                out.qr_status = Some(st.to_owned());
+                out.qr_status = Some(QrConnectStatus::parse(&st));
             }
-        } else if url.path() == "/passport/web/send_code/" {
+        } else if matches!(path, "/passport/web/send_code" | "/send_code") {
             let err_code = data
                 .and_then(|d| d.get("error_code"))
                 .and_then(Value::as_i64);
@@ -727,7 +1045,7 @@ fn inspect_passport_capture(buffer: &NetworkCaptureBuffer) -> PassportTelemetry 
                     .unwrap_or("Douyin rejected the SMS code request.");
                 out.send_code = Some(SmsSendReceipt::Rejected(desc.to_owned()));
             }
-        } else if url.path() == "/passport/web/sms_login/" {
+        } else if matches!(path, "/passport/web/sms_login" | "/sms_login") {
             let err_code = data
                 .and_then(|d| d.get("error_code"))
                 .and_then(Value::as_i64)
@@ -782,7 +1100,7 @@ async fn enable_passport_capture(page: &dyn CdpPageOps) -> Result<NetworkCapture
     page.enable_network_capture(patterns).await
 }
 
-async fn check_and_settle_authenticated(
+pub(crate) async fn check_and_settle_authenticated(
     guard: &mut ChromeSession,
     settle_budget: Duration,
 ) -> Result<Option<LoginClassification>> {
@@ -825,7 +1143,7 @@ async fn check_and_settle_authenticated(
     Ok(None)
 }
 
-fn verification_kind_str(kind: Option<VerificationKind>) -> Option<&'static str> {
+pub(crate) fn verification_kind_str(kind: Option<VerificationKind>) -> Option<&'static str> {
     match kind {
         Some(VerificationKind::SmsCode) => Some("sms_code"),
         Some(VerificationKind::QuickLoginSms) => Some("quick_login_sms"),
@@ -837,7 +1155,7 @@ fn verification_kind_str(kind: Option<VerificationKind>) -> Option<&'static str>
     }
 }
 
-fn is_blocking_captcha(kind: Option<VerificationKind>) -> bool {
+pub(crate) fn is_blocking_captcha(kind: Option<VerificationKind>) -> bool {
     matches!(
         kind,
         Some(
@@ -851,6 +1169,147 @@ fn is_blocking_captcha(kind: Option<VerificationKind>) -> bool {
 fn on_douyin(raw: &str) -> bool {
     url::Url::parse(raw)
         .is_ok_and(|u| u.scheme() == "https" && u.host_str() == Some("www.douyin.com"))
+}
+
+/// Unified authentication surface state shared across `auth_start`, `auth_status`,
+/// and `auth_refresh_qr` so every entry point agrees on the active login phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthSurfaceState {
+    Authenticated,
+    CaptchaBlocked(VerificationKind),
+    SecondarySmsRequired,
+    QrExpired,
+    QrScanned,
+    QrConfirmed,
+    QrReady,
+    PrimarySmsRequired,
+    LoginRequired,
+}
+
+impl AuthSurfaceState {
+    fn status_str(self) -> &'static str {
+        match self {
+            Self::Authenticated => "authenticated",
+            Self::CaptchaBlocked(_) => "verification_required",
+            Self::SecondarySmsRequired | Self::PrimarySmsRequired => "sms_required",
+            Self::QrExpired => "qr_expired",
+            Self::QrScanned => "qr_scanned",
+            Self::QrConfirmed => "qr_confirmed",
+            Self::QrReady => "qr_ready",
+            Self::LoginRequired => "login_required",
+        }
+    }
+}
+
+pub(crate) fn classify_auth_state(
+    on_douyin_page: bool,
+    login: &LoginClassification,
+    panel: &Panel,
+    telemetry: &PassportTelemetry,
+    has_live_qr_artifact: bool,
+) -> AuthSurfaceState {
+    if login.valid && !panel.ax.secondary_verification {
+        return AuthSurfaceState::Authenticated;
+    }
+    if let Some(kind) = login.verification_kind
+        && is_blocking_captcha(Some(kind))
+    {
+        return AuthSurfaceState::CaptchaBlocked(kind);
+    }
+    if panel.ax.secondary_verification {
+        return AuthSurfaceState::SecondarySmsRequired;
+    }
+    if !on_douyin_page {
+        return AuthSurfaceState::LoginRequired;
+    }
+    let explicit_sms_challenge = !panel.qr_visible()
+        && matches!(
+            login.verification_kind,
+            Some(VerificationKind::SmsCode | VerificationKind::QuickLoginSms)
+        );
+    if explicit_sms_challenge
+        || (panel.sms_active(login.verification_kind)
+            && telemetry.qrcode_index_url.is_none()
+            && telemetry.qrcode_png.is_none())
+    {
+        return AuthSurfaceState::PrimarySmsRequired;
+    }
+    if !panel.has_current_qr(login.verification_kind, on_douyin_page, telemetry)
+        && !has_live_qr_artifact
+    {
+        return AuthSurfaceState::LoginRequired;
+    }
+    let qr_expired = match telemetry.qr_status.as_ref() {
+        Some(QrConnectStatus::Expired) => true,
+        Some(_) => false,
+        None => panel.ax.qr_expired,
+    };
+    if qr_expired {
+        return AuthSurfaceState::QrExpired;
+    }
+    if telemetry.qr_status == Some(QrConnectStatus::Scanned) {
+        return AuthSurfaceState::QrScanned;
+    }
+    if telemetry.qr_status == Some(QrConnectStatus::Confirmed) {
+        return AuthSurfaceState::QrConfirmed;
+    }
+    if has_live_qr_artifact {
+        return AuthSurfaceState::QrReady;
+    }
+    AuthSurfaceState::LoginRequired
+}
+
+struct ResolvedQrArtifact {
+    png_bytes: Vec<u8>,
+    source: &'static str,
+    terminal_qr: Option<TerminalQr>,
+}
+
+async fn resolve_qr_artifact(
+    page: &dyn CdpPageOps,
+    panel: &Panel,
+    telemetry: &PassportTelemetry,
+) -> Option<ResolvedQrArtifact> {
+    if let Some(url) = telemetry.qrcode_index_url.as_deref()
+        && let Some(matrix) = encode_qr_matrix(url)
+    {
+        let terminal_qr = render_qr_terminal(&matrix);
+        let png_bytes = telemetry
+            .qrcode_png
+            .clone()
+            .or_else(|| encode_qr_png(&matrix, 8));
+        if let Some(png_bytes) = png_bytes {
+            return Some(ResolvedQrArtifact {
+                png_bytes,
+                source: "passport_url",
+                terminal_qr,
+            });
+        }
+    }
+
+    let qr = if panel.recording.is_object() {
+        panel.recording.clone()
+    } else {
+        qr_image(page, telemetry.qrcode_png.as_deref()).await
+    };
+    let image: QrImage = serde_json::from_value(qr).unwrap_or_default();
+    let (png_bytes, source) = telemetry
+        .qrcode_png
+        .clone()
+        .map(|bytes| (bytes, "passport_api"))
+        .or_else(|| {
+            image
+                .qr_data_url
+                .as_deref()
+                .and_then(decode_data_image_url)
+                .map(|bytes| (bytes, "dom_data_url"))
+        })?;
+    let terminal_qr = image.qr_matrix.as_deref().and_then(render_qr_terminal);
+    Some(ResolvedQrArtifact {
+        png_bytes,
+        source,
+        terminal_qr,
+    })
 }
 
 /// Start headless authentication: open Douyin in headless Chrome, capture QR PNG to disk,
@@ -899,90 +1358,113 @@ pub async fn auth_start(
     } else {
         Duration::from_secs(15)
     };
+    let sms_only_grace_deadline = if is_fake {
+        Instant::now()
+    } else {
+        Instant::now() + Duration::from_secs(3)
+    };
     let deadline = Instant::now() + wait_budget;
 
     loop {
         let login = guard.classify_login().await?;
-        let panel = Panel::read(&mut guard).await?;
-        if login.valid && !panel.ax.secondary_verification {
-            let status = guard.status().await;
-            return Ok(json!({
-                "status": "authenticated",
-                "profile_id": profile_name,
-                "login": login,
-                "page_url": status.page_url,
-                "checked_at": utc_now(),
-            }));
-        }
-        if is_blocking_captcha(login.verification_kind) {
-            return Ok(blocked_result(profile_name, login.verification_kind));
-        }
-
+        let panel = Panel::read_with_kind(
+            &mut guard,
+            KnownVerification::Checked(login.verification_kind),
+        )
+        .await?;
         let telemetry = inspect_passport_capture(&capture_buf);
+        let page_url = page.current_url().await.unwrap_or_default();
+        let on_douyin_page = on_douyin(&page_url);
 
-        if panel.sms_active(login.verification_kind) {
-            let page_url = page.current_url().await.unwrap_or_default();
-            return Ok(json!({
-                "status": "sms_required",
-                "profile_id": profile_name,
-                "sms_available": true,
-                "verification_kind": panel.verification_kind(login.verification_kind),
-                "page_url": page_url,
-                "checked_at": utc_now(),
-            }));
-        }
-
-        let qr = if panel.recording.is_object() {
-            panel.recording.clone()
-        } else {
-            qr_image(page.as_ref(), telemetry.qrcode_png.as_deref()).await
-        };
-        let image: QrImage = serde_json::from_value(qr).unwrap_or_default();
-        let page_url = page.current_url().await?;
-        let live_qr = panel.has_current_qr(login.verification_kind, &page_url, &telemetry)
-            || image.qr_data_url.is_some() && telemetry.qrcode_png.is_none();
-        if live_qr
-            && let Some((png_bytes, source)) = telemetry
-                .qrcode_png
-                .map(|bytes| (bytes, "passport_api"))
-                .or_else(|| {
-                    image
-                        .qr_data_url
-                        .as_deref()
-                        .and_then(decode_data_image_url)
-                        .map(|bytes| (bytes, "dom_data_url"))
-                })
-        {
-            let (versioned, latest, sha) =
-                persist_qr_png(home, data_root, profile_name, &png_bytes)?;
-            let terminal_qr = image.qr_matrix.as_deref().and_then(render_qr_terminal);
-            let qr_expired = telemetry
-                .qr_status
-                .as_deref()
-                .map_or(panel.ax.qr_expired, |status| status == "expired");
-            let payload = json!({
-                "status": if qr_expired { "qr_expired" } else { "qr_ready" },
-                "profile_id": profile_name,
-                "qr_image_path": versioned.display().to_string(),
-                "qr_latest_path": latest.display().to_string(),
-                "qr_sha256": sha,
-                "qr_source": source,
-                "qr_status": telemetry.qr_status.unwrap_or_else(|| "new".to_owned()),
-                "qr_modules": terminal_qr.as_ref().map(|q| q.modules),
-                "qr_terminal": terminal_qr.as_ref().map(|q| q.ansi.as_str()),
-                "qr_text": terminal_qr.as_ref().map(|q| q.text.as_str()),
-                "expire_time": telemetry.expire_time,
-                "sms_available": panel.sms_available(),
-                "verification_kind": verification_kind_str(login.verification_kind),
-                "page_url": page_url,
-                "checked_at": utc_now(),
-            });
-            if let Some(auth_dir) = latest.parent()
-                && let Ok(meta_bytes) = serde_json::to_vec_pretty(&payload)
-            {
-                let _ = atomic_write_bytes(&auth_dir.join("latest-qr.json"), &meta_bytes, None);
+        match classify_auth_state(on_douyin_page, &login, &panel, &telemetry, false) {
+            AuthSurfaceState::Authenticated => {
+                let status = guard.status().await;
+                return Ok(json!({
+                    "status": "authenticated",
+                    "profile_id": profile_name,
+                    "login": login,
+                    "page_url": status.page_url,
+                    "checked_at": utc_now(),
+                }));
             }
-            return Ok(payload);
+            AuthSurfaceState::CaptchaBlocked(kind) => {
+                return Ok(blocked_result(profile_name, Some(kind)));
+            }
+            AuthSurfaceState::SecondarySmsRequired => {
+                return Ok(json!({
+                    "status": "sms_required",
+                    "profile_id": profile_name,
+                    "sms_available": true,
+                    "verification_kind": panel.verification_kind(login.verification_kind),
+                    "page_url": page_url,
+                    "checked_at": utc_now(),
+                }));
+            }
+            AuthSurfaceState::PrimarySmsRequired => {
+                if Instant::now() >= sms_only_grace_deadline {
+                    return Ok(json!({
+                        "status": "sms_required",
+                        "profile_id": profile_name,
+                        "sms_available": true,
+                        "verification_kind": panel.verification_kind(login.verification_kind),
+                        "page_url": page_url,
+                        "checked_at": utc_now(),
+                    }));
+                }
+            }
+            _ if on_douyin_page => {
+                let artifact = resolve_qr_artifact(page.as_ref(), &panel, &telemetry).await;
+                let state = classify_auth_state(
+                    on_douyin_page,
+                    &login,
+                    &panel,
+                    &telemetry,
+                    artifact.is_some(),
+                );
+                if matches!(
+                    state,
+                    AuthSurfaceState::QrExpired
+                        | AuthSurfaceState::QrScanned
+                        | AuthSurfaceState::QrConfirmed
+                        | AuthSurfaceState::QrReady
+                ) && let Some(artifact) = artifact
+                {
+                    let (versioned, latest, sha) =
+                        persist_qr_png(home, data_root, profile_name, &artifact.png_bytes)?;
+                    let status_str = if state == AuthSurfaceState::QrExpired {
+                        "qr_expired"
+                    } else {
+                        "qr_ready"
+                    };
+                    let payload = json!({
+                        "status": status_str,
+                        "profile_id": profile_name,
+                        "qr_image_path": versioned.display().to_string(),
+                        "qr_latest_path": latest.display().to_string(),
+                        "qr_sha256": sha,
+                        "qr_source": artifact.source,
+                        "qr_url": telemetry.qrcode_index_url,
+                        "qr_token_sha256": telemetry.qr_token_sha256,
+                        "qr_status": telemetry.qr_status.as_ref().map_or("new", QrConnectStatus::as_str),
+                        "qr_modules": artifact.terminal_qr.as_ref().map(|q| q.modules),
+                        "qr_terminal": artifact.terminal_qr.as_ref().map(|q| q.ansi.as_str()),
+                        "qr_text": artifact.terminal_qr.as_ref().map(|q| q.text.as_str()),
+                        "expire_time": telemetry.expire_time,
+                        "sms_available": panel.sms_available(),
+                        "verification_kind": verification_kind_str(login.verification_kind),
+                        "page_url": page_url,
+                        "checked_at": utc_now(),
+                    });
+                    if let Some(auth_dir) = latest.parent()
+                        && let Ok(meta_bytes) = serde_json::to_vec_pretty(&payload)
+                    {
+                        let _ =
+                            atomic_write_bytes(&auth_dir.join("latest-qr.json"), &meta_bytes, None);
+                    }
+                    return Ok(payload);
+                }
+            }
+            _ => {}
         }
 
         if Instant::now() >= deadline {
@@ -1026,43 +1508,62 @@ pub async fn auth_status(
     let page = guard.ensure_page().await?;
     let capture_buf = page.capture_buffer();
     let login = guard.classify_login().await?;
-    let panel = Panel::read(&mut guard).await?;
+    let panel = Panel::read_with_kind(
+        &mut guard,
+        KnownVerification::Checked(login.verification_kind),
+    )
+    .await?;
     let telemetry = inspect_passport_capture(&capture_buf);
     let page_url = page.current_url().await.unwrap_or_default();
+    let on_douyin_page = on_douyin(&page_url);
 
-    let state = if is_blocking_captcha(login.verification_kind) {
-        "verification_required"
-    } else if panel.sms_active(login.verification_kind) {
-        "sms_required"
-    } else if !on_douyin(&page_url)
-        || !panel.has_current_qr(login.verification_kind, &page_url, &telemetry)
-    {
-        "login_required"
-    } else if telemetry
-        .qr_status
-        .as_deref()
-        .map_or(panel.ax.qr_expired, |status| status == "expired")
-    {
-        "qr_expired"
-    } else if telemetry.qr_status.as_deref() == Some("scanned") {
-        "qr_scanned"
-    } else if telemetry.qr_status.as_deref() == Some("confirmed") {
-        "qr_confirmed"
-    } else if telemetry.qrcode_png.is_some()
-        || panel.recording["qr_data_url"].is_string()
-        || (panel.recording.is_null()
-            && qr_image(page.as_ref(), None).await["qr_data_url"].is_string())
-    {
-        "qr_ready"
+    let mut qr_image_path_opt: Option<String> = None;
+    let mut qr_latest_path_opt = latest_qr_opt;
+    let mut qr_sha256_opt: Option<String> = None;
+    let mut qr_source_opt: Option<&'static str> = None;
+    let mut qr_terminal_opt: Option<TerminalQr> = None;
+
+    let pre_state = classify_auth_state(on_douyin_page, &login, &panel, &telemetry, false);
+    let state = if on_douyin_page && pre_state == AuthSurfaceState::LoginRequired {
+        let artifact = resolve_qr_artifact(page.as_ref(), &panel, &telemetry).await;
+        let has_live_qr = artifact.is_some() || panel.recording["qr_data_url"].is_string();
+        let resolved = classify_auth_state(on_douyin_page, &login, &panel, &telemetry, has_live_qr);
+        if resolved == AuthSurfaceState::QrReady
+            && let Some(artifact) = artifact
+        {
+            let live_sha = sha256_bytes(&artifact.png_bytes);
+            let existing_sha = fs::read(&latest_qr).ok().map(|b| sha256_bytes(&b));
+            if existing_sha.as_deref() == Some(live_sha.as_str()) {
+                qr_latest_path_opt = Some(latest_qr.display().to_string());
+                qr_sha256_opt = Some(live_sha);
+            } else {
+                let (versioned, latest, sha) =
+                    persist_qr_png(home, data_root, profile_name, &artifact.png_bytes)?;
+                qr_image_path_opt = Some(versioned.display().to_string());
+                qr_latest_path_opt = Some(latest.display().to_string());
+                qr_sha256_opt = Some(sha);
+            }
+            qr_source_opt = Some(artifact.source);
+            qr_terminal_opt = artifact.terminal_qr;
+        }
+        resolved
     } else {
-        "login_required"
+        pre_state
     };
 
     Ok(json!({
-        "status": state,
+        "status": state.status_str(),
         "profile_id": profile_name,
-        "qr_latest_path": latest_qr_opt,
-        "qr_status": telemetry.qr_status,
+        "qr_image_path": qr_image_path_opt,
+        "qr_latest_path": qr_latest_path_opt,
+        "qr_sha256": qr_sha256_opt,
+        "qr_source": qr_source_opt,
+        "qr_url": telemetry.qrcode_index_url,
+        "qr_token_sha256": telemetry.qr_token_sha256,
+        "qr_modules": qr_terminal_opt.as_ref().map(|q| q.modules),
+        "qr_terminal": qr_terminal_opt.as_ref().map(|q| q.ansi.as_str()),
+        "qr_text": qr_terminal_opt.as_ref().map(|q| q.text.as_str()),
+        "qr_status": telemetry.qr_status.as_ref().map(QrConnectStatus::as_str),
         "expire_time": telemetry.expire_time,
         "sms_available": panel.sms_available(),
         "sms_countdown_active": panel.countdown(),
@@ -1089,14 +1590,23 @@ pub async fn auth_refresh_qr(
     {
         let mut guard = session.lock().await;
         let page = guard.ensure_page().await?;
-        let panel = Panel::read(&mut guard).await?;
         let login = guard.classify_login().await?;
-        if is_blocking_captcha(login.verification_kind) {
-            return Ok(blocked_result(profile_name, login.verification_kind));
-        }
-        if login.valid || panel.sms_active(login.verification_kind) {
-            drop(guard);
-            return auth_status(session, home, data_root, profile_name).await;
+        let panel = Panel::read_with_kind(
+            &mut guard,
+            KnownVerification::Checked(login.verification_kind),
+        )
+        .await?;
+        let page_url = page.current_url().await.unwrap_or_default();
+        let telemetry = inspect_passport_capture(&page.capture_buffer());
+        match classify_auth_state(on_douyin(&page_url), &login, &panel, &telemetry, false) {
+            AuthSurfaceState::CaptchaBlocked(kind) => {
+                return Ok(blocked_result(profile_name, Some(kind)));
+            }
+            AuthSurfaceState::Authenticated | AuthSurfaceState::SecondarySmsRequired => {
+                drop(guard);
+                return auth_status(session, home, data_root, profile_name).await;
+            }
+            _ => {}
         }
         let capture = enable_passport_capture(page.as_ref()).await?;
         capture.clear();
@@ -1134,7 +1644,7 @@ pub async fn auth_refresh_qr(
     Ok(result)
 }
 
-fn blocked_result(profile: &str, kind: Option<VerificationKind>) -> Value {
+pub(crate) fn blocked_result(profile: &str, kind: Option<VerificationKind>) -> Value {
     json!({ "status": "verification_required", "profile_id": profile,
         "verification_kind": verification_kind_str(kind), "checked_at": utc_now(),
         "message": "Complete the verification challenge in a local desktop with `doudou session login`." })
@@ -1872,5 +2382,495 @@ mod tests {
         );
         assert!(render_qr_terminal(&vec!["10".to_owned(); 2]).is_none());
         assert!(render_qr_terminal(&vec!["1".repeat(20); 21]).is_none());
+    }
+
+    #[test]
+    fn background_feed_expiry_prose_does_not_mark_qr_expired() {
+        let nodes = vec![
+            ax(1, 0, "RootWebArea", ""),
+            ax(2, 1, "StaticText", "牛奶过期了还能喝吗"),
+            ax(3, 1, "StaticText", "订单超时自动取消"),
+            ax(4, 1, "StaticText", "优惠券即将失效"),
+            ax(5, 1, "button", "刷新推荐"),
+            ax(6, 1, "dialog", "扫码登录"),
+            ax(7, 6, "image", "扫码登录二维码"),
+            ax(8, 6, "textbox", "手机号"),
+            ax(9, 6, "textbox", "验证码"),
+            ax(10, 6, "button", "获取验证码"),
+        ];
+        let controls = resolve_ax_auth_controls(&nodes);
+        assert!(!controls.secondary_verification);
+        assert!(controls.has_qr_panel);
+        assert!(!controls.qr_expired);
+        assert_eq!(controls.refresh_qr_button, None);
+        assert_eq!(controls.phone_input, Some(8));
+        assert_eq!(controls.code_input, Some(9));
+        assert_eq!(controls.get_code_button, Some(10));
+
+        let mut expired_nodes = nodes;
+        expired_nodes.push(ax(11, 6, "StaticText", "二维码已失效"));
+        expired_nodes.push(ax(12, 6, "button", "刷新"));
+        let expired = resolve_ax_auth_controls(&expired_nodes);
+        assert!(expired.qr_expired);
+        assert_eq!(expired.refresh_qr_button, Some(12));
+    }
+
+    #[test]
+    fn passport_capture_supports_sso_paths_and_numeric_qr_status() {
+        let buffer = NetworkCaptureBuffer::new();
+        let make = |id: &str, url: &str, body: &Value| doudou_cdp::CapturedNetworkExchange {
+            request_id: id.to_owned(),
+            url: url.to_owned(),
+            method: "GET".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/json".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: None,
+            response_body: Some(serde_json::to_vec(body).unwrap()),
+            resource_type: None,
+            timestamp: utc_now(),
+        };
+        buffer.upsert(make(
+            "qr1",
+            "https://sso.douyin.com/get_qrcode/?aid=6383",
+            &json!({"data":{"qrcode":BASE64.encode(b"sso-png"),"expire_time":1_900_000_000_i64}}),
+        ));
+        buffer.upsert(make(
+            "chk1",
+            "https://sso.douyin.com/check_qrconnect/?aid=6383",
+            &json!({"data":{"status":"2"}}),
+        ));
+        let tel = inspect_passport_capture(&buffer);
+        assert_eq!(tel.qrcode_png.as_deref(), Some(b"sso-png".as_slice()));
+        assert_eq!(tel.expire_time, Some(1_900_000_000));
+        assert_eq!(tel.qr_status, Some(QrConnectStatus::Scanned));
+        assert_eq!(
+            tel.qr_status.as_ref().map(QrConnectStatus::as_str),
+            Some("scanned")
+        );
+
+        buffer.upsert(make(
+            "chk2",
+            "https://sso.douyin.com/check_qrconnect?aid=6383",
+            &json!({"data":{"status":"5"}}),
+        ));
+        assert_eq!(
+            inspect_passport_capture(&buffer).qr_status,
+            Some(QrConnectStatus::Expired)
+        );
+    }
+
+    #[test]
+    fn passport_capture_validates_qrcode_index_url_hashes_token_and_resets_on_new_qr() {
+        let buffer = NetworkCaptureBuffer::new();
+        buffer.upsert(exchange(
+            "qr-url-1",
+            "get_qrcode",
+            &json!({
+                "data": {
+                    "qrcode_index_url": "https://www.douyin.com/passport/qrcode?token=secret-tok-1",
+                    "token": "secret-tok-1",
+                    "expire_time": 1_900_000_123_i64
+                }
+            }),
+        ));
+        let tel = inspect_passport_capture(&buffer);
+        assert_eq!(
+            tel.qrcode_index_url.as_deref(),
+            Some("https://www.douyin.com/passport/qrcode?token=secret-tok-1")
+        );
+        assert_eq!(tel.qr_token_sha256, Some(sha256_str("secret-tok-1")));
+        assert_ne!(tel.qr_token_sha256.as_deref(), Some("secret-tok-1"));
+        assert!(tel.qrcode_png.is_none());
+
+        // New get_qrcode resets previous URL/token and rejects non-https URLs.
+        buffer.upsert(exchange(
+            "qr-url-2",
+            "get_qrcode",
+            &json!({
+                "data": {
+                    "qrcode_index_url": "http://insecure.example.com/qr",
+                    "token": "   "
+                }
+            }),
+        ));
+        let reset = inspect_passport_capture(&buffer);
+        assert!(reset.qrcode_index_url.is_none());
+        assert!(reset.qr_token_sha256.is_none());
+        assert!(reset.qr_status.is_none());
+    }
+
+    #[test]
+    fn encode_qr_matrix_terminal_and_png_produce_valid_png_chunks() {
+        assert!(encode_qr_matrix("").is_none());
+        let url = "https://www.douyin.com/passport/qrcode?token=abc123def456";
+        let matrix = encode_qr_matrix(url).expect("valid QR matrix");
+        let modules = matrix.len();
+        assert!((21..=177).contains(&modules));
+        assert!(matrix.iter().all(|row| row.len() == modules));
+        assert!(
+            matrix
+                .iter()
+                .all(|row| row.bytes().all(|b| matches!(b, b'0' | b'1')))
+        );
+
+        let terminal = render_qr_terminal(&matrix).expect("terminal QR");
+        assert_eq!(terminal.modules, modules);
+        assert!(terminal.ansi.contains("\x1b[30;47m"));
+        assert_ne!(terminal.text, "");
+
+        let png = encode_qr_png(&matrix, 6).expect("valid QR PNG");
+        assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+
+        // Parse PNG chunks sequentially and verify IHDR, IDAT, IEND, and CRCs.
+        let mut cursor = 8;
+        let mut chunks: Vec<([u8; 4], &[u8])> = Vec::new();
+        while cursor < png.len() {
+            let len = u32::from_be_bytes(png[cursor..cursor + 4].try_into().unwrap()) as usize;
+            let ctype: [u8; 4] = png[cursor + 4..cursor + 8].try_into().unwrap();
+            let data = &png[cursor + 8..cursor + 8 + len];
+            let crc =
+                u32::from_be_bytes(png[cursor + 8 + len..cursor + 12 + len].try_into().unwrap());
+            assert_eq!(crc, crc32_ieee(ctype, data), "CRC mismatch for {ctype:?}");
+            chunks.push((ctype, data));
+            cursor += 12 + len;
+        }
+        assert_eq!(cursor, png.len());
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(&chunks[0].0, b"IHDR");
+        assert_eq!(&chunks[1].0, b"IDAT");
+        assert_eq!(&chunks[2].0, b"IEND");
+        assert_eq!(chunks[2].1, b"");
+        assert_eq!(crc32_ieee(*b"IEND", &[]), 0xAE42_6082);
+
+        let expected_dim = ((modules + 8) * 6) as u32;
+        assert_eq!(chunks[0].1.len(), 13);
+        assert_eq!(
+            u32::from_be_bytes(chunks[0].1[0..4].try_into().unwrap()),
+            expected_dim
+        );
+        assert_eq!(
+            u32::from_be_bytes(chunks[0].1[4..8].try_into().unwrap()),
+            expected_dim
+        );
+        assert_eq!(chunks[0].1[8], 8); // 8-bit
+        assert_eq!(chunks[0].1[9], 0); // grayscale
+        assert_eq!(&chunks[1].1[..2], &[0x78, 0x01]); // valid zlib header
+
+        // Reject invalid matrices.
+        assert!(encode_qr_png(&vec!["10".to_owned(); 2], 4).is_none());
+        assert!(encode_qr_png(&vec!["1".repeat(20); 21], 4).is_none());
+        let mut bad_char = matrix;
+        bad_char[0].replace_range(0..1, "x");
+        assert!(encode_qr_png(&bad_char, 4).is_none());
+    }
+
+    #[test]
+    fn classify_auth_state_enforces_exact_priority_table() {
+        let base_login = |valid: bool, kind: Option<VerificationKind>| LoginClassification {
+            valid,
+            status: doudou_cdp::LoginStatus::LoginRequired,
+            reason_code: None,
+            verification_visible: kind.is_some(),
+            verification_kind: kind,
+            im_initialized: valid,
+            chat_loaded: valid,
+            cookie_count: usize::from(valid),
+            authenticated_cookie_count: usize::from(valid),
+        };
+        let empty_panel = || Panel {
+            ax: AxAuthControls::default(),
+            document_has_content: true,
+            recording: Value::Null,
+        };
+
+        // 1. Authenticated wins when valid and no secondary verification modal.
+        let tel_qr = PassportTelemetry {
+            qrcode_index_url: Some("https://www.douyin.com/qr".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_auth_state(true, &base_login(true, None), &empty_panel(), &tel_qr, true),
+            AuthSurfaceState::Authenticated
+        );
+
+        // 2. Blocking captcha beats secondary SMS, QR, and off-page states.
+        let mut sec_panel = empty_panel();
+        sec_panel.ax.secondary_verification = true;
+        assert_eq!(
+            classify_auth_state(
+                false,
+                &base_login(false, Some(VerificationKind::Slider)),
+                &sec_panel,
+                &tel_qr,
+                true,
+            ),
+            AuthSurfaceState::CaptchaBlocked(VerificationKind::Slider)
+        );
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, Some(VerificationKind::Passkey)),
+                &empty_panel(),
+                &tel_qr,
+                true,
+            ),
+            AuthSurfaceState::CaptchaBlocked(VerificationKind::Passkey)
+        );
+
+        // 3. Secondary SMS beats valid session and background QR.
+        assert_eq!(
+            classify_auth_state(true, &base_login(true, None), &sec_panel, &tel_qr, true),
+            AuthSurfaceState::SecondarySmsRequired
+        );
+
+        // 4. Off-Douyin page returns LoginRequired even if live QR artifact is passed.
+        assert_eq!(
+            classify_auth_state(
+                false,
+                &base_login(false, Some(VerificationKind::QrLogin)),
+                &empty_panel(),
+                &tel_qr,
+                true,
+            ),
+            AuthSurfaceState::LoginRequired
+        );
+
+        // 5. Primary SMS: explicit SmsCode without visible QR wins over stale QR PNG;
+        // bare AX code input yields to fresh protocol QR when present.
+        let stale_png_tel = PassportTelemetry {
+            qrcode_png: Some(b"stale".to_vec()),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, Some(VerificationKind::SmsCode)),
+                &empty_panel(),
+                &stale_png_tel,
+                true,
+            ),
+            AuthSurfaceState::PrimarySmsRequired
+        );
+        let mut code_input_panel = empty_panel();
+        code_input_panel.ax.code_input = Some(42);
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &code_input_panel,
+                &PassportTelemetry::default(),
+                false,
+            ),
+            AuthSurfaceState::PrimarySmsRequired
+        );
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &code_input_panel,
+                &tel_qr,
+                true,
+            ),
+            AuthSurfaceState::QrReady
+        );
+
+        // 6. No current QR and no live artifact => LoginRequired.
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &empty_panel(),
+                &PassportTelemetry::default(),
+                false,
+            ),
+            AuthSurfaceState::LoginRequired
+        );
+
+        // 7. QrExpired from telemetry or AX (and fresh telemetry status clears stale AX expiry).
+        let mut ax_expired_panel = empty_panel();
+        ax_expired_panel.ax.has_qr_panel = true;
+        ax_expired_panel.ax.qr_expired = true;
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &ax_expired_panel,
+                &PassportTelemetry::default(),
+                true,
+            ),
+            AuthSurfaceState::QrExpired
+        );
+        let fresh_new_tel = PassportTelemetry {
+            qrcode_index_url: Some("https://www.douyin.com/qr".to_owned()),
+            qr_status: Some(QrConnectStatus::New),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &ax_expired_panel,
+                &fresh_new_tel,
+                true,
+            ),
+            AuthSurfaceState::QrReady
+        );
+
+        // 8 & 9. QrScanned and QrConfirmed.
+        let scanned_tel = PassportTelemetry {
+            qrcode_index_url: Some("https://www.douyin.com/qr".to_owned()),
+            qr_status: Some(QrConnectStatus::Scanned),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &empty_panel(),
+                &scanned_tel,
+                true,
+            ),
+            AuthSurfaceState::QrScanned
+        );
+        let confirmed_tel = PassportTelemetry {
+            qrcode_index_url: Some("https://www.douyin.com/qr".to_owned()),
+            qr_status: Some(QrConnectStatus::Confirmed),
+            ..Default::default()
+        };
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &empty_panel(),
+                &confirmed_tel,
+                true,
+            ),
+            AuthSurfaceState::QrConfirmed
+        );
+
+        // 10 & 11. QrReady requires a live QR artifact; without one, falls back to LoginRequired.
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &empty_panel(),
+                &tel_qr,
+                true,
+            ),
+            AuthSurfaceState::QrReady
+        );
+        assert_eq!(
+            classify_auth_state(
+                true,
+                &base_login(false, None),
+                &empty_panel(),
+                &tel_qr,
+                false,
+            ),
+            AuthSurfaceState::LoginRequired
+        );
+    }
+
+    #[tokio::test]
+    async fn passport_url_only_qr_renders_in_pure_rust_without_dom_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = profile_paths(dir.path(), dir.path(), "url-only-qr").unwrap();
+        let page = Arc::new(doudou_cdp::FakeCdpPage::new());
+        page.set_url("https://www.douyin.com/chat");
+        // No DOM QR image and no data.qrcode PNG — only qrcode_index_url + token.
+        page.push_eval_result("qrDataUrl", json!({}));
+        let qr_url = "https://www.douyin.com/passport/qrcode?token=url-only-token-999";
+        page.push_captured_exchange(exchange(
+            "qr-url-only",
+            "get_qrcode",
+            &json!({
+                "data": {
+                    "qrcode_index_url": qr_url,
+                    "token": "url-only-token-999",
+                    "expire_time": 1_900_000_555_i64
+                }
+            }),
+        ));
+        let session = Arc::new(AsyncMutex::new(
+            doudou_cdp::FakeBrowserSession::from_page(paths, page).into_chrome_session(),
+        ));
+
+        let start = auth_start(&session, dir.path(), dir.path(), "url-only-qr", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(start["status"], "qr_ready");
+        assert_eq!(start["qr_source"], "passport_url");
+        assert_eq!(start["qr_url"], qr_url);
+        assert_eq!(start["qr_token_sha256"], sha256_str("url-only-token-999"));
+        assert!(start["qr_modules"].as_u64().is_some_and(|m| m >= 21));
+        assert!(
+            start["qr_terminal"]
+                .as_str()
+                .is_some_and(|s| s.contains("\x1b[30;47m"))
+        );
+        assert!(start["qr_text"].as_str().is_some_and(|s| !s.is_empty()));
+        let latest_path = start["qr_latest_path"]
+            .as_str()
+            .expect("qr_latest_path present");
+        let written_png = fs::read(latest_path).unwrap();
+        assert_eq!(&written_png[..8], b"\x89PNG\r\n\x1a\n");
+        assert!(written_png.windows(4).any(|w| w == b"IHDR"));
+        assert!(written_png.windows(4).any(|w| w == b"IDAT"));
+        assert!(written_png.windows(4).any(|w| w == b"IEND"));
+
+        // Remove disk file and verify auth_status also regenerates via pure-Rust passport_url path.
+        fs::remove_file(latest_path).unwrap();
+        let status = auth_status(&session, dir.path(), dir.path(), "url-only-qr")
+            .await
+            .unwrap();
+        assert_eq!(status["status"], "qr_ready");
+        assert_eq!(status["qr_source"], "passport_url");
+        assert_eq!(status["qr_url"], qr_url);
+        assert_eq!(status["qr_token_sha256"], sha256_str("url-only-token-999"));
+        assert!(
+            status["qr_terminal"]
+                .as_str()
+                .is_some_and(|s| s.contains("\x1b[30;47m"))
+        );
+        assert!(status["qr_text"].as_str().is_some_and(|s| !s.is_empty()));
+        let regenerated_path = status["qr_latest_path"]
+            .as_str()
+            .expect("regenerated qr_latest_path");
+        let regenerated_png = fs::read(regenerated_path).unwrap();
+        assert_eq!(regenerated_png, written_png);
+    }
+
+    #[tokio::test]
+    async fn auth_status_persists_live_qr_png_when_disk_file_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = profile_paths(dir.path(), dir.path(), "persist-test").unwrap();
+        let page = Arc::new(doudou_cdp::FakeCdpPage::new());
+        page.set_url("https://www.douyin.com/chat");
+        page.push_eval_result("Passkey", json!("qr_login"));
+        page.push_captured_exchange(exchange(
+            "qr-live",
+            "get_qrcode",
+            &json!({"data":{"qrcode":BASE64.encode(b"\x89PNG\r\n\x1a\nlive-qr")}}),
+        ));
+        let session = Arc::new(AsyncMutex::new(
+            doudou_cdp::FakeBrowserSession::from_page(paths.clone(), page).into_chrome_session(),
+        ));
+        assert!(
+            !paths
+                .diagnostics
+                .join("auth")
+                .join("latest-qr.png")
+                .exists()
+        );
+        let st = auth_status(&session, dir.path(), dir.path(), "persist-test")
+            .await
+            .unwrap();
+        assert_eq!(st["status"], "qr_ready");
+        let latest = st["qr_latest_path"]
+            .as_str()
+            .expect("qr_latest_path must be persisted");
+        assert_eq!(fs::read(latest).unwrap(), b"\x89PNG\r\n\x1a\nlive-qr");
     }
 }

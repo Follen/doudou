@@ -13,21 +13,23 @@ pub use cdp::{
     MouseButton, NetworkCaptureBuffer, ScreenshotClip, parse_ax_tree_nodes, quad_center,
 };
 pub use chrome::{
-    BrowserBrand, CHROME_BIN_ENV, ChromeBinary, ChromeLaunchOptions, ChromeProcess, DEFAULT_LANG,
-    DEFAULT_STARTUP_TIMEOUT, DEFAULT_WINDOW_SIZE, DevToolsEndpoint, DiscoverySource, LaunchMode,
-    build_launch_args, discover_all_chromes, discover_chrome, discover_chrome_with, infer_brand,
-    parse_devtools_active_port, parse_pe_fixed_file_info, parse_reg_query_default_value,
-    parse_version_string, poll_json_version, probe_chrome_version,
+    BrowserBrand, CHROME_BIN_ENV, CHROME_FLAGS_ENV, ChromeBinary, ChromeLaunchOptions,
+    ChromeProcess, DEFAULT_LANG, DEFAULT_STARTUP_TIMEOUT, DEFAULT_WINDOW_SIZE, DevToolsEndpoint,
+    DiscoverySource, LaunchMode, build_launch_args, build_launch_args_with_env,
+    discover_all_chromes, discover_chrome, discover_chrome_with, infer_brand, is_linux_container,
+    is_running_as_root, parse_chrome_flags, parse_devtools_active_port, parse_pe_fixed_file_info,
+    parse_reg_query_default_value, parse_version_string, poll_json_version, probe_chrome_version,
 };
 pub use fake::{
     FakeBrowserSession, FakeCdpPage, RecordedClick, RecordedEval, RecordedFileUpload,
     RecordedNodeFileUpload, RecordedWheel,
 };
 pub use session::{
-    AuthPolicy, ChromeSession, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN, IM_INIT_PATH_MARKER,
-    IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER, IM_USER_MESSAGE_PATH_MARKER,
-    LoginClassification, LoginStatus, ModeTransition, NavigationResult, PreserveUrl, SessionConfig,
-    SessionMode, SessionStatus, TakeoverState, VerificationKind,
+    AuthPolicy, ChromeSession, DOUYIN_COOKIE_URLS, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN,
+    IM_INIT_PATH_MARKER, IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER,
+    IM_USER_MESSAGE_PATH_MARKER, LoginClassification, LoginStatus, ModeTransition,
+    NavigationResult, PreserveUrl, SessionConfig, SessionMode, SessionStatus, TakeoverState,
+    VerificationKind, contains_douyin_auth_cookie, is_allowed_douyin_cookie_domain,
 };
 
 const _: () = {

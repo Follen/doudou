@@ -14,6 +14,7 @@ doudou-core = { path = "../doudou-core" }
 doudou-protocol = { path = "../doudou-protocol" }
 doudou-storage = { path = "../doudou-storage" }
 futures-util.workspace = true
+qrcode.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true

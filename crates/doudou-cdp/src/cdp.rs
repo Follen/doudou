@@ -812,6 +812,12 @@ pub trait CdpPageOps: Send + Sync {
     /// Read cookies matching the given URLs (or all cookies when `urls` is empty).
     async fn cookies(&self, urls: &[&str]) -> Result<Vec<Cookie>>;
 
+    /// Inject cookies into the browser's cookie jar via CDP `Network.setCookies`.
+    async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()>;
+
+    /// Delete a specific cookie from the browser's cookie jar via CDP `Network.deleteCookies`.
+    async fn delete_cookie(&self, name: &str, domain: &str, path: &str) -> Result<()>;
+
     /// Dispatch a synthetic mouse click at viewport coordinates `(x, y)`.
     async fn click_xy(&self, x: f64, y: f64, button: MouseButton, click_count: u32) -> Result<()>;
 
@@ -875,6 +881,7 @@ pub struct CdpConnection {
     tx: mpsc::Sender<String>,
     pending: PendingMap,
     events: broadcast::Sender<CdpEvent>,
+    fetch_paused_tx: Arc<Mutex<Vec<mpsc::UnboundedSender<CdpEvent>>>>,
     closed: Arc<AtomicBool>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
@@ -894,7 +901,9 @@ impl CdpConnection {
 
         let (mut ws_sink, mut ws_reader) = ws_stream.split();
         let (tx, mut rx) = mpsc::channel::<String>(1024);
-        let (events, _) = broadcast::channel::<CdpEvent>(1024);
+        let (events, _) = broadcast::channel::<CdpEvent>(4096);
+        let fetch_paused_tx: Arc<Mutex<Vec<mpsc::UnboundedSender<CdpEvent>>>> =
+            Arc::new(Mutex::new(Vec::new()));
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
 
@@ -912,6 +921,7 @@ impl CdpConnection {
 
         let reader_pending = Arc::clone(&pending);
         let reader_events = events.clone();
+        let reader_fetch_paused = Arc::clone(&fetch_paused_tx);
         let reader_closed = Arc::clone(&closed);
         let reader_task = tokio::spawn(async move {
             while let Some(frame) = ws_reader.next().await {
@@ -972,11 +982,21 @@ impl CdpConnection {
                             .map(str::to_owned),
                     };
                     trace!(method = %event.method, "received CDP event");
+                    if event.method == "Fetch.requestPaused" {
+                        let mut listeners = reader_fetch_paused
+                            .lock()
+                            .expect("fetch_paused_tx lock poisoned");
+                        listeners.retain(|sender| sender.send(event.clone()).is_ok());
+                    }
                     let _ = reader_events.send(event);
                 }
             }
 
             reader_closed.store(true, Ordering::SeqCst);
+            reader_fetch_paused
+                .lock()
+                .expect("fetch_paused_tx lock poisoned")
+                .clear();
             let drained: Vec<oneshot::Sender<Result<Value>>> = {
                 let mut map = reader_pending.lock().expect("pending CDP map poisoned");
                 map.drain().map(|(_, tx)| tx).collect()
@@ -995,10 +1015,21 @@ impl CdpConnection {
             tx,
             pending,
             events,
+            fetch_paused_tx,
             closed,
             reader_task: Mutex::new(Some(reader_task)),
             writer_task: Mutex::new(Some(writer_task)),
         })
+    }
+
+    /// Subscribe to lossless `Fetch.requestPaused` events so broadcast lag can never stall Chrome.
+    pub fn subscribe_fetch_paused(&self) -> mpsc::UnboundedReceiver<CdpEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.fetch_paused_tx
+            .lock()
+            .expect("fetch_paused_tx lock poisoned")
+            .push(tx);
+        rx
     }
 
     /// Return the WebSocket URL this connection targets.
@@ -1161,6 +1192,11 @@ impl CdpBrowser {
     /// Access the underlying [`ChromeProcess`].
     pub fn process(&self) -> &ChromeProcess {
         &self.process
+    }
+
+    /// Mutably access the underlying [`ChromeProcess`] (for example to poll `is_running`).
+    pub fn process_mut(&mut self) -> &mut ChromeProcess {
+        &mut self.process
     }
 
     /// Access the shared [`CdpConnection`].
@@ -1565,14 +1601,23 @@ impl CdpPageOps for CdpPage {
                 Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(broadcast::error::RecvError::Closed)) => break,
                 Err(_) => {
-                    if self.is_ready_state_satisfied(wait).await {
+                    let probe_timeout = deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(3));
+                    if !probe_timeout.is_zero()
+                        && self.is_ready_state_satisfied(wait, probe_timeout).await
+                    {
                         saw_event = true;
                         break;
                     }
                 }
             }
         }
-        if !saw_event && !self.is_ready_state_satisfied(wait).await {
+        if !saw_event
+            && !self
+                .is_ready_state_satisfied(wait, Duration::from_secs(3))
+                .await
+        {
             return Err(DoudouError::new(
                 "CDP_NAVIGATION_TIMEOUT",
                 format!("Timed out waiting for {target_event} while navigating to {url}."),
@@ -1586,7 +1631,11 @@ impl CdpPageOps for CdpPage {
     async fn wait_for_load(&self, wait: LoadWait, timeout: Duration) -> Result<()> {
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if self.is_ready_state_satisfied(wait).await {
+            let probe_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(3));
+            if !probe_timeout.is_zero() && self.is_ready_state_satisfied(wait, probe_timeout).await
+            {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1786,6 +1835,56 @@ impl CdpPageOps for CdpPage {
             });
         }
         Ok(cookies)
+    }
+
+    async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let encoded: Vec<Value> = cookies
+            .iter()
+            .map(|c| {
+                let mut obj = Map::new();
+                obj.insert("name".to_owned(), json!(c.name));
+                obj.insert("value".to_owned(), json!(c.value));
+                obj.insert("domain".to_owned(), json!(c.domain));
+                obj.insert(
+                    "path".to_owned(),
+                    json!(if c.path.is_empty() {
+                        "/"
+                    } else {
+                        c.path.as_str()
+                    }),
+                );
+                obj.insert("httpOnly".to_owned(), json!(c.http_only));
+                obj.insert("secure".to_owned(), json!(c.secure));
+                if c.expires.is_finite() && c.expires > 0.0 {
+                    obj.insert("expires".to_owned(), json!(c.expires));
+                }
+                if let Some(same_site) = c.same_site.as_deref()
+                    && matches!(same_site, "Strict" | "Lax" | "None")
+                {
+                    obj.insert("sameSite".to_owned(), json!(same_site));
+                }
+                Value::Object(obj)
+            })
+            .collect();
+        self.send("Network.setCookies", json!({ "cookies": encoded }))
+            .await?;
+        Ok(())
+    }
+
+    async fn delete_cookie(&self, name: &str, domain: &str, path: &str) -> Result<()> {
+        self.send(
+            "Network.deleteCookies",
+            json!({
+                "name": name,
+                "domain": domain,
+                "path": if path.is_empty() { "/" } else { path },
+            }),
+        )
+        .await?;
+        Ok(())
     }
 
     async fn click_xy(&self, x: f64, y: f64, button: MouseButton, click_count: u32) -> Result<()> {
@@ -2170,7 +2269,7 @@ impl CdpPageOps for CdpPage {
     }
 
     async fn enable_media_abort(&self, mode: MediaBlockMode) -> Result<()> {
-        let mut events = self.conn.subscribe();
+        let mut paused_events = self.conn.subscribe_fetch_paused();
         self.send("Network.enable", json!({})).await?;
         let urls = match mode {
             MediaBlockMode::MediaOnly => MEDIA_ONLY_BLOCKED_URLS,
@@ -2195,15 +2294,8 @@ impl CdpPageOps for CdpPage {
         let blocked = Arc::clone(&self.blocked_media);
 
         let task = tokio::spawn(async move {
-            loop {
-                let event = match events.recv().await {
-                    Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
-                };
-                if event.session_id.as_deref() != Some(session_id.as_str())
-                    || event.method != "Fetch.requestPaused"
-                {
+            while let Some(event) = paused_events.recv().await {
+                if event.session_id.as_deref() != Some(session_id.as_str()) {
                     continue;
                 }
                 let Some(request_id) = event
@@ -2284,12 +2376,26 @@ impl CdpPageOps for CdpPage {
 }
 
 impl CdpPage {
-    async fn is_ready_state_satisfied(&self, wait: LoadWait) -> bool {
-        let Ok(val) = self.eval_json("document.readyState", EvalWorld::Main).await else {
+    async fn is_ready_state_satisfied(&self, wait: LoadWait, timeout: Duration) -> bool {
+        let Ok(result) = self
+            .conn
+            .send_command_with_timeout(
+                "Runtime.evaluate",
+                json!({
+                    "expression": "document.readyState",
+                    "awaitPromise": false,
+                    "returnByValue": true,
+                }),
+                Some(&self.session_id),
+                timeout,
+            )
+            .await
+        else {
             return false;
         };
+        let state = result.pointer("/result/value").and_then(Value::as_str);
         matches!(
-            (wait, val.as_str()),
+            (wait, state),
             (LoadWait::DomContentLoaded, Some("interactive" | "complete"))
                 | (LoadWait::Load, Some("complete"))
         )

@@ -3,8 +3,9 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use doudou_cdp::parse_chrome_flags;
 use doudou_core::{
     DoudouError, Result, absolutize_path, assert_supported_identity_records, doudou_home, emit,
     initialize_roots, parse_selection, resolve_conversation, resolve_data_root, utc_now,
@@ -25,13 +26,32 @@ use crate::args::{
     SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand, VideosCommand,
 };
 
+tokio::task_local! {
+    static CLI_CHROME_FLAGS: Option<String>;
+}
+
+fn active_chrome_flags_raw() -> Option<String> {
+    CLI_CHROME_FLAGS
+        .try_with(Clone::clone)
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
 fn build_broker_client(
     home: &Path,
     data_root: &Path,
     profile: &str,
     fake: bool,
 ) -> Result<BrokerClient> {
-    let launcher = BrokerLauncher::current_exe(vec!["broker".to_owned(), "serve".to_owned()])?;
+    let mut prefix_args = Vec::new();
+    if let Some(raw_flags) = active_chrome_flags_raw() {
+        prefix_args.push(format!("--chrome-flags={raw_flags}"));
+    }
+    prefix_args.push("broker".to_owned());
+    prefix_args.push("serve".to_owned());
+    let launcher = BrokerLauncher::current_exe(prefix_args)?;
     Ok(BrokerClient::new(home, data_root, profile)?
         .with_fake_browser(fake)
         .with_launcher(launcher))
@@ -116,7 +136,22 @@ pub fn resolve_roots(cli: &Cli) -> Result<(std::path::PathBuf, std::path::PathBu
 /// Dispatch any parsed runtime command and return its structured JSON result payload.
 pub async fn dispatch(cli: &Cli) -> Result<Value> {
     let (home, data_root) = resolve_roots(cli)?;
-    dispatch_with_roots(&cli.command, &home, &data_root).await
+    dispatch_with_options(&cli.command, &home, &data_root, cli.chrome_flags.as_deref()).await
+}
+
+/// Dispatch a parsed command using explicit resolved `(home, data_root)` paths and optional `--chrome-flags`.
+pub async fn dispatch_with_options(
+    command: &Commands,
+    home: &Path,
+    data_root: &Path,
+    chrome_flags: Option<&str>,
+) -> Result<Value> {
+    CLI_CHROME_FLAGS
+        .scope(
+            chrome_flags.map(ToOwned::to_owned),
+            dispatch_with_roots(command, home, data_root),
+        )
+        .await
 }
 
 /// Dispatch a parsed command using explicit resolved `(home, data_root)` paths.
@@ -188,6 +223,9 @@ async fn handle_doctor(home: &Path, data_root: &Path, args: &DoctorArgs) -> Resu
     let mut options = DoctorOptions::new().with_launch_probe(args.launch_probe);
     if let Some(binary) = &args.chrome_binary {
         options = options.with_chrome_binary(binary.clone());
+    }
+    if let Some(raw_flags) = active_chrome_flags_raw() {
+        options = options.with_chrome_flags(parse_chrome_flags(&raw_flags));
     }
     let mut report = doctor(home, data_root, &options).await?;
     if let Some(profile_name) = &args.profile {
@@ -529,6 +567,94 @@ async fn handle_session_auth(
                 .await?;
             Ok(broker_result(&resp))
         }
+        SessionAuthCommand::Export {
+            profile,
+            output,
+            stdout,
+        } => {
+            if output.is_none() && !stdout {
+                return Err(DoudouError::new(
+                    "MISSING_ARGUMENT",
+                    "Specify --output <path> or --stdout to export auth cookies.",
+                ));
+            }
+            let output_path = output
+                .as_deref()
+                .map(|p| absolutize_path(p).display().to_string());
+            let client = build_broker_client(home, data_root, profile, false)?;
+            let resp = client
+                .request_async(
+                    "session.auth.export",
+                    json!({
+                        "output_path": output_path,
+                        "include_bundle": stdout,
+                    }),
+                    CommandSemantics::Control,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&resp))
+        }
+        SessionAuthCommand::Import {
+            profile,
+            input,
+            stdin,
+        } => {
+            let params = if *stdin {
+                use std::io::Read as _;
+                const MAX_STDIN_BYTES: usize = 2 * 1024 * 1024;
+                let mut raw = Vec::new();
+                let mut handle = std::io::stdin().take((MAX_STDIN_BYTES + 1) as u64);
+                handle.read_to_end(&mut raw).map_err(|err| {
+                    DoudouError::new(
+                        "IO_ERROR",
+                        format!("Failed reading auth cookie bundle from stdin: {err}"),
+                    )
+                })?;
+                if raw.len() > MAX_STDIN_BYTES {
+                    return Err(DoudouError::new(
+                        "AUTH_BUNDLE_INVALID",
+                        "Auth cookie bundle from stdin exceeds 2 MiB limit.",
+                    ));
+                }
+                let text = String::from_utf8(raw).map_err(|err| {
+                    DoudouError::new(
+                        "AUTH_BUNDLE_INVALID",
+                        format!("Auth cookie bundle from stdin is not valid UTF-8: {err}"),
+                    )
+                })?;
+                // Validate at CLI boundary before spawning or locking a broker.
+                let _ = doudou_runtime::features::parse_auth_bundle(&text)?;
+                json!({ "bundle_json": text })
+            } else if let Some(path) = input.as_deref() {
+                let abs = absolutize_path(path);
+                let text = std::fs::read_to_string(&abs).map_err(|err| {
+                    DoudouError::new(
+                        "IO_ERROR",
+                        format!("Failed reading auth cookie bundle {}: {err}", abs.display()),
+                    )
+                })?;
+                let _ = doudou_runtime::features::parse_auth_bundle(&text)?;
+                json!({ "input_path": abs.display().to_string() })
+            } else {
+                return Err(DoudouError::new(
+                    "MISSING_ARGUMENT",
+                    "Specify --input <path> or --stdin to import auth cookies.",
+                ));
+            };
+            let client = build_broker_client(home, data_root, profile, false)?;
+            let resp = client
+                .request_async(
+                    "session.auth.import",
+                    params,
+                    CommandSemantics::Control,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&resp))
+        }
     }
 }
 
@@ -606,6 +732,8 @@ async fn run_headless_login(
     terminal_qr: bool,
 ) -> Result<Value> {
     let client = build_broker_client(home, data_root, profile, false)?;
+    let bounded_timeout = timeout.clamp(1.0, 600.0);
+    let deadline = Instant::now() + Duration::from_secs_f64(bounded_timeout);
     let start_resp = client
         .request_async(
             "session.auth.start",
@@ -615,8 +743,9 @@ async fn run_headless_login(
             true,
         )
         .await?;
-    let mut started = broker_result(&start_resp);
-    if started.get("status").and_then(Value::as_str) == Some("qr_expired") {
+    let mut current = broker_result(&start_resp);
+    let mut refresh_count = 0u32;
+    if current.get("status").and_then(Value::as_str) == Some("qr_expired") {
         let refreshed_resp = client
             .request_async(
                 "session.auth.refresh_qr",
@@ -626,36 +755,69 @@ async fn run_headless_login(
                 true,
             )
             .await?;
-        started = broker_result(&refreshed_resp);
+        current = broker_result(&refreshed_resp);
+        refresh_count += 1;
     }
-    let state = started
-        .get("status")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if matches!(
-        state,
-        "authenticated" | "sms_required" | "verification_required" | "qr_expired"
-    ) {
-        return finalize_headless_login_result(started);
+
+    loop {
+        let state = current
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if matches!(
+            state,
+            "authenticated" | "sms_required" | "verification_required" | "qr_expired"
+        ) {
+            return finalize_headless_login_result(current);
+        }
+        emit(&json!({
+            "event": "qr_code",
+            "qr": current,
+            "refresh_count": refresh_count,
+        }));
+        maybe_print_terminal_qr(&current, terminal_qr, true);
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.as_secs_f64() < 1.0 {
+            return Err(DoudouError::new(
+                "AUTH_LOGIN_TIMEOUT",
+                format!(
+                    "Headless authentication for profile `{profile}` did not complete within {bounded_timeout:.0}s."
+                ),
+            ));
+        }
+        let wait_resp = client
+            .request_async(
+                "session.auth.wait",
+                json!({
+                    "timeout_seconds": remaining.as_secs_f64(),
+                    "auto_refresh": false,
+                }),
+                CommandSemantics::Control,
+                None,
+                true,
+            )
+            .await?;
+        let waited = broker_result(&wait_resp);
+        if waited.get("status").and_then(Value::as_str) == Some("qr_expired")
+            && refresh_count < 3
+            && deadline.saturating_duration_since(Instant::now()) >= Duration::from_secs(5)
+        {
+            refresh_count += 1;
+            let refreshed_resp = client
+                .request_async(
+                    "session.auth.refresh_qr",
+                    json!({}),
+                    CommandSemantics::Control,
+                    None,
+                    true,
+                )
+                .await?;
+            current = broker_result(&refreshed_resp);
+            continue;
+        }
+        return finalize_headless_login_result(waited);
     }
-    emit(&json!({
-        "event": "qr_code",
-        "qr": started,
-    }));
-    maybe_print_terminal_qr(&started, terminal_qr, true);
-    let wait_resp = client
-        .request_async(
-            "session.auth.wait",
-            json!({
-                "timeout_seconds": timeout,
-                "auto_refresh": false,
-            }),
-            CommandSemantics::Control,
-            None,
-            true,
-        )
-        .await?;
-    finalize_headless_login_result(broker_result(&wait_resp))
 }
 
 async fn handle_broker(home: &Path, data_root: &Path, command: &BrokerCommand) -> Result<Value> {
@@ -716,6 +878,9 @@ async fn handle_broker(home: &Path, data_root: &Path, command: &BrokerCommand) -
             .with_fake_browser(*fake_browser);
             if let Some(binary) = chrome_binary {
                 config = config.with_chrome_binary(binary.clone());
+            }
+            if let Some(raw_flags) = active_chrome_flags_raw() {
+                config = config.with_chrome_flags(parse_chrome_flags(&raw_flags));
             }
             let server = BrokerServer::start(config, Some(Arc::new(DefaultBrokerHandler))).await?;
             let descriptor = server.descriptor().clone();
@@ -1403,6 +1568,19 @@ mod tests {
     fn session_logout_alias_is_removed_and_session_close_parses() {
         assert!(Cli::try_parse_from(["doudou", "session", "logout", "--profile", "work"]).is_err());
         assert!(Cli::try_parse_from(["doudou", "session", "close", "--profile", "work"]).is_ok());
+
+        let parsed = Cli::try_parse_from([
+            "doudou",
+            "doctor",
+            "--launch-probe",
+            "--chrome-flags",
+            "--no-sandbox --disable-gpu",
+        ])
+        .expect("parse global --chrome-flags with hyphenated values");
+        assert_eq!(
+            parsed.chrome_flags.as_deref(),
+            Some("--no-sandbox --disable-gpu")
+        );
     }
 
     #[test]

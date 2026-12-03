@@ -18,7 +18,9 @@ pub use args::{
     PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs, SendBatchArgs,
     SessionAuthCommand, SessionCommand, VideoCommand, VideosCommand,
 };
-pub use dispatch::{command_name, dispatch, dispatch_with_roots, resolve_roots};
+pub use dispatch::{
+    command_name, dispatch, dispatch_with_options, dispatch_with_roots, resolve_roots,
+};
 pub use introspect::{
     ArgSchema, CLI_SCHEMA_VERSION, CommandSchema, ErrorCodeDoc, SearchMatch, SearchResponse,
     build_schema, error_code_catalog, format_search_text, search_cli,
@@ -160,7 +162,8 @@ pub async fn run_parsed(cli: &Cli) -> i32 {
         "version": env!("CARGO_PKG_VERSION"),
     }));
 
-    match dispatch_with_roots(&cli.command, &home, &data_root).await {
+    match dispatch_with_options(&cli.command, &home, &data_root, cli.chrome_flags.as_deref()).await
+    {
         Ok(result) => {
             let non_ok = matches!(
                 result.get("status").and_then(Value::as_str),

@@ -298,7 +298,15 @@ impl BrokerClient {
                 const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
                 cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | extra_flags);
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt as _;
+                let _ = extra_flags;
+                // Detach the long-lived broker into its own process group so parent shell/agent
+                // teardown signals (SIGINT/SIGHUP) do not kill an active headless auth session.
+                cmd.process_group(0);
+            }
+            #[cfg(not(any(windows, unix)))]
             let _ = extra_flags;
             Ok(cmd)
         };

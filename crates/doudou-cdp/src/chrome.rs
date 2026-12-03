@@ -1,19 +1,29 @@
 //! Cross-platform Chrome/Chromium/Edge discovery, version probing, and stealth launch.
 
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use doudou_core::{DoudouError, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
 /// Environment variable overriding Chrome/Chromium/Edge executable discovery.
 pub const CHROME_BIN_ENV: &str = "DOUDOU_CHROME_BIN";
+
+/// Environment variable supplying additional Chrome launch flags (e.g. `--no-sandbox`).
+pub const CHROME_FLAGS_ENV: &str = "DOUDOU_CHROME_FLAGS";
+
+/// Maximum Chrome stderr bytes retained in memory for startup failure diagnostics.
+const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
 
 /// Default startup timeout while waiting for `DevToolsActivePort` or `/json/version`.
 pub const DEFAULT_STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -150,6 +160,13 @@ impl ChromeLaunchOptions {
         self.extra_args.push(arg.into());
         self
     }
+
+    /// Append multiple extra Chrome CLI arguments.
+    #[must_use]
+    pub fn with_extra_args(mut self, args: impl IntoIterator<Item = String>) -> Self {
+        self.extra_args.extend(args);
+        self
+    }
 }
 
 /// Active Chrome `DevTools` Protocol WebSocket endpoint.
@@ -172,6 +189,7 @@ pub struct ChromeProcess {
     user_data_dir: PathBuf,
     mode: LaunchMode,
     endpoint: DevToolsEndpoint,
+    stderr_task: Option<JoinHandle<()>>,
 }
 
 impl ChromeProcess {
@@ -210,7 +228,7 @@ impl ChromeProcess {
         cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
 
         #[cfg(windows)]
@@ -235,18 +253,44 @@ impl ChromeProcess {
             }))
         })?;
 
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::<u8>::with_capacity(
+            MAX_CAPTURED_STDERR_BYTES,
+        )));
+        let stderr_task = child.stderr.take().map(|mut stderr| {
+            let buf = Arc::clone(&stderr_tail);
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 1024];
+                while let Ok(n) = stderr.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut guard = buf.lock().expect("chrome stderr buffer poisoned");
+                    for &byte in &chunk[..n] {
+                        if guard.len() == MAX_CAPTURED_STDERR_BYTES {
+                            guard.pop_front();
+                        }
+                        guard.push_back(byte);
+                    }
+                }
+            })
+        });
+
         let pid = child.id();
         let endpoint = match wait_for_devtools_endpoint(
             &mut child,
             &port_file,
             options.debugging_port,
             options.startup_timeout,
+            &stderr_tail,
         )
         .await
         {
             Ok(ep) => ep,
             Err(err) => {
                 let _ = child.kill().await;
+                if let Some(task) = stderr_task {
+                    task.abort();
+                }
                 return Err(err);
             }
         };
@@ -258,6 +302,7 @@ impl ChromeProcess {
             user_data_dir: options.user_data_dir,
             mode: options.mode,
             endpoint,
+            stderr_task,
         })
     }
 
@@ -298,6 +343,9 @@ impl ChromeProcess {
     pub async fn close(&mut self) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             if let Ok(Some(_)) = child.try_wait() {
+                if let Some(task) = self.stderr_task.take() {
+                    task.abort();
+                }
                 return Ok(());
             }
             if let Err(err) = child.kill().await
@@ -306,6 +354,9 @@ impl ChromeProcess {
                 warn!(error = %err, "failed to kill Chrome child process");
             }
             let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
+        }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
         }
         Ok(())
     }
@@ -316,14 +367,95 @@ impl Drop for ChromeProcess {
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
+        if let Some(task) = self.stderr_task.take() {
+            task.abort();
+        }
     }
+}
+
+/// Return `true` when the current process runs with effective UID `0` (root) on Unix.
+pub fn is_running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: `geteuid` is an async-signal-safe POSIX libc syscall taking no pointers
+        // and always returning the effective user ID of the calling process.
+        unsafe { geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Return `true` when running inside a Linux container (Docker or Podman).
+pub fn is_linux_container() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Parse whitespace-separated Chrome flags from `DOUDOU_CHROME_FLAGS` or `--chrome-flags`,
+/// honoring single- and double-quoted segments.
+pub fn parse_chrome_flags(raw: &str) -> Vec<String> {
+    let mut flags = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in raw.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    flags.push(std::mem::take(&mut current));
+                }
+            }
+            Some(_) | None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        flags.push(current);
+    }
+    flags
 }
 
 /// Build stealth Chrome CLI arguments from [`ChromeLaunchOptions`].
 ///
-/// Rejects `--enable-automation` in `extra_args` so automation flags can never leak.
+/// Merges `DOUDOU_CHROME_FLAGS`, auto-adds `--no-sandbox` when running as root on Unix and
+/// `--disable-dev-shm-usage` in root/container Linux environments, and rejects `--enable-automation`
+/// so automation flags can never leak.
 pub fn build_launch_args(options: &ChromeLaunchOptions) -> Result<Vec<String>> {
-    for arg in &options.extra_args {
+    let env_flags = std::env::var(CHROME_FLAGS_ENV).ok();
+    build_launch_args_with_env(
+        options,
+        env_flags.as_deref(),
+        is_running_as_root(),
+        is_linux_container(),
+    )
+}
+
+/// Build stealth Chrome CLI arguments with explicit environment and container/root flags.
+pub fn build_launch_args_with_env(
+    options: &ChromeLaunchOptions,
+    env_flags: Option<&str>,
+    running_as_root: bool,
+    in_linux_container: bool,
+) -> Result<Vec<String>> {
+    fn push_unique(args: &mut Vec<String>, flag: &str) {
+        if !args.iter().any(|existing| existing == flag) {
+            args.push(flag.to_owned());
+        }
+    }
+
+    let parsed_env = env_flags.map(parse_chrome_flags).unwrap_or_default();
+    for arg in parsed_env.iter().chain(options.extra_args.iter()) {
         if arg.eq_ignore_ascii_case(FORBIDDEN_AUTOMATION_FLAG)
             || arg
                 .to_ascii_lowercase()
@@ -355,7 +487,23 @@ pub fn build_launch_args(options: &ChromeLaunchOptions) -> Result<Vec<String>> {
         args.push("--headless=new".to_owned());
     }
 
-    args.extend(options.extra_args.iter().cloned());
+    if running_as_root {
+        push_unique(&mut args, "--no-sandbox");
+    }
+    if running_as_root || in_linux_container {
+        push_unique(&mut args, "--disable-dev-shm-usage");
+    }
+
+    for flag in parsed_env
+        .into_iter()
+        .chain(options.extra_args.iter().cloned())
+    {
+        if matches!(flag.as_str(), "--no-sandbox" | "--disable-dev-shm-usage") {
+            push_unique(&mut args, &flag);
+        } else {
+            args.push(flag);
+        }
+    }
     args.push("about:blank".to_owned());
     Ok(args)
 }
@@ -1044,11 +1192,22 @@ pub async fn poll_json_version(port: u16, timeout: Duration) -> Result<DevToolsE
     .with_details(json!({ "port": port, "last_error": last_error })))
 }
 
+fn read_stderr_tail(stderr_tail: &Mutex<VecDeque<u8>>) -> String {
+    let bytes: Vec<u8> = stderr_tail
+        .lock()
+        .expect("chrome stderr buffer poisoned")
+        .iter()
+        .copied()
+        .collect();
+    String::from_utf8_lossy(&bytes).trim().to_owned()
+}
+
 async fn wait_for_devtools_endpoint(
     child: &mut Child,
     port_file: &Path,
     configured_port: u16,
     timeout: Duration,
+    stderr_tail: &Mutex<VecDeque<u8>>,
 ) -> Result<DevToolsEndpoint> {
     let deadline = Instant::now() + timeout;
     let client = reqwest::Client::builder()
@@ -1060,10 +1219,17 @@ async fn wait_for_devtools_endpoint(
 
     while Instant::now() < deadline {
         if let Ok(Some(status)) = child.try_wait() {
-            return Err(DoudouError::new(
+            // Brief yield so the stderr reader task finishes flushing the final lines.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let tail = read_stderr_tail(stderr_tail);
+            let mut err = DoudouError::new(
                 "CHROME_LAUNCH_FAILED",
                 format!("Chrome exited prematurely before DevTools became ready: {status}"),
-            ));
+            );
+            if !tail.is_empty() {
+                err = err.with_details(json!({ "stderr_tail": tail }));
+            }
+            return Err(err);
         }
 
         if let Ok(content) = fs::read_to_string(port_file)
@@ -1116,14 +1282,21 @@ async fn wait_for_devtools_endpoint(
         poll_ms = (poll_ms * 2).min(100);
     }
 
+    let tail = read_stderr_tail(stderr_tail);
+    let mut details = json!({
+        "port_file": port_file.display().to_string(),
+        "configured_port": configured_port,
+    });
+    if !tail.is_empty()
+        && let Some(obj) = details.as_object_mut()
+    {
+        obj.insert("stderr_tail".to_owned(), json!(tail));
+    }
     Err(DoudouError::new(
         "DEVTOOLS_DISCOVERY_TIMEOUT",
         "Chrome started, but neither DevToolsActivePort nor /json/version became ready before timeout.",
     )
-    .with_details(json!({
-        "port_file": port_file.display().to_string(),
-        "configured_port": configured_port,
-    })))
+    .with_details(details))
 }
 
 #[cfg(test)]
@@ -1167,6 +1340,60 @@ mod tests {
                 .with_extra_arg("--enable-automation");
         let err = build_launch_args(&opts).expect_err("must reject --enable-automation");
         assert_eq!(err.code, "CHROME_STEALTH_VIOLATION");
+    }
+
+    #[test]
+    fn build_launch_args_supports_root_container_and_env_flags() {
+        assert_eq!(
+            parse_chrome_flags(
+                " --no-sandbox  --proxy-server=\"http://127.0.0.1:7890\" '--foo=a b' "
+            ),
+            vec![
+                "--no-sandbox".to_owned(),
+                "--proxy-server=http://127.0.0.1:7890".to_owned(),
+                "--foo=a b".to_owned(),
+            ]
+        );
+
+        let opts =
+            ChromeLaunchOptions::new(PathBuf::from("/tmp/browser-data"), LaunchMode::Headless)
+                .with_extra_arg("--no-sandbox");
+        let root_args =
+            build_launch_args_with_env(&opts, Some("--disable-gpu --no-sandbox"), true, false)
+                .expect("root args");
+        assert_eq!(
+            root_args.iter().filter(|a| *a == "--no-sandbox").count(),
+            1,
+            "must deduplicate --no-sandbox"
+        );
+        assert_eq!(
+            root_args
+                .iter()
+                .filter(|a| *a == "--disable-dev-shm-usage")
+                .count(),
+            1,
+            "root should auto-add --disable-dev-shm-usage"
+        );
+        assert!(root_args.contains(&"--disable-gpu".to_owned()));
+
+        let container_args = build_launch_args_with_env(
+            &ChromeLaunchOptions::new(PathBuf::from("/tmp/b"), LaunchMode::Headless),
+            None,
+            false,
+            true,
+        )
+        .expect("container args");
+        assert!(!container_args.contains(&"--no-sandbox".to_owned()));
+        assert!(container_args.contains(&"--disable-dev-shm-usage".to_owned()));
+
+        let forbidden = build_launch_args_with_env(
+            &ChromeLaunchOptions::new(PathBuf::from("/tmp/b"), LaunchMode::Headless),
+            Some("--no-sandbox --enable-automation"),
+            false,
+            false,
+        )
+        .expect_err("must reject --enable-automation in env flags");
+        assert_eq!(forbidden.code, "CHROME_STEALTH_VIOLATION");
     }
 
     #[test]

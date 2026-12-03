@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::broker::server::BrokerHandler;
-use crate::features::{auth, chat, diagnostics, video};
+use crate::features::{auth, auth_transfer, chat, diagnostics, video};
 use crate::reads::chat::refresh_session_index;
 
 /// Production broker command router matching Python's `features/broker.py::dispatch`.
@@ -46,6 +46,12 @@ impl BrokerHandler for DefaultBrokerHandler {
             }
             "session.auth.wait" => {
                 auth::auth_wait(session, home, data_root, profile_name, params).await?
+            }
+            "session.auth.export" => {
+                auth_transfer::auth_export(session, home, data_root, profile_name, params).await?
+            }
+            "session.auth.import" => {
+                auth_transfer::auth_import(session, home, data_root, profile_name, params).await?
             }
             "session.refresh" => {
                 let is_fake = {

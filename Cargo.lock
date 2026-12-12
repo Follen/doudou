@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-cdp"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -400,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-cli"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "clap",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-core"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "dirs",
@@ -433,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-protocol"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "aes-gcm",
  "doudou-core",
@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-runtime"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "doudou-storage"
-version = "0.3.3"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "doudou-core",

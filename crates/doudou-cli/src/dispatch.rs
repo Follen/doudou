@@ -1357,8 +1357,84 @@ async fn handle_videos(home: &Path, data_root: &Path, command: &VideosCommand) -
     }
 }
 
+fn publish_json(raw: &str) -> Result<Value> {
+    let contents = if let Some(path) = raw.strip_prefix('@') {
+        std::fs::read_to_string(path).map_err(|err| {
+            DoudouError::new("INVALID_PARAMS", format!("Cannot read {path}: {err}"))
+        })?
+    } else {
+        raw.to_owned()
+    };
+    serde_json::from_str(contents.trim_start_matches('\u{feff}'))
+        .map_err(|err| DoudouError::new("INVALID_PARAMS", format!("Invalid publish JSON: {err}")))
+}
+
 async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> Result<Value> {
     match command {
+        VideoCommand::Publish { args: a } => {
+            let confirmed = a
+                .confirm
+                .then(|| require_plan_id(a.plan_id.as_deref()))
+                .transpose()?;
+            let profile = a.profile.as_deref().ok_or_else(|| {
+                DoudouError::new("MISSING_ARGUMENT", "Publishing requires --profile.")
+            })?;
+            if let Some(id) = confirmed {
+                let client = build_broker_client(home, data_root, profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.publish.execute",
+                        json!({"plan_id":id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let path = a.file.as_ref().ok_or_else(|| {
+                DoudouError::new("VIDEO_FILE_NOT_FOUND", "Preview requires --file.")
+            })?;
+            let mut payload = json!({"video_path":path,"cover_path":a.cover,"horizontal_cover_path":a.horizontal_cover,
+                "title":a.title,"caption":a.caption,"tags":a.tags,"cover_delay":a.cover_delay,"visibility":a.visibility.as_str(),
+                "allow_download":a.allow_download,"schedule_at":a.schedule_at,"poi_id":a.poi_id,"poi_name":a.poi_name,
+                "mix_id":a.mix_id,"mix_order":a.mix_order,"hotspot":a.hotspot,"music_id":a.music_id,"sync_toutiao":a.sync_toutiao});
+            for (key, raw) in [
+                ("declaration", &a.declare_json),
+                ("chapters", &a.chapters_json),
+                ("extra_item_patch", &a.extra_json),
+            ] {
+                if let Some(raw) = raw {
+                    let value = publish_json(raw)?;
+                    if value.is_null() {
+                        return Err(DoudouError::new(
+                            "INVALID_PARAMS",
+                            format!("{key} cannot be null."),
+                        ));
+                    }
+                    payload[key] = value;
+                }
+            }
+            doudou_runtime::features::video::plan_publish(home, data_root, profile, &payload)
+        }
+        VideoCommand::Works {
+            profile,
+            status,
+            count,
+            cursor,
+        } => {
+            let client = build_broker_client(home, data_root, profile, false)?;
+            let response = client
+                .request_async(
+                    "video.works.list",
+                    json!({"status":status,"count":count,"cursor":cursor}),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
         VideoCommand::Collect {
             profile,
             sec_uid,

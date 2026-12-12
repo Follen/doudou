@@ -1,5 +1,7 @@
 //! Video feature services (identity, videos, video detail/comments, comment interactions).
 
+pub mod publish;
+pub use publish::{execute_publish, execute_publish_with, list_creator_works, plan_publish};
 pub mod service;
 
 pub use service::{

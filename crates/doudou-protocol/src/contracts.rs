@@ -8,6 +8,14 @@ pub const WEB_PROTOCOL_VERSION: &str = "2026-08-02.1";
 /// Versioned Web API endpoint lookup.
 pub fn web_path(key: &str) -> Option<&'static str> {
     match key {
+        "creator_user_info" => Some("/web/api/media/user/info/"),
+        "creator_upload_auth" => Some("/web/api/media/upload/auth/v5/"),
+        "creator_video_enable" => Some("/web/api/media/video/enable/"),
+        "creator_video_transend" => Some("/web/api/media/video/transend/"),
+        "creator_aweme_create_v2" => Some("/web/api/media/aweme/create_v2/"),
+        "creator_work_list" => Some("/janus/douyin/creator/pc/work_list"),
+        "creator_item_info" => Some("/web/api/media/item/info/"),
+        "creator_hashtag_sug" => Some("/aweme/v1/search/challengesug/"),
         "video_list" => Some("/aweme/v1/web/aweme/post/"),
         "video_detail" => Some("/aweme/v1/web/aweme/detail/"),
         "comment_root" => Some("/aweme/v1/web/comment/list/"),

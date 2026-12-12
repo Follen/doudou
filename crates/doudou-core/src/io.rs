@@ -28,6 +28,17 @@ pub fn random_id(prefix: &str) -> String {
     format!("{prefix}-{stamp}-{}", hex::encode(bytes))
 }
 
+/// Hash a stream without holding an entire media file in memory.
+pub fn sha256_reader(mut reader: impl std::io::Read) -> std::io::Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut reader, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+pub fn sha256_file(path: &Path) -> std::io::Result<String> {
+    sha256_reader(File::open(path)?).map(hex::encode)
+}
+
 /// Compute lowercase hex SHA-256 of raw bytes.
 pub fn sha256_bytes(value: &[u8]) -> String {
     let mut hasher = Sha256::new();

@@ -837,6 +837,7 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
             .to_string(),
         serde_json::json!({"id": 42, "args": "doctor"}).to_string(),
         "not-valid-json".to_owned(),
+        json!({"id":"publish","args":["video","publish","--profile","work"]}).to_string(),
         serde_json::json!({"id": "5", "args": ["broker", "status", "--profile", "work"]})
             .to_string(),
     ];
@@ -854,7 +855,7 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
         String::from_utf8_lossy(&output.stderr)
     );
     let responses = parse_ndjson(&output.stdout);
-    assert_eq!(responses.len(), 7, "responses: {responses:?}");
+    assert_eq!(responses.len(), 8, "responses: {responses:?}");
     assert_eq!(responses[0]["id"], "1");
     assert_eq!(responses[0]["ok"], true);
     assert_eq!(responses[0]["result"]["schema"], "doudou.doctor.v2");
@@ -878,7 +879,220 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
     assert_eq!(responses[5]["ok"], false);
     assert_eq!(responses[5]["error"]["code"], "INVALID_JSON");
 
-    assert_eq!(responses[6]["id"], "5");
-    assert_eq!(responses[6]["ok"], true);
-    assert_eq!(responses[6]["result"]["running"], false);
+    assert_eq!(responses[6]["error"]["code"], "STDIO_READ_ONLY");
+    assert_eq!(responses[7]["id"], "5");
+    assert_eq!(responses[7]["ok"], true);
+    assert_eq!(responses[7]["result"]["running"], false);
+}
+
+#[test]
+fn creator_discovery_and_offline_preview() {
+    let search = run_doudou(&["cli", "search", "publish"]);
+    assert!(String::from_utf8_lossy(&search.stdout).contains("video publish"));
+    for (name, broker, write) in [
+        ("publish", "video.publish.execute", true),
+        ("works", "video.works.list", false),
+    ] {
+        let schema = run_doudou(&["cli", "schema", "video", name]);
+        let doc: Value = serde_json::from_slice(&schema.stdout).unwrap();
+        assert_eq!(doc["command"]["broker_command"], broker);
+        assert_eq!(doc["command"]["two_phase_write"], write);
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let run = |args: &[&str]| {
+        let output = Command::new(doudou_bin())
+            .args(home_data_args(&home, &data))
+            .args(["video", "publish", "--profile", "work"])
+            .args(args)
+            .output()
+            .unwrap();
+        parse_ndjson(&output.stdout).pop().unwrap()
+    };
+    let bare = Command::new(doudou_bin())
+        .args(home_data_args(&home, &data))
+        .args(["video", "publish", "--confirm"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        parse_ndjson(&bare.stdout).last().unwrap()["code"],
+        "PLAN_ID_REQUIRED"
+    );
+    assert_eq!(run(&["--confirm"])["code"], "PLAN_ID_REQUIRED");
+    assert_eq!(
+        run(&["--file", "missing-video-123.mp4"])["code"],
+        "VIDEO_FILE_NOT_FOUND"
+    );
+    create_profile(&home, &data, "work", None).unwrap();
+    let path = dir.path().join("clip.mp4");
+    fs::write(&path, b"video").unwrap();
+    let declaration = dir.path().join("declare.json");
+    fs::write(&declaration, r#"{"sample":true}"#).unwrap();
+    let event = run(&[
+        "--file",
+        path.to_str().unwrap(),
+        "--tags",
+        "a,b",
+        "--tags",
+        "c",
+        "--declare-json",
+        &format!("@{}", declaration.display()),
+        "--chapters-json",
+        "[]",
+    ]);
+    let plan = &event["result"]["plan"];
+    assert_eq!(plan["operation"], "video.publish", "{event}");
+    assert_eq!(plan["payload"]["tags"], json!(["a", "b", "c"]));
+    assert_eq!(plan["payload"]["declaration"]["sample"], true);
+    assert_eq!(plan["payload"]["visibility"], "private");
+}
+
+#[test]
+fn bit_style_root_help_cjk_search_tree_errors_and_grouped_help_work() {
+    // 1. Bare invocation prints the scannable root overview and exits 0
+    let bare = run_doudou(&[]);
+    assert!(bare.status.success(), "bare `doudou` must exit 0");
+    let bare_stdout = String::from_utf8_lossy(&bare.stdout);
+    for expected in [
+        "DOUDOU",
+        "核心模块 Commands",
+        "全局选项 Global Options",
+        "快捷示例 Quick Start",
+        "video",
+        "cli",
+        "--home",
+        "--data-root",
+    ] {
+        assert!(
+            bare_stdout.contains(expected),
+            "bare root help missing `{expected}`:\n{bare_stdout}"
+        );
+    }
+
+    // 2. Bilingual / CJK intent search ranks `video publish` first for "发视频" and "封面"
+    for query in ["发视频", "封面", "定时发布"] {
+        let res = run_doudou(&["cli", "search", query, "--json"]);
+        assert!(res.status.success(), "search `{query}` failed");
+        let doc: Value = serde_json::from_slice(&res.stdout).expect("valid search JSON");
+        let top = doc["matches"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|m| m["path"].as_str());
+        assert_eq!(
+            top,
+            Some("video publish"),
+            "query `{query}` should rank `video publish` first: {doc}"
+        );
+    }
+
+    // 3. `cli tree` text + filtered JSON
+    let tree_text = run_doudou(&["cli", "tree"]);
+    assert!(tree_text.status.success());
+    let tree_stdout = String::from_utf8_lossy(&tree_text.stdout);
+    assert!(tree_stdout.contains("doudou video publish"));
+    assert!(tree_stdout.contains("2-phase write"));
+
+    let tree_writes = run_doudou(&["cli", "tree", "--filter", "write", "--json"]);
+    assert!(tree_writes.status.success());
+    let tree_doc: Value = serde_json::from_slice(&tree_writes.stdout).expect("valid tree JSON");
+    assert_eq!(tree_doc["schema"], "doudou.cli-tree.v1");
+    assert_eq!(tree_doc["filter"], "write");
+    let mut write_paths = Vec::new();
+    for group in tree_doc["groups"].as_array().expect("groups") {
+        for cmd in group["commands"].as_array().expect("commands") {
+            assert_eq!(
+                cmd["semantics"], "write",
+                "non-write command in write filter: {cmd}"
+            );
+            if let Some(p) = cmd["path"].as_str() {
+                write_paths.push(p.to_owned());
+            }
+        }
+    }
+    assert!(write_paths.iter().any(|p| p == "video publish"));
+    assert!(write_paths.iter().any(|p| p == "protocol send"));
+
+    // 4. `cli errors` cross-references related commands
+    let errs = run_doudou(&["cli", "errors", "WRITE_RESULT_UNKNOWN", "--json"]);
+    assert!(errs.status.success());
+    let err_doc: Value = serde_json::from_slice(&errs.stdout).expect("valid errors JSON");
+    assert_eq!(err_doc["schema"], "doudou.cli-errors.v1");
+    let entry = err_doc["errors"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["code"] == "WRITE_RESULT_UNKNOWN"))
+        .expect("WRITE_RESULT_UNKNOWN entry");
+    let cmds: Vec<&str> = entry["commands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(cmds.contains(&"video publish"), "commands: {cmds:?}");
+    assert!(cmds.contains(&"protocol send"), "commands: {cmds:?}");
+
+    // 5. Enriched `cli schema video publish` exposes headings, value details, env vars, workflow & readback
+    let schema = run_doudou(&["cli", "schema", "video", "publish"]);
+    assert!(schema.status.success());
+    let schema_doc: Value = serde_json::from_slice(&schema.stdout).expect("valid schema JSON");
+    assert_eq!(schema_doc["command"]["readback_command"], "video works");
+    assert!(
+        schema_doc["command"]["workflow"]
+            .as_array()
+            .is_some_and(|w| w.len() >= 2)
+    );
+    assert!(schema_doc["command"]["zh_summary"].is_string());
+    let vis_arg = schema_doc["command"]["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .find(|a| a["long"] == "visibility")
+        .expect("--visibility arg");
+    assert_eq!(vis_arg["help_heading"], "Publishing");
+    assert_eq!(
+        vis_arg["possible_value_details"].as_array().map(Vec::len),
+        Some(3)
+    );
+    let home_global = schema_doc["global_flags"]
+        .as_array()
+        .expect("global_flags")
+        .iter()
+        .find(|a| a["long"] == "home")
+        .expect("--home global flag");
+    assert_eq!(home_global["env"], "DOUDOU_HOME");
+    assert_eq!(home_global["help_heading"], "Global Options");
+
+    // 6. Grouped subcommand help separates command options from Global Options
+    let pub_help = run_doudou(&["video", "publish", "--help"]);
+    assert!(pub_help.status.success());
+    let pub_help_stdout = String::from_utf8_lossy(&pub_help.stdout);
+    for heading in [
+        "Target:",
+        "Metadata:",
+        "Cover:",
+        "Publishing:",
+        "Two-Phase Confirmation:",
+        "Global Options:",
+    ] {
+        assert!(
+            pub_help_stdout.contains(heading),
+            "`video publish --help` missing heading `{heading}`:\n{pub_help_stdout}"
+        );
+    }
+
+    // 7. Unknown subcommand and malformed global flags preserve exit code 2 and append a discovery tip
+    let bad = run_doudou(&["nonexistent-subcmd"]);
+    assert_eq!(bad.status.code(), Some(2));
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("doudou cli search") && bad_stderr.contains("doudou cli tree"),
+        "expected self-discovery tip on parse error stderr:\n{bad_stderr}"
+    );
+
+    let missing_val = run_doudou(&["--home", "--data-root"]);
+    assert_eq!(
+        missing_val.status.code(),
+        Some(2),
+        "`doudou --home --data-root` must fail parsing with exit code 2, not print root help"
+    );
 }

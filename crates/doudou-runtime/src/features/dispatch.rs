@@ -115,6 +115,18 @@ impl BrokerHandler for DefaultBrokerHandler {
                 video::videos(session, home, data_root, profile_name, params).await?
             }
             "video.collect" => video::video(session, home, data_root, profile_name, params).await?,
+            "video.publish.preview" => video::plan_publish(
+                home,
+                data_root,
+                profile_name,
+                params.get("payload").unwrap_or(params),
+            )?,
+            "video.publish.execute" => {
+                video::execute_publish(session, home, data_root, profile_name, params).await?
+            }
+            "video.works.list" => {
+                video::list_creator_works(session, home, data_root, profile_name, params).await?
+            }
             "video.interaction.preview" => {
                 let operation = params
                     .get("operation")

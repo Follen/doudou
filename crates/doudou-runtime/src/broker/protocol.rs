@@ -35,6 +35,13 @@ pub const DETERMINISTIC_WRITE_ERRORS: &[&str] = &[
     "PLAN_OPERATION_MISMATCH",
     "INVALID_PLAN_TRANSITION",
     "IMAGE_NOT_FOUND",
+    "VIDEO_FILE_NOT_FOUND",
+    "VIDEO_FILE_TOO_LARGE",
+    "CREATOR_AUTH_UNAVAILABLE",
+    "UPLOAD_FAILED",
+    "TRANSCODE_TIMEOUT",
+    "WRITE_VERIFICATION_REQUIRED",
+    "VIDEO_WRITE_FAILED",
     "COMPOSER_PLAN_MISMATCH",
     "CHAT_COMPOSER_NOT_EMPTY",
     "COMMENT_EDITOR_NOT_EMPTY",
@@ -191,6 +198,7 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
     match command {
         "conversations.refresh" | "messages.collect" | "identity.resolve" => 690.0,
         "page.doctor" => 780.0,
+        "video.publish.execute" => 600.0,
         "videos.collect" | "video.collect" => MAX_COMMAND_TIMEOUT_SECONDS,
         "chat.send.batch.execute" => {
             let tasks = params

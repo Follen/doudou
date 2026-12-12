@@ -10,6 +10,7 @@ pub fn web_path(key: &str) -> Option<&'static str> {
     match key {
         "creator_user_info" => Some("/web/api/media/user/info/"),
         "creator_upload_auth" => Some("/web/api/media/upload/auth/v5/"),
+        "creator_video_enable" => Some("/web/api/media/video/enable/"),
         "creator_video_transend" => Some("/web/api/media/video/transend/"),
         "creator_aweme_create_v2" => Some("/web/api/media/aweme/create_v2/"),
         "creator_work_list" => Some("/janus/douyin/creator/pc/work_list"),

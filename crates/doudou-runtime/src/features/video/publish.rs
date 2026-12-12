@@ -273,6 +273,16 @@ async fn submit(
         .build()
         .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
     let video = upload_video_to_vod(&client, endpoints, &sts, &uid, &o.video_path).await?;
+    let _ = get_json(
+        session,
+        "creator_video_enable",
+        &[
+            ("video_id", &video.vid),
+            ("aid", "1128"),
+            ("cookie_enabled", "true"),
+        ],
+    )
+    .await;
     let mut cover = CoverConfig {
         poster_delay: o.cover_delay,
         ..Default::default()
@@ -621,6 +631,7 @@ mod tests {
             let (endpoints, server) = mock_upload(multipart, with_cover).await;
             page.push_fetch_result("user/info", Ok(response(&json!({"uid":"7"}))));
             page.push_fetch_result("upload/auth",Ok(response(&json!({"auth":json!({"AccessKeyID":"a","SecretAccessKey":"b","SessionToken":"c"}).to_string()}))));
+            page.push_fetch_result("video/enable", Ok(response(&json!({"status_code":0}))));
             page.push_fetch_result(
                 "transend",
                 Ok(response(

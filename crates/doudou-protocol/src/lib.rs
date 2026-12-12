@@ -1,6 +1,8 @@
 //! Douyin IM Protobuf, Web API contracts, response classifiers, and AES-GCM media verification.
 
 pub mod contracts;
+pub mod creator;
+pub use creator::*;
 pub mod im;
 pub mod media;
 pub mod protobuf;

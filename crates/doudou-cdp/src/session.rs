@@ -19,6 +19,7 @@ use crate::chrome::{ChromeLaunchOptions, DEFAULT_STARTUP_TIMEOUT, LaunchMode};
 /// Douyin origins inspected when exporting or clearing authenticated cookies.
 pub const DOUYIN_COOKIE_URLS: &[&str] = &[
     "https://www.douyin.com/",
+    "https://creator.douyin.com/",
     "https://imapi.douyin.com/",
     "https://sso.douyin.com/",
     "https://douyin.com/",
@@ -899,7 +900,26 @@ impl ChromeSession {
             .with_header("Accept", "application/json, text/plain, */*")
             .with_header("x-secsdk-csrf-token", csrf_token)
             .with_no_redirect();
-        self.page_fetch(&request).await.map_err(|err| {
+        self.submit_once(&request).await
+    }
+
+    pub async fn post_json_with_csrf(
+        &mut self,
+        url: &str,
+        body_json: &str,
+        csrf_token: &str,
+    ) -> Result<FetchResponse> {
+        let request = FetchRequest::post_bytes(url, "application/json", body_json.as_bytes())
+            .with_response_kind(crate::cdp::FetchResponseKind::Text)
+            .with_header("accept", "application/json, text/plain, */*")
+            .with_header("x-secsdk-csrf-token", csrf_token)
+            .with_no_redirect();
+        self.submit_once(&request).await
+    }
+
+    async fn submit_once(&mut self, request: &FetchRequest) -> Result<FetchResponse> {
+        let url = &request.url;
+        self.page_fetch(request).await.map_err(|err| {
             DoudouError::new(
                 "WRITE_RESULT_UNKNOWN",
                 format!(
@@ -1189,7 +1209,12 @@ fn validate_douyin_fetch_url(raw_url: &str) -> Result<()> {
         )
     })?;
     let host = parsed.host_str().unwrap_or_default();
-    if parsed.scheme() != "https" || !(host == "www.douyin.com" || host == "imapi.douyin.com") {
+    if parsed.scheme() != "https"
+        || !matches!(
+            host,
+            "www.douyin.com" | "imapi.douyin.com" | "creator.douyin.com"
+        )
+    {
         return Err(DoudouError::new(
             "PROTOCOL_ENDPOINT_INVALID",
             "Only supported Douyin page-context protocol endpoints are allowed.",
@@ -1451,8 +1476,22 @@ mod tests {
             .await
             .unwrap();
 
+        let url = "https://creator.douyin.com/web/api/media/aweme/create_v2/";
+        assert!(validate_douyin_fetch_url(url).is_ok());
+        assert!(validate_douyin_fetch_url("https://creator.douyin.com.invalid/").is_err());
+        page.push_fetch_result("create_v2", Err(DoudouError::new("TIMEOUT", "timeout")));
+        let err = session
+            .post_json_with_csrf(url, "{}", "token")
+            .await
+            .unwrap_err();
+        assert!(err.is_write_started());
+        assert_eq!(err.code, "WRITE_RESULT_UNKNOWN");
         let recorded = page.fetches();
-        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded.len(), 3);
+        assert!(recorded[2].no_redirect);
+        assert_eq!(recorded[2].headers["x-secsdk-csrf-token"], "token");
+        assert_eq!(recorded[2].headers["content-type"], "application/json");
+        assert_eq!(recorded[2].body_base64.as_deref(), Some("e30="));
         assert!(recorded[0].no_redirect);
         assert!(recorded[1].no_redirect);
 

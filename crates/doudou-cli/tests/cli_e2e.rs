@@ -1080,12 +1080,19 @@ fn bit_style_root_help_cjk_search_tree_errors_and_grouped_help_work() {
         );
     }
 
-    // 7. Unknown subcommand preserves exit code 2 and appends a discovery tip
+    // 7. Unknown subcommand and malformed global flags preserve exit code 2 and append a discovery tip
     let bad = run_doudou(&["nonexistent-subcmd"]);
     assert_eq!(bad.status.code(), Some(2));
     let bad_stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(
         bad_stderr.contains("doudou cli search") && bad_stderr.contains("doudou cli tree"),
         "expected self-discovery tip on parse error stderr:\n{bad_stderr}"
+    );
+
+    let missing_val = run_doudou(&["--home", "--data-root"]);
+    assert_eq!(
+        missing_val.status.code(),
+        Some(2),
+        "`doudou --home --data-root` must fail parsing with exit code 2, not print root help"
     );
 }

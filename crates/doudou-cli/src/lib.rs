@@ -65,11 +65,27 @@ where
 }
 
 fn is_root_overview_request(args: &[std::ffi::OsString]) -> bool {
+    if args.len() <= 1 {
+        return true;
+    }
     let mut idx = 1usize;
     while idx < args.len() {
         let arg = args[idx].to_string_lossy();
-        if arg == "--home" || arg == "--data-root" || arg == "--chrome-flags" {
-            if idx + 1 >= args.len() {
+        if arg == "--home" || arg == "--data-root" {
+            let Some(next) = args.get(idx + 1).map(|v| v.to_string_lossy()) else {
+                return false;
+            };
+            if next.starts_with('-') {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if arg == "--chrome-flags" {
+            let Some(next) = args.get(idx + 1).map(|v| v.to_string_lossy()) else {
+                return false;
+            };
+            if matches!(next.as_ref(), "-h" | "--help") {
                 return false;
             }
             idx += 2;
@@ -90,7 +106,7 @@ fn is_root_overview_request(args: &[std::ffi::OsString]) -> bool {
         }
         return false;
     }
-    true
+    false
 }
 
 fn parse_cli_or_exit(raw_args: Vec<std::ffi::OsString>) -> std::result::Result<Cli, i32> {

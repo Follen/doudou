@@ -837,6 +837,7 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
             .to_string(),
         serde_json::json!({"id": 42, "args": "doctor"}).to_string(),
         "not-valid-json".to_owned(),
+        json!({"id":"publish","args":["video","publish","--profile","work"]}).to_string(),
         serde_json::json!({"id": "5", "args": ["broker", "status", "--profile", "work"]})
             .to_string(),
     ];
@@ -854,7 +855,7 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
         String::from_utf8_lossy(&output.stderr)
     );
     let responses = parse_ndjson(&output.stdout);
-    assert_eq!(responses.len(), 7, "responses: {responses:?}");
+    assert_eq!(responses.len(), 8, "responses: {responses:?}");
     assert_eq!(responses[0]["id"], "1");
     assert_eq!(responses[0]["ok"], true);
     assert_eq!(responses[0]["result"]["schema"], "doudou.doctor.v2");
@@ -878,7 +879,71 @@ fn stdio_session_runs_multiple_read_commands_in_one_process_and_recovers_from_er
     assert_eq!(responses[5]["ok"], false);
     assert_eq!(responses[5]["error"]["code"], "INVALID_JSON");
 
-    assert_eq!(responses[6]["id"], "5");
-    assert_eq!(responses[6]["ok"], true);
-    assert_eq!(responses[6]["result"]["running"], false);
+    assert_eq!(responses[6]["error"]["code"], "STDIO_READ_ONLY");
+    assert_eq!(responses[7]["id"], "5");
+    assert_eq!(responses[7]["ok"], true);
+    assert_eq!(responses[7]["result"]["running"], false);
+}
+
+#[test]
+fn creator_discovery_and_offline_preview() {
+    let search = run_doudou(&["cli", "search", "publish"]);
+    assert!(String::from_utf8_lossy(&search.stdout).contains("video publish"));
+    for (name, broker, write) in [
+        ("publish", "video.publish.execute", true),
+        ("works", "video.works.list", false),
+    ] {
+        let schema = run_doudou(&["cli", "schema", "video", name]);
+        let doc: Value = serde_json::from_slice(&schema.stdout).unwrap();
+        assert_eq!(doc["command"]["broker_command"], broker);
+        assert_eq!(doc["command"]["two_phase_write"], write);
+    }
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    let run = |args: &[&str]| {
+        let output = Command::new(doudou_bin())
+            .args(home_data_args(&home, &data))
+            .args(["video", "publish", "--profile", "work"])
+            .args(args)
+            .output()
+            .unwrap();
+        parse_ndjson(&output.stdout).pop().unwrap()
+    };
+    let bare = Command::new(doudou_bin())
+        .args(home_data_args(&home, &data))
+        .args(["video", "publish", "--confirm"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        parse_ndjson(&bare.stdout).last().unwrap()["code"],
+        "PLAN_ID_REQUIRED"
+    );
+    assert_eq!(run(&["--confirm"])["code"], "PLAN_ID_REQUIRED");
+    assert_eq!(
+        run(&["--file", "missing-video-123.mp4"])["code"],
+        "VIDEO_FILE_NOT_FOUND"
+    );
+    create_profile(&home, &data, "work", None).unwrap();
+    let path = dir.path().join("clip.mp4");
+    fs::write(&path, b"video").unwrap();
+    let declaration = dir.path().join("declare.json");
+    fs::write(&declaration, r#"{"sample":true}"#).unwrap();
+    let event = run(&[
+        "--file",
+        path.to_str().unwrap(),
+        "--tags",
+        "a,b",
+        "--tags",
+        "c",
+        "--declare-json",
+        &format!("@{}", declaration.display()),
+        "--chapters-json",
+        "[]",
+    ]);
+    let plan = &event["result"]["plan"];
+    assert_eq!(plan["operation"], "video.publish", "{event}");
+    assert_eq!(plan["payload"]["tags"], json!(["a", "b", "c"]));
+    assert_eq!(plan["payload"]["declaration"]["sample"], true);
+    assert_eq!(plan["payload"]["visibility"], "private");
 }

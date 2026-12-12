@@ -61,7 +61,10 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
                     command: SessionAuthCommand::Status { .. }
                 }
         ),
-        Commands::Video { command } => matches!(command, VideoCommand::Collect { .. }),
+        Commands::Video { command } => matches!(
+            command,
+            VideoCommand::Collect { .. } | VideoCommand::Works { .. }
+        ),
         Commands::Chat { command } => matches!(command, ChatCommand::Diagnose(_)),
         Commands::Protocol { .. } | Commands::Stdio => false,
     }

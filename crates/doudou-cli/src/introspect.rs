@@ -562,6 +562,42 @@ fn command_contract(path: &str) -> CommandContract {
             ],
             keywords: &["aweme", "comments", "replies", "detail", "cover"],
         },
+        "video publish" => CommandContract {
+            semantics: "write",
+            broker_command: Some("video.publish.execute"),
+            two_phase_write: true,
+            error_codes: &[
+                "PLAN_ID_REQUIRED",
+                "PLAN_ALREADY_USED",
+                "PLAN_DRIFTED",
+                "IMAGE_NOT_FOUND",
+                "VIDEO_FILE_NOT_FOUND",
+                "VIDEO_FILE_TOO_LARGE",
+                "CREATOR_AUTH_UNAVAILABLE",
+                "UPLOAD_FAILED",
+                "TRANSCODE_TIMEOUT",
+                "WRITE_VERIFICATION_REQUIRED",
+                "VIDEO_WRITE_FAILED",
+                "WRITE_RESULT_UNKNOWN",
+            ],
+            keywords: &[
+                "publish",
+                "upload",
+                "creator",
+                "cover",
+                "schedule",
+                "visibility",
+                "hashtag",
+                "confirm",
+            ],
+        },
+        "video works" => CommandContract {
+            semantics: "read",
+            broker_command: Some("video.works.list"),
+            two_phase_write: false,
+            error_codes: &["CREATOR_AUTH_UNAVAILABLE", "PROTOCOL_SCHEMA_DRIFTED"],
+            keywords: &["creator", "works", "list", "readback", "publish"],
+        },
         "video comment" => CommandContract {
             semantics: "write",
             broker_command: Some("video.interaction.preview / video.interaction.execute"),
@@ -801,7 +837,7 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             code: "WRITE_RESULT_UNKNOWN",
             category: "WRITE",
             description: "An external write may have been submitted before a disconnect, timeout, or read-back mismatch.",
-            recovery: "STOP and verify with read-only `messages collect` or `video collect`. Never auto-retry.",
+            recovery: "STOP and verify with read-only `messages collect`, `video collect` or `video works`. Never auto-retry.",
         },
         ErrorCodeDoc {
             code: "STRANGER_WRITE_UNSUPPORTED",
@@ -1134,6 +1170,48 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             recovery: "Increase `--max-pages` and re-run `doudou video collect` (progress resumes from the saved checkpoint).",
         },
         ErrorCodeDoc {
+            code: "VIDEO_FILE_NOT_FOUND",
+            category: "VIDEO",
+            description: "The video is missing, empty or unreadable.",
+            recovery: "Provide a non-empty regular file with --file.",
+        },
+        ErrorCodeDoc {
+            code: "VIDEO_FILE_TOO_LARGE",
+            category: "VIDEO",
+            description: "The video exceeds 16 GiB.",
+            recovery: "Reduce the file size and preview again.",
+        },
+        ErrorCodeDoc {
+            code: "CREATOR_AUTH_UNAVAILABLE",
+            category: "VIDEO",
+            description: "Creator Studio did not provide account or upload access.",
+            recovery: "Check the profile login and Creator Studio access.",
+        },
+        ErrorCodeDoc {
+            code: "UPLOAD_FAILED",
+            category: "VIDEO",
+            description: "A video or cover transfer failed before submission.",
+            recovery: "Check connectivity and media files before creating a new plan.",
+        },
+        ErrorCodeDoc {
+            code: "TRANSCODE_TIMEOUT",
+            category: "VIDEO",
+            description: "The uploaded video was not ready in time.",
+            recovery: "Check the video format before making a new plan.",
+        },
+        ErrorCodeDoc {
+            code: "WRITE_VERIFICATION_REQUIRED",
+            category: "VIDEO",
+            description: "Creator Studio blocked publication for verification.",
+            recovery: "Complete verification in the browser and preview again.",
+        },
+        ErrorCodeDoc {
+            code: "VIDEO_WRITE_FAILED",
+            category: "VIDEO",
+            description: "Creator Studio rejected the video.",
+            recovery: "Correct the reported issue before creating a new plan.",
+        },
+        ErrorCodeDoc {
             code: "COMMENT_TEXT_REQUIRED",
             category: "WRITE",
             description: "A non-empty `--text` body is required when creating or replying to a video comment.",
@@ -1429,7 +1507,7 @@ pub fn build_schema(command_path: &[String]) -> Result<Value> {
         "write_safety_contract": {
             "phase_1_preview": "Run any write command without --confirm to create a single-use plan (status=confirmation_required) and display the preview to the user.",
             "phase_2_execute": "After explicit user confirmation, re-run with --confirm --plan-id <id>. Plan atomically transitions confirmation_required -> executing -> sent|failed|unknown.",
-            "unknown_handling": "On WRITE_RESULT_UNKNOWN, never auto-retry; verify via read-only `messages collect` or `video collect` first."
+            "unknown_handling": "On WRITE_RESULT_UNKNOWN, never auto-retry; verify via read-only `messages collect`, `video collect` or `video works` first."
         }
     });
 

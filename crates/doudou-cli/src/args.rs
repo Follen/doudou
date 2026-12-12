@@ -916,9 +916,105 @@ pub enum VideosCommand {
     },
 }
 
-/// Subcommands under `doudou video`.
+/// Creator Studio publish options.
+#[derive(Debug, Args)]
+pub struct PublishArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, required_unless_present = "confirm")]
+    pub profile: Option<String>,
+    /// Local video file, required when previewing.
+    #[arg(long)]
+    pub file: Option<PathBuf>,
+    /// Short title shown on the video.
+    #[arg(long, default_value = "")]
+    pub title: String,
+    /// Video description before hashtags.
+    #[arg(long, default_value = "")]
+    pub caption: String,
+    /// Hashtag names, comma-separated or repeated.
+    #[arg(long, value_delimiter = ',')]
+    pub tags: Vec<String>,
+    /// Vertical cover image.
+    #[arg(long)]
+    pub cover: Option<PathBuf>,
+    /// Landscape cover image.
+    #[arg(long)]
+    pub horizontal_cover: Option<PathBuf>,
+    /// Poster frame delay in milliseconds.
+    #[arg(long, default_value_t = 0)]
+    pub cover_delay: u64,
+    /// Who can view the video.
+    #[arg(long,value_parser=["private","public","friends"],default_value="private")]
+    pub visibility: String,
+    /// Allow viewers to download this video.
+    #[arg(long)]
+    pub allow_download: bool,
+    /// Future RFC3339 timestamp with offset.
+    #[arg(long)]
+    pub schedule_at: Option<String>,
+    /// Location identifier.
+    #[arg(long)]
+    pub poi_id: Option<String>,
+    /// Display name for the tagged location.
+    #[arg(long)]
+    pub poi_name: Option<String>,
+    /// Playlist identifier.
+    #[arg(long)]
+    pub mix_id: Option<String>,
+    /// Position in the playlist.
+    #[arg(long, default_value_t = 0)]
+    pub mix_order: u64,
+    /// Trending topic associated with the video.
+    #[arg(long, default_value = "")]
+    pub hotspot: String,
+    /// Douyin music identifier.
+    #[arg(long, default_value = "")]
+    pub music_id: String,
+    /// Declaration object as inline JSON or @path.
+    #[arg(long)]
+    pub declare_json: Option<String>,
+    /// Array of desc, `timestamp_ms` and optional detail as JSON or @path.
+    #[arg(long)]
+    pub chapters_json: Option<String>,
+    /// Also publish to Toutiao.
+    #[arg(long)]
+    pub sync_toutiao: bool,
+    /// Deep merge this JSON object or @path into item. Can override visibility.
+    #[arg(long)]
+    pub extra_json: Option<String>,
+    /// Execute the saved plan once. Only the saved settings are used.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use ID returned by preview.
+    #[arg(long)]
+    pub plan_id: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum VideoCommand {
+    /// Preview or confirm publishing a video via Creator Studio.
+    #[command(
+        after_help = "doudou video publish --profile work --file movie.mp4 --tags travel,food\ndoudou video publish --profile work --confirm --plan-id plan-..."
+    )]
+    Publish {
+        #[command(flatten)]
+        args: Box<PublishArgs>,
+    },
+    /// Read a page of Creator Studio works, including after an uncertain publish.
+    Works {
+        /// Profile signed in to Creator Studio.
+        #[arg(long)]
+        profile: String,
+        /// Creator Studio work status filter.
+        #[arg(long, default_value_t = 0)]
+        status: u64,
+        /// Number of works per page.
+        #[arg(long, default_value_t = 20)]
+        count: u64,
+        /// Previous page’s `max_cursor`, or 0 for the first page.
+        #[arg(long, default_value_t = 0)]
+        cursor: u64,
+    },
     /// Collect a video's detail, cover image, and complete comment/reply tree.
     #[command(
         after_help = "EXAMPLE:\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000"

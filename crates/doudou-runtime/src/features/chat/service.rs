@@ -1837,6 +1837,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn established_refresh_keeps_requests_without_marking_them_fresh() {
+        let chat = Chat::new();
+        let mut session = chat.session.lock().await;
+        let endpoint = crate::reads::chat::STRANGER_CONVERSATIONS_ENDPOINT;
+        let mut request = Chat::conversation();
+        request["conversation_id"] = json!("old-request");
+        request["inbox"] = json!("request");
+        let mut accepted = Chat::conversation();
+        accepted["inbox"] = json!("request");
+        write_conversation_index(&chat.home, &chat.root, "test", &[request, accepted]).unwrap();
+        let list = list_conversations(
+            &mut session,
+            &chat.home,
+            &chat.root,
+            "test",
+            true,
+            "all",
+            "established",
+        )
+        .await
+        .unwrap();
+        assert_eq!(list["count"], 1);
+        assert_eq!(list["conversations"][0]["conversation_id"], "chat");
+        assert!(chat.requests(endpoint).is_empty());
+        let saved = doudou_storage::read_conversation_index(&chat.home, &chat.root, "test")
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved["count"], 2);
+        let cached = list_conversations(
+            &mut session,
+            &chat.home,
+            &chat.root,
+            "test",
+            false,
+            "all",
+            "established",
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached["source"], "cache");
+        assert!(
+            saved["conversations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["conversation_id"] == "old-request")
+        );
+        chat.respond(endpoint, &wire_response(1000, &[]));
+        let full = refresh_session_index(&mut session, &chat.home, &chat.root, "test", false)
+            .await
+            .unwrap();
+        assert_eq!(full["source"], "live");
+        assert_eq!(chat.requests(endpoint).len(), 1);
+    }
+
+    #[tokio::test]
     async fn warm_sync_bootstraps_tickets_and_refreshes_the_conversation_index() {
         let chat = Chat::new();
         let mut session = chat.session.lock().await;

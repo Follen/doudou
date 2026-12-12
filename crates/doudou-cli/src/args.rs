@@ -21,6 +21,7 @@ pub struct Cli {
         long,
         global = true,
         value_name = "DIR",
+        help_heading = "Global Options",
         help = "Override user-level Doudou AppData home (profiles/ and brokers/)",
         long_help = "Override the user-level Doudou home directory holding browser profiles (profiles/<name>/) and global broker registrations (brokers/). Priority: --home > DOUDOU_HOME > OS AppData (%LOCALAPPDATA%\\doudou, ~/Library/Application Support/doudou, ~/.local/share/doudou)."
     )]
@@ -31,6 +32,7 @@ pub struct Cli {
         long = "data-root",
         global = true,
         value_name = "DIR",
+        help_heading = "Global Options",
         help = "Override business data root (message/profiles/<name>/; defaults to --home / OS AppData)",
         long_help = "Override the business data root where message/profiles/<name>/ records, media, write plans, receipts, and diagnostics are stored. Priority: --data-root > DOUDOU_DATA_ROOT > <doudou_home> (OS AppData)."
     )]
@@ -42,6 +44,7 @@ pub struct Cli {
         global = true,
         allow_hyphen_values = true,
         value_name = "FLAGS",
+        help_heading = "Global Options",
         help = "Extra Chrome launch flags (or set DOUDOU_CHROME_FLAGS); root auto-adds --no-sandbox",
         long_help = "Whitespace-separated extra CLI flags forwarded when launching Chrome (also read from DOUDOU_CHROME_FLAGS). Running as root on Unix automatically appends --no-sandbox and --disable-dev-shm-usage. --enable-automation is always rejected."
     )]
@@ -161,10 +164,10 @@ pub enum Commands {
         command: VideosCommand,
     },
 
-    /// Collect a video's detail/comments or perform confirmed comment create, reply, and like writes.
+    /// Publish videos, list Creator Studio works, collect details/comments, or run confirmed comment/like writes.
     #[command(
-        long_about = "Collect a single video's metadata, cover image, and full comment/reply tree, or run two-phase confirmed comment, reply, and like writes verified by protocol read-back.",
-        after_help = "EXAMPLES:\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --text \"Nice!\"\n  doudou video comment --profile work --confirm --plan-id plan-...\n  doudou video reply --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400... --text \"Thanks\"\n  doudou video like --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400...\n\nERROR CODES: VIDEO_TARGET_REQUIRED, COMMENT_TEXT_REQUIRED, COMMENT_TARGET_NOT_FOUND, COMMENT_TARGET_DRIFTED, COMMENT_TARGET_NOT_VISIBLE, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, WRITE_RESULT_UNKNOWN"
+        long_about = "End-to-end Douyin video workflows: two-phase confirmed Creator Studio video publishing (with covers, hashtags, visibility, scheduling, POI, mix, chapters, declarations), Creator Studio works readback, single-video detail/comment tree collection, and confirmed comment/reply/like writes.",
+        after_help = "EXAMPLES:\n  doudou video publish --profile work --file demo.mp4 --title \"标题\" --tags 旅行,美食   # 预览发布（默认私密）\n  doudou video publish --profile work --confirm --plan-id plan-...                      # 确认单次发布\n  doudou video works --profile work --count 20                                          # 查看创作者作品列表\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000  # 采集视频与评论\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --text \"赞\"\n\nERROR CODES: VIDEO_FILE_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, VIDEO_TARGET_REQUIRED, COMMENT_TEXT_REQUIRED, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, WRITE_RESULT_UNKNOWN"
     )]
     Video {
         /// Video operation to execute.
@@ -181,10 +184,10 @@ pub enum Commands {
     )]
     PageDoctor(PageDoctorArgs),
 
-    /// Self-describing CLI discovery: search commands by intent or dump machine-readable JSON schema.
+    /// Self-describing CLI discovery: search commands, inspect the full command tree, dump JSON schema, or browse error codes.
     #[command(
-        long_about = "Introspect the live `doudou` command tree directly from clap metadata. Use `cli search` to locate commands, flags, or error codes by intent, and `cli schema` to emit structured JSON schemas for agents and automation.",
-        after_help = "EXAMPLES:\n  doudou cli search \"send\"\n  doudou cli search \"stranger\" --json\n  doudou cli search \"appdata\"\n  doudou cli schema\n  doudou cli schema doctor\n  doudou cli schema profile create"
+        long_about = "Introspect the live `doudou` command tree directly from clap metadata. Use `cli search` (English or Chinese intent) to locate commands/flags/errors, `cli tree` for a one-shot overview of every subcommand, `cli schema` for machine-readable JSON schemas, and `cli errors` for the stable error code handbook.",
+        after_help = "EXAMPLES:\n  doudou cli search \"发视频\"         # 按中文意图检索\n  doudou cli search \"send\" --json   # JSON 检索结果\n  doudou cli tree                   # 一览全部子命令\n  doudou cli tree --filter write    # 仅看两阶段写命令\n  doudou cli schema video publish   # 导出单命令 JSON Schema\n  doudou cli errors WRITE           # 查询写安全相关错误码"
     )]
     Cli {
         /// Introspection subcommand.
@@ -916,103 +919,308 @@ pub enum VideosCommand {
     },
 }
 
+/// Visibility level for Creator Studio video publishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VideoVisibility {
+    /// Only visible to yourself (safe default). / 仅自己可见（安全默认）
+    Private,
+    /// Visible to everyone on Douyin. / 公开所有人可见
+    Public,
+    /// Visible only to mutual friends. / 仅互相关注朋友可见
+    Friends,
+}
+
+impl VideoVisibility {
+    /// Wire value expected by `plan_publish`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Public => "public",
+            Self::Friends => "friends",
+        }
+    }
+}
+
+/// Filter for `doudou cli tree`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CliTreeFilter {
+    /// Show all commands. / 全部命令
+    All,
+    /// Read-only queries and collection commands. / 只读查询与采集
+    Read,
+    /// Two-phase confirmed write commands. / 两阶段写操作
+    Write,
+    /// Session/broker lifecycle control commands. / 会话与进程控制
+    Control,
+    /// Offline local inspection and profile management. / 本地配置与体检
+    Local,
+    /// CLI self-discovery meta commands. / CLI 自解释命令
+    Meta,
+    /// npm/npx launcher managed commands. / 启动器维护命令
+    Launcher,
+}
+
+impl CliTreeFilter {
+    /// Lowercase filter label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Control => "control",
+            Self::Local => "local",
+            Self::Meta => "meta",
+            Self::Launcher => "launcher",
+        }
+    }
+}
+
 /// Creator Studio publish options.
 #[derive(Debug, Args)]
 pub struct PublishArgs {
-    /// Profile signed in to Creator Studio.
-    #[arg(long, required_unless_present = "confirm")]
+    /// Profile signed in to Creator Studio (required when previewing or confirming).
+    #[arg(
+        long,
+        value_name = "NAME",
+        help_heading = "Target",
+        required_unless_present = "confirm",
+        help = "Profile signed in to Creator Studio / 已登录创作者中心的 Profile 名称"
+    )]
     pub profile: Option<String>,
-    /// Local video file, required when previewing.
-    #[arg(long)]
+
+    /// Local video file path (required when previewing; up to 16 GiB).
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Target",
+        help = "Local video file (required on preview, <= 16 GiB) / 本地视频文件路径（预览必填，上限 16 GiB）"
+    )]
     pub file: Option<PathBuf>,
-    /// Short title shown on the video.
-    #[arg(long, default_value = "")]
+
+    /// Short title displayed above the video description.
+    #[arg(
+        long,
+        default_value = "",
+        value_name = "TITLE",
+        help_heading = "Metadata",
+        help = "Short title shown on the video / 作品短标题（可选，留空则不设置）"
+    )]
     pub title: String,
-    /// Video description before hashtags.
-    #[arg(long, default_value = "")]
+
+    /// Video description body shown before appended `#hashtags`.
+    #[arg(
+        long,
+        default_value = "",
+        value_name = "TEXT",
+        help_heading = "Metadata",
+        help = "Video caption text before hashtags / 作品正文简介（话题标签会自动拼接在末尾）"
+    )]
     pub caption: String,
-    /// Hashtag names, comma-separated or repeated.
-    #[arg(long, value_delimiter = ',')]
+
+    /// Hashtag names, comma-separated or repeated (leading `#` is stripped automatically).
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "TAG[,TAG...]",
+        help_heading = "Metadata",
+        help = "Hashtag names, comma-separated or repeated (e.g. --tags travel,food) / 话题标签（逗号分隔或多次传参，自动去 #）"
+    )]
     pub tags: Vec<String>,
-    /// Vertical cover image.
-    #[arg(long)]
+
+    /// Vertical custom cover image (local jpg/png/webp uploaded via `ImageX` on confirm).
+    #[arg(
+        long,
+        value_name = "IMAGE",
+        help_heading = "Cover",
+        help = "Vertical cover image (local jpg/png/webp) / 自定义竖版封面（本地图片，确认时自动上传 ImageX）"
+    )]
     pub cover: Option<PathBuf>,
-    /// Landscape cover image.
-    #[arg(long)]
+
+    /// Landscape custom cover image (local jpg/png/webp uploaded via `ImageX` on confirm).
+    #[arg(
+        long = "horizontal-cover",
+        value_name = "IMAGE",
+        help_heading = "Cover",
+        help = "Landscape 16:9 cover image (local jpg/png/webp) / 自定义横版封面（本地图片，确认时自动上传 ImageX）"
+    )]
     pub horizontal_cover: Option<PathBuf>,
-    /// Poster frame delay in milliseconds.
-    #[arg(long, default_value_t = 0)]
+
+    /// Auto poster frame timestamp offset in milliseconds when no custom cover is supplied.
+    #[arg(
+        long = "cover-delay",
+        default_value_t = 0,
+        value_name = "MS",
+        help_heading = "Cover",
+        help = "Auto cover frame offset in milliseconds / 自动截帧封面偏移（毫秒，未传自定义封面时生效）"
+    )]
     pub cover_delay: u64,
-    /// Who can view the video.
-    #[arg(long,value_parser=["private","public","friends"],default_value="private")]
-    pub visibility: String,
-    /// Allow viewers to download this video.
-    #[arg(long)]
+
+    /// Audience visibility setting (defaults to `private` for safe publishing).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = VideoVisibility::Private,
+        value_name = "LEVEL",
+        help_heading = "Publishing",
+        help = "Who can view the video (default: private) / 可见范围（默认 private 仅自己可见）"
+    )]
+    pub visibility: VideoVisibility,
+
+    /// Allow viewers to save/download this video.
+    #[arg(
+        long = "allow-download",
+        help_heading = "Publishing",
+        help = "Allow viewers to download this video / 允许观众保存下载（默认关闭）"
+    )]
     pub allow_download: bool,
-    /// Future RFC3339 timestamp with offset.
-    #[arg(long)]
+
+    /// Future RFC3339 timestamp with timezone offset for scheduled publishing.
+    #[arg(
+        long = "schedule-at",
+        value_name = "RFC3339",
+        help_heading = "Publishing",
+        help = "Scheduled publish time in RFC3339 with offset (e.g. 2026-12-20T18:00:00+08:00) / 定时发布时间（带时区的未来时间）"
+    )]
     pub schedule_at: Option<String>,
-    /// Location identifier.
-    #[arg(long)]
-    pub poi_id: Option<String>,
-    /// Display name for the tagged location.
-    #[arg(long)]
-    pub poi_name: Option<String>,
-    /// Playlist identifier.
-    #[arg(long)]
-    pub mix_id: Option<String>,
-    /// Position in the playlist.
-    #[arg(long, default_value_t = 0)]
-    pub mix_order: u64,
-    /// Trending topic associated with the video.
-    #[arg(long, default_value = "")]
-    pub hotspot: String,
-    /// Douyin music identifier.
-    #[arg(long, default_value = "")]
-    pub music_id: String,
-    /// Declaration object as inline JSON or @path.
-    #[arg(long)]
-    pub declare_json: Option<String>,
-    /// Array of desc, `timestamp_ms` and optional detail as JSON or @path.
-    #[arg(long)]
-    pub chapters_json: Option<String>,
-    /// Also publish to Toutiao.
-    #[arg(long)]
+
+    /// Sync the published video to Toutiao.
+    #[arg(
+        long = "sync-toutiao",
+        help_heading = "Publishing",
+        help = "Also sync this video to Toutiao / 同步发布到今日头条"
+    )]
     pub sync_toutiao: bool,
-    /// Deep merge this JSON object or @path into item. Can override visibility.
-    #[arg(long)]
+
+    /// Location POI identifier.
+    #[arg(
+        long = "poi-id",
+        value_name = "POI_ID",
+        help_heading = "Location, Mix & Advanced",
+        help = "Tagged location POI ID / 定位 POI ID"
+    )]
+    pub poi_id: Option<String>,
+
+    /// Display name for the tagged location.
+    #[arg(
+        long = "poi-name",
+        value_name = "NAME",
+        help_heading = "Location, Mix & Advanced",
+        help = "Display name for the tagged location / 定位展示名称"
+    )]
+    pub poi_name: Option<String>,
+
+    /// Creator mix / playlist identifier.
+    #[arg(
+        long = "mix-id",
+        value_name = "MIX_ID",
+        help_heading = "Location, Mix & Advanced",
+        help = "Creator playlist (mix) ID / 合集 ID"
+    )]
+    pub mix_id: Option<String>,
+
+    /// Position index inside the creator mix / playlist.
+    #[arg(
+        long = "mix-order",
+        default_value_t = 0,
+        value_name = "N",
+        help_heading = "Location, Mix & Advanced",
+        help = "Position index inside the playlist / 合集内排序序号"
+    )]
+    pub mix_order: u64,
+
+    /// Trending hotspot title linked to the video.
+    #[arg(
+        long,
+        default_value = "",
+        value_name = "SENTENCE",
+        help_heading = "Metadata",
+        help = "Trending hotspot sentence associated with the video / 关联热点词条"
+    )]
+    pub hotspot: String,
+
+    /// Douyin background music identifier.
+    #[arg(
+        long = "music-id",
+        default_value = "",
+        value_name = "ID",
+        help_heading = "Metadata",
+        help = "Douyin music ID / 关联音乐 ID"
+    )]
+    pub music_id: String,
+
+    /// Content declaration JSON object or `@path` (e.g. `{"is_ai_generated":true}` or `@declare.json`).
+    #[arg(
+        long = "declare-json",
+        value_name = "JSON|@PATH",
+        help_heading = "Location, Mix & Advanced",
+        help = "Declaration JSON object or @path (e.g. '{\"is_ai_generated\":true}') / 自主声明 JSON 或 @文件路径"
+    )]
+    pub declare_json: Option<String>,
+
+    /// Chapter markers JSON array or `@path` (`[{"desc":"Intro","timestamp_ms":0,"detail":"..."}]`).
+    #[arg(
+        long = "chapters-json",
+        value_name = "JSON|@PATH",
+        help_heading = "Location, Mix & Advanced",
+        help = "Chapter list JSON array or @path ([{\"desc\":\"...\",\"timestamp_ms\":0}]) / 章节数组 JSON 或 @文件路径"
+    )]
+    pub chapters_json: Option<String>,
+
+    /// Deep-merge raw JSON object or `@path` into `create_v2` `item` (warning: may override visibility).
+    #[arg(
+        long = "extra-json",
+        value_name = "JSON|@PATH",
+        help_heading = "Location, Mix & Advanced",
+        help = "Deep-merge JSON object or @path into item payload (can override visibility) / 透传合并进 create_v2 item 的 JSON 或 @文件路径"
+    )]
     pub extra_json: Option<String>,
-    /// Execute the saved plan once. Only the saved settings are used.
-    #[arg(long)]
+
+    /// Execute a previously created single-use publish plan once (only saved plan settings are used).
+    #[arg(
+        long,
+        help_heading = "Two-Phase Confirmation",
+        help = "Execute the saved publish plan once (requires --plan-id) / 确认执行一次已生成的发布计划（仅使用计划中锁定的参数）"
+    )]
     pub confirm: bool,
-    /// Single-use ID returned by preview.
-    #[arg(long)]
+
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(
+        long = "plan-id",
+        value_name = "ID",
+        help_heading = "Two-Phase Confirmation",
+        help = "Single-use plan ID returned by preview / 预览阶段返回的一次性计划 ID"
+    )]
     pub plan_id: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum VideoCommand {
-    /// Preview or confirm publishing a video via Creator Studio.
+    /// Preview or confirm publishing a video via Creator Studio (two-phase write, defaults to private).
     #[command(
-        after_help = "doudou video publish --profile work --file movie.mp4 --tags travel,food\ndoudou video publish --profile work --confirm --plan-id plan-..."
+        long_about = "Publish a local video via Douyin Creator Studio using two-phase write safety.\n\nPhase 1 (preview, omit --confirm): hashes the video and optional covers locally, validates metadata, and saves a single-use plan (no upload or publish occurs).\nPhase 2 (execute, pass --confirm --plan-id <id>): re-verifies file hashes, uploads media via VOD/ImageX, enables transcoding, and submits create_v2 once.\nOn WRITE_RESULT_UNKNOWN, never auto-retry; inspect with `doudou video works --profile <name>`.",
+        after_help = "EXAMPLES:\n  doudou video publish --profile work --file movie.mp4 --title \"测试标题\" --tags 旅行,美食          # 第一步：生成预览计划（默认私密）\n  doudou video publish --profile work --file movie.mp4 --cover cover.jpg --visibility public        # 带封面与可见范围预览\n  doudou video publish --profile work --file movie.mp4 --schedule-at 2026-12-20T18:00:00+08:00      # 定时发布预览\n  doudou video publish --profile work --confirm --plan-id plan-...                                  # 第二步：用户确认后执行一次\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_ALREADY_USED, PLAN_DRIFTED, VIDEO_FILE_NOT_FOUND, VIDEO_FILE_TOO_LARGE, IMAGE_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
     )]
     Publish {
         #[command(flatten)]
         args: Box<PublishArgs>,
     },
-    /// Read a page of Creator Studio works, including after an uncertain publish.
+    /// List Creator Studio works (paginated read-only query; also used for post-publish readback).
+    #[command(
+        long_about = "Read a page of works from Douyin Creator Studio (`/janus/douyin/creator/pc/work_list`), including private, scheduled, reviewing, and published videos. Use this to verify publication state after `video publish` or on `WRITE_RESULT_UNKNOWN`.",
+        after_help = "EXAMPLES:\n  doudou video works --profile work                       # 查看最新 20 条创作者作品\n  doudou video works --profile work --count 50 --cursor 0 # 指定分页数量与游标\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, PROTOCOL_SCHEMA_DRIFTED"
+    )]
     Works {
         /// Profile signed in to Creator Studio.
-        #[arg(long)]
+        #[arg(long, value_name = "NAME")]
         profile: String,
-        /// Creator Studio work status filter.
-        #[arg(long, default_value_t = 0)]
+        /// Creator Studio work status filter (0 = all works).
+        #[arg(long, default_value_t = 0, value_name = "STATUS")]
         status: u64,
         /// Number of works per page.
-        #[arg(long, default_value_t = 20)]
+        #[arg(long, default_value_t = 20, value_name = "N")]
         count: u64,
-        /// Previous page’s `max_cursor`, or 0 for the first page.
-        #[arg(long, default_value_t = 0)]
+        /// Previous page's `max_cursor`, or 0 for the first page.
+        #[arg(long, default_value_t = 0, value_name = "CURSOR")]
         cursor: u64,
     },
     /// Collect a video's detail, cover image, and complete comment/reply tree.
@@ -1167,12 +1375,12 @@ pub struct PageDoctorArgs {
 /// Self-describing discovery subcommands under `doudou cli`.
 #[derive(Debug, Subcommand)]
 pub enum CliMetaCommand {
-    /// Search commands, aliases, flags, examples, and error codes by intent.
+    /// Search commands, aliases, flags, examples, and error codes by English or Chinese intent.
     #[command(
-        after_help = "EXAMPLES:\n  doudou cli search \"send\"\n  doudou cli search \"like\" --json\n  doudou cli search \"stranger\"\n  doudou cli search \"appdata\""
+        after_help = "EXAMPLES:\n  doudou cli search \"发视频\"         # 中文意图检索\n  doudou cli search \"封面\"\n  doudou cli search \"send\" --json\n  doudou cli search \"WRITE_RESULT_UNKNOWN\""
     )]
     Search {
-        /// Free-text search query (one or more words matching command, flag, intent, or error code).
+        /// Free-text search query (English or Chinese words matching command, flag, intent, or error code).
         #[arg(required = true, num_args = 1.., value_name = "QUERY")]
         query: Vec<String>,
 
@@ -1187,11 +1395,45 @@ pub enum CliMetaCommand {
 
     /// Emit machine-readable JSON schema introspected directly from the live `clap::Command` tree.
     #[command(
-        after_help = "EXAMPLES:\n  doudou cli schema\n  doudou cli schema doctor\n  doudou cli schema profile create\n  doudou cli schema protocol send"
+        after_help = "EXAMPLES:\n  doudou cli schema\n  doudou cli schema doctor\n  doudou cli schema video publish\n  doudou cli schema protocol send"
     )]
     Schema {
-        /// Optional command path to scope the schema (e.g. `doctor`, `profile create`, `protocol send`).
+        /// Optional command path to scope the schema (e.g. `doctor`, `video publish`, `protocol send`).
         #[arg(value_name = "COMMAND")]
         command: Vec<String>,
+    },
+
+    /// Print a compact, scannable overview of every subcommand, its read/write semantics, and key flags.
+    #[command(
+        visible_aliases = ["list", "ls"],
+        after_help = "EXAMPLES:\n  doudou cli tree                 # 列出全部命令树\n  doudou cli tree --filter write  # 只看两阶段写命令\n  doudou cli tree --json          # 导出紧凑 JSON 命令树"
+    )]
+    Tree {
+        /// Filter commands by execution semantics.
+        #[arg(long, value_enum, default_value_t = CliTreeFilter::All, value_name = "KIND")]
+        filter: CliTreeFilter,
+
+        /// Emit structured JSON instead of a human-readable tree.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Browse or search the stable error-code catalog with recovery guidance and related commands.
+    #[command(
+        visible_aliases = ["error", "codes"],
+        after_help = "EXAMPLES:\n  doudou cli errors                         # 查看全部错误码手册\n  doudou cli errors WRITE_RESULT_UNKNOWN    # 查询指定错误码\n  doudou cli errors --category VIDEO        # 按分类筛选错误码\n  doudou cli errors \"验证\" --json            # 按中文关键词筛选并输出 JSON"
+    )]
+    Errors {
+        /// Optional search filter matching error code, category, description, recovery, or Chinese intent.
+        #[arg(value_name = "QUERY")]
+        query: Vec<String>,
+
+        /// Filter by error category (e.g. AUTH, PLAN, WRITE, VIDEO, BROKER, CHAT, PROTOCOL, INPUT).
+        #[arg(long, value_name = "CATEGORY")]
+        category: Option<String>,
+
+        /// Emit structured JSON instead of formatted text.
+        #[arg(long)]
+        json: bool,
     },
 }

@@ -16,7 +16,7 @@ use crate::args::{
     SessionCommand, VideoCommand,
 };
 use crate::dispatch::{command_name, dispatch_with_options};
-use crate::introspect::{build_schema, search_cli};
+use crate::introspect::{build_schema, build_tree, query_errors, search_cli};
 
 /// Single NDJSON request line consumed by `doudou stdio`.
 #[derive(Debug, Deserialize)]
@@ -166,6 +166,50 @@ pub async fn execute_stdio_request(
                 }),
                 Err(err) => error_response(&id, Some(cmd_name), &err),
             },
+            CliMetaCommand::Tree { filter, .. } => {
+                let tree = build_tree(*filter);
+                match serde_json::to_value(tree) {
+                    Ok(result) => json!({
+                        "id": id,
+                        "ok": true,
+                        "command": cmd_name,
+                        "exit_code": 0,
+                        "result": result,
+                    }),
+                    Err(err) => {
+                        let doudou_err = DoudouError::new(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing CLI tree: {err}"),
+                        );
+                        error_response(&id, Some(cmd_name), &doudou_err)
+                    }
+                }
+            }
+            CliMetaCommand::Errors {
+                query, category, ..
+            } => {
+                let joined = query.join(" ");
+                let resp = query_errors(
+                    (!joined.trim().is_empty()).then_some(joined.as_str()),
+                    category.as_deref(),
+                );
+                match serde_json::to_value(resp) {
+                    Ok(result) => json!({
+                        "id": id,
+                        "ok": true,
+                        "command": cmd_name,
+                        "exit_code": 0,
+                        "result": result,
+                    }),
+                    Err(err) => {
+                        let doudou_err = DoudouError::new(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing error catalog: {err}"),
+                        );
+                        error_response(&id, Some(cmd_name), &doudou_err)
+                    }
+                }
+            }
         };
     }
 

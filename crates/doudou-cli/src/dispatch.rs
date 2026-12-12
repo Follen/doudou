@@ -1396,7 +1396,7 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                 DoudouError::new("VIDEO_FILE_NOT_FOUND", "Preview requires --file.")
             })?;
             let mut payload = json!({"video_path":path,"cover_path":a.cover,"horizontal_cover_path":a.horizontal_cover,
-                "title":a.title,"caption":a.caption,"tags":a.tags,"cover_delay":a.cover_delay,"visibility":a.visibility,
+                "title":a.title,"caption":a.caption,"tags":a.tags,"cover_delay":a.cover_delay,"visibility":a.visibility.as_str(),
                 "allow_download":a.allow_download,"schedule_at":a.schedule_at,"poi_id":a.poi_id,"poi_name":a.poi_name,
                 "mix_id":a.mix_id,"mix_order":a.mix_order,"hotspot":a.hotspot,"music_id":a.music_id,"sync_toutiao":a.sync_toutiao});
             for (key, raw) in [

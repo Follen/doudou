@@ -13,17 +13,21 @@ use doudou_core::emit;
 use serde_json::{Value, json};
 
 pub use args::{
-    BrokerCommand, ChatCommand, Cli, CliMetaCommand, Commands, ConversationKindFilter,
-    ConversationsCommand, DoctorArgs, IdentityCommand, InboxFilter, MessagesCommand,
-    PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs, SendBatchArgs,
-    SessionAuthCommand, SessionCommand, VideoCommand, VideosCommand,
+    BrokerCommand, ChatCommand, Cli, CliMetaCommand, CliTreeFilter, Commands,
+    ConversationKindFilter, ConversationsCommand, DoctorArgs, IdentityCommand, InboxFilter,
+    MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs,
+    SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand, VideoVisibility,
+    VideosCommand,
 };
 pub use dispatch::{
     command_name, dispatch, dispatch_with_options, dispatch_with_roots, resolve_roots,
 };
 pub use introspect::{
-    ArgSchema, CLI_SCHEMA_VERSION, CommandSchema, ErrorCodeDoc, SearchMatch, SearchResponse,
-    build_schema, error_code_catalog, format_search_text, search_cli,
+    ArgSchema, CLI_ERRORS_SCHEMA_VERSION, CLI_SCHEMA_VERSION, CLI_TREE_SCHEMA_VERSION,
+    CommandSchema, ErrorCatalogEntry, ErrorCatalogResponse, ErrorCodeDoc, PossibleValueDoc,
+    SearchMatch, SearchResponse, TreeCommandEntry, TreeGroup, TreeResponse, build_schema,
+    build_tree, error_code_catalog, format_errors_text, format_search_text, format_tree_text,
+    query_errors, render_root_help, search_cli,
 };
 
 /// Normalize legacy top-level `-version` into `--version` before `clap` parsing (including when
@@ -60,11 +64,77 @@ where
     out
 }
 
+fn is_root_overview_request(args: &[std::ffi::OsString]) -> bool {
+    let mut idx = 1usize;
+    while idx < args.len() {
+        let arg = args[idx].to_string_lossy();
+        if arg == "--home" || arg == "--data-root" || arg == "--chrome-flags" {
+            if idx + 1 >= args.len() {
+                return false;
+            }
+            idx += 2;
+            continue;
+        }
+        if arg.starts_with("--home=")
+            || arg.starts_with("--data-root=")
+            || arg.starts_with("--chrome-flags=")
+        {
+            idx += 1;
+            continue;
+        }
+        if matches!(arg.as_ref(), "-h" | "--help") {
+            return true;
+        }
+        if arg == "help" && idx + 1 == args.len() {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+fn parse_cli_or_exit(raw_args: Vec<std::ffi::OsString>) -> std::result::Result<Cli, i32> {
+    let normalized = normalize_cli_args(raw_args);
+    if is_root_overview_request(&normalized) {
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        let _ = write!(handle, "{}", render_root_help());
+        return Err(0);
+    }
+
+    match Cli::try_parse_from(normalized) {
+        Ok(cli) => Ok(cli),
+        Err(err) => {
+            let is_help_or_version = matches!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            let _ = err.print();
+            if !is_help_or_version {
+                let stderr = std::io::stderr();
+                let mut handle = stderr.lock();
+                let _ = writeln!(
+                    handle,
+                    "\n提示 / Tip: 运行 `doudou cli search \"<意图>\"` 或 `doudou cli tree` 查找命令；运行 `doudou <命令> -h` 查看参数。"
+                );
+            }
+            Err(if is_help_or_version {
+                0
+            } else {
+                err.exit_code()
+            })
+        }
+    }
+}
+
 /// Execute the `doudou` CLI synchronously, avoiding Tokio multi-thread pool startup for
-/// `--version`, `--help`, `cli search`/`cli schema`, and single-flight CLI commands.
+/// `--version`, `--help`, `cli search`/`cli schema`/`cli tree`/`cli errors`, and single-flight CLI commands.
 pub fn run_sync() -> i32 {
     disable_std_handle_inheritance();
-    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
+    let cli = match parse_cli_or_exit(std::env::args_os().collect()) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
     if let Commands::Cli { command } = &cli.command {
         return run_meta(command);
     }
@@ -102,7 +172,10 @@ pub fn run_sync() -> i32 {
 /// Execute the `doudou` CLI from process arguments and return the POSIX/Windows exit code.
 pub async fn run() -> i32 {
     disable_std_handle_inheritance();
-    let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
+    let cli = match parse_cli_or_exit(std::env::args_os().collect()) {
+        Ok(cli) => cli,
+        Err(code) => return code,
+    };
     run_parsed(&cli).await
 }
 
@@ -233,5 +306,61 @@ fn run_meta(command: &CliMetaCommand) -> i32 {
                 err.exit_code
             }
         },
+        CliMetaCommand::Tree { filter, json } => {
+            let tree = build_tree(*filter);
+            let stdout = std::io::stdout();
+            let mut handle = stdout.lock();
+            if *json {
+                match serde_json::to_string_pretty(&tree) {
+                    Ok(rendered) => {
+                        let _ = writeln!(handle, "{rendered}");
+                        0
+                    }
+                    Err(err) => {
+                        let error = doudou_core::DoudouError::new(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing CLI tree: {err}"),
+                        );
+                        emit(&error.as_event());
+                        error.exit_code
+                    }
+                }
+            } else {
+                let _ = write!(handle, "{}", format_tree_text(&tree));
+                0
+            }
+        }
+        CliMetaCommand::Errors {
+            query,
+            category,
+            json,
+        } => {
+            let joined = query.join(" ");
+            let resp = query_errors(
+                (!joined.trim().is_empty()).then_some(joined.as_str()),
+                category.as_deref(),
+            );
+            let stdout = std::io::stdout();
+            let mut handle = stdout.lock();
+            if *json {
+                match serde_json::to_string_pretty(&resp) {
+                    Ok(rendered) => {
+                        let _ = writeln!(handle, "{rendered}");
+                        0
+                    }
+                    Err(err) => {
+                        let error = doudou_core::DoudouError::new(
+                            "JSON_SERIALIZE_ERROR",
+                            format!("Failed serializing error catalog: {err}"),
+                        );
+                        emit(&error.as_event());
+                        error.exit_code
+                    }
+                }
+            } else {
+                let _ = write!(handle, "{}", format_errors_text(&resp));
+                0
+            }
+        }
     }
 }

@@ -3,25 +3,28 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use doudou_cdp::{
-    AuthPolicy, CapturedNetworkExchange, CdpPageOps, ChromeSession, EvalWorld, NetworkCaptureBuffer,
+    AuthPolicy, CapturedNetworkExchange, CdpPageOps, ChromeSession, EvalWorld, FetchRequest,
+    NetworkCaptureBuffer,
 };
 use doudou_core::{DoudouError, IdentityCache, Result, enrich_known_identities, merge_identity};
 use doudou_protocol::{
     FetchResponse as ProtoFetchResponse, ResponseCodes, build_web_api_url, contract_list,
     contract_value, identities_in, normalize_comment, normalize_video, normalize_video_detail,
-    parse_render_data, resolve_comment_parents, web_path,
+    parse_json_response, parse_render_data, resolve_comment_parents, web_path,
 };
 use doudou_storage::{
     merge_video_comments, read_comment_checkpoint, read_video_comments, write_comment_checkpoint,
     write_identity, write_video, write_video_index,
 };
+use futures_util::stream::{self, StreamExt as _};
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::reads::transport::{fetch_json, parse_result};
+use crate::reads::transport::{fetch_json, parse_result, to_protocol_fetch_response};
 
 const COMMENT_CODES: ResponseCodes = ResponseCodes {
     empty: "COMMENT_RESPONSE_EMPTY",
@@ -36,6 +39,9 @@ const VIDEO_LIST_CODES: ResponseCodes = ResponseCodes {
 };
 
 const VOLATILE_QUERY_KEYS: &[&str] = &["msToken", "a_bogus"];
+const ROOT_COMMENT_PAGE_SIZE: &str = "50";
+const REPLY_COMMENT_PAGE_MAX: u64 = 20;
+const REPLY_THREAD_CONCURRENCY: usize = 4;
 const REPLY_INCOMPATIBLE_QUERY_KEYS: &[&str] = &[
     "aweme_id",
     "insert_ids",
@@ -104,7 +110,9 @@ fn reply_url(
     cursor: &str,
     reported_reply_count: u64,
 ) -> String {
-    let count = reported_reply_count.clamp(1, 10).to_string();
+    let count = reported_reply_count
+        .clamp(1, REPLY_COMMENT_PAGE_MAX)
+        .to_string();
     let updated = url_with_query(
         root_template,
         REPLY_INCOMPATIBLE_QUERY_KEYS,
@@ -690,6 +698,228 @@ where
     .with_details(json!({ "root_cid": root_cid, "max_pages": max_pages })))
 }
 
+fn attach_reply_request_contract(err: &mut DoudouError, url: &str, aweme_id: &str) {
+    let parsed_url = Url::parse(url).ok();
+    let query_map: BTreeMap<String, String> = parsed_url
+        .as_ref()
+        .map(|u| {
+            u.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut details = err
+        .details
+        .as_ref()
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    details.insert(
+        "request_contract".to_owned(),
+        json!({
+            "path": parsed_url.as_ref().map_or("", Url::path),
+            "query_keys": query_map.keys().cloned().collect::<Vec<_>>(),
+            "item_id_matches": query_map.get("item_id").map(String::as_str) == Some(aweme_id),
+            "count": query_map.get("count"),
+            "cursor": query_map.get("cursor"),
+        }),
+    );
+    err.details = Some(Value::Object(details));
+}
+
+struct ConcurrentReplyOutcome {
+    root_cid: String,
+    reported: u64,
+    comments: Vec<Value>,
+    pages: Vec<Value>,
+    next_cursor: String,
+    completed_pages: usize,
+    error: Option<(DoudouError, Option<ProtoFetchResponse>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_reply_thread_concurrent(
+    page: Arc<dyn CdpPageOps>,
+    reply_template: String,
+    aweme_id: String,
+    root_cid: String,
+    reported_reply_count: u64,
+    initial_cursor: String,
+    completed_pages: usize,
+    max_pages: usize,
+    is_fake: bool,
+) -> ConcurrentReplyOutcome {
+    let mut cursor = if initial_cursor.is_empty() {
+        "0".to_owned()
+    } else {
+        initial_cursor
+    };
+    let mut done_pages = completed_pages;
+    let mut thread_comments: Vec<Value> = Vec::new();
+    let mut thread_pages: Vec<Value> = Vec::new();
+    let pacing = if is_fake {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(200)
+    };
+    let retry_delay = if is_fake {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(400)
+    };
+
+    for page_number in (completed_pages + 1)..=max_pages {
+        if page_number > completed_pages + 1 {
+            tokio::time::sleep(pacing).await;
+        }
+        let url = reply_url(
+            &reply_template,
+            &aweme_id,
+            &root_cid,
+            &cursor,
+            reported_reply_count,
+        );
+        let request = FetchRequest::get_text(&url).with_timeout_ms(25_000);
+        let outer_timeout = Duration::from_secs(27);
+
+        let mut parsed_value: Option<Map<String, Value>> = None;
+        let mut last_err: Option<(DoudouError, Option<ProtoFetchResponse>)> = None;
+
+        for attempt in 1..=2 {
+            let raw = match tokio::time::timeout(outer_timeout, page.fetch_in_page(&request)).await
+            {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(mut err)) => {
+                    attach_reply_request_contract(&mut err, &url, &aweme_id);
+                    last_err = Some((err, None));
+                    break;
+                }
+                Err(_) => {
+                    let mut err = DoudouError::new(
+                        "PROTOCOL_TRANSPORT_TIMEOUT",
+                        "The page-context protocol request exceeded its bounded timeout.",
+                    )
+                    .with_details(json!({ "url": url, "timeout_ms": 25_000 }));
+                    attach_reply_request_contract(&mut err, &url, &aweme_id);
+                    last_err = Some((err, None));
+                    break;
+                }
+            };
+            let proto = to_protocol_fetch_response(&raw);
+            match parse_json_response(&proto, COMMENT_CODES, true, false, "comment.reply.list") {
+                Ok(val) => {
+                    parsed_value = Some(val);
+                    break;
+                }
+                Err(mut err) => {
+                    if err.code == "UPSTREAM_UNAVAILABLE" && attempt == 1 {
+                        tokio::time::sleep(retry_delay).await;
+                        continue;
+                    }
+                    attach_reply_request_contract(&mut err, &url, &aweme_id);
+                    last_err = Some((err, Some(proto)));
+                    break;
+                }
+            }
+        }
+
+        let Some(value) = parsed_value else {
+            return ConcurrentReplyOutcome {
+                root_cid,
+                reported: reported_reply_count,
+                comments: thread_comments,
+                pages: thread_pages,
+                next_cursor: cursor,
+                completed_pages: done_pages,
+                error: last_err,
+            };
+        };
+
+        let batch = match contract_list(&value, "comments", "comment.reply.list") {
+            Ok(items) => items,
+            Err(err) => {
+                return ConcurrentReplyOutcome {
+                    root_cid,
+                    reported: reported_reply_count,
+                    comments: thread_comments,
+                    pages: thread_pages,
+                    next_cursor: cursor,
+                    completed_pages: done_pages,
+                    error: Some((err, None)),
+                };
+            }
+        };
+        let next_cursor_val = contract_value(&value, "comment_cursor").cloned();
+        let next_cursor = value_as_string(next_cursor_val.as_ref());
+        let has_more = value_as_bool(contract_value(&value, "has_more"));
+        let page_comments: Vec<Value> = batch
+            .iter()
+            .map(|raw| normalize_comment(raw, &aweme_id))
+            .collect();
+        let page_record = json!({
+            "kind": "reply",
+            "root_cid": root_cid,
+            "page": page_number,
+            "cursor_in": cursor,
+            "cursor_out": next_cursor_val,
+            "received": batch.len(),
+            "has_more": has_more,
+        });
+
+        thread_comments.extend(page_comments);
+        thread_pages.push(page_record);
+        done_pages = page_number;
+
+        if !has_more {
+            return ConcurrentReplyOutcome {
+                root_cid,
+                reported: reported_reply_count,
+                comments: thread_comments,
+                pages: thread_pages,
+                next_cursor: String::new(),
+                completed_pages: done_pages,
+                error: None,
+            };
+        }
+        if next_cursor == cursor {
+            return ConcurrentReplyOutcome {
+                root_cid: root_cid.clone(),
+                reported: reported_reply_count,
+                comments: thread_comments,
+                pages: thread_pages,
+                next_cursor: cursor,
+                completed_pages: done_pages,
+                error: Some((
+                    DoudouError::new(
+                        "COMMENT_CURSOR_STALLED",
+                        "Reply comment cursor did not advance.",
+                    )
+                    .with_details(json!({ "root_cid": root_cid })),
+                    None,
+                )),
+            };
+        }
+        cursor = next_cursor;
+    }
+
+    ConcurrentReplyOutcome {
+        root_cid: root_cid.clone(),
+        reported: reported_reply_count,
+        comments: thread_comments,
+        pages: thread_pages,
+        next_cursor: cursor,
+        completed_pages: done_pages,
+        error: Some((
+            DoudouError::new(
+                "COMMENT_PAGE_LIMIT",
+                "Reply comment collection reached the configured page limit.",
+            )
+            .with_details(json!({ "root_cid": root_cid, "max_pages": max_pages })),
+            None,
+        )),
+    }
+}
+
 async fn download_cover_bytes(cover_url: &str) -> Option<Vec<u8>> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -1001,7 +1231,11 @@ pub async fn collect_video_with_options(
         captured_template(&buffer, root_path, Some(aweme_id)).unwrap_or_else(|| {
             build_web_api_url(
                 root_path,
-                &[("aweme_id", aweme_id), ("cursor", "0"), ("count", "20")],
+                &[
+                    ("aweme_id", aweme_id),
+                    ("cursor", "0"),
+                    ("count", ROOT_COMMENT_PAGE_SIZE),
+                ],
             )
         });
 
@@ -1146,7 +1380,11 @@ pub async fn collect_video_with_options(
         if !root_complete {
             let mut finished_roots = false;
             for page_number in (completed_root_pages + 1)..=max_pages {
-                let page_url = url_with_query(&root_template, &[], &[("cursor", &cursor)]);
+                let page_url = url_with_query(
+                    &root_template,
+                    &[],
+                    &[("cursor", &cursor), ("count", ROOT_COMMENT_PAGE_SIZE)],
+                );
                 let value = fetch_json(
                     session,
                     &page_url,
@@ -1279,88 +1517,159 @@ pub async fn collect_video_with_options(
             })
             .collect();
 
-        let thread_pacing = if session.mode() == doudou_cdp::SessionMode::Fake {
-            Duration::from_millis(1)
-        } else {
-            Duration::from_millis(150)
-        };
-        for (idx, (root_cid, reported)) in reply_targets.iter().enumerate() {
-            if idx > 0 {
-                tokio::time::sleep(thread_pacing).await;
-            }
-            let start_cursor = reply_cursors
-                .get(root_cid)
-                .cloned()
-                .unwrap_or_else(|| "0".to_owned());
-            let start_pages = reply_completed_pages.get(root_cid).copied().unwrap_or(0);
-            let reply_outcome = collect_reply_thread(
-                session,
-                &root_template,
-                aweme_id,
-                root_cid,
-                *reported,
-                &start_cursor,
-                start_pages,
-                max_pages,
-                |next_reply_cursor, page_number, page_record, page_comments| {
-                    comments.extend(page_comments);
-                    pages.push(page_record);
-                    if next_reply_cursor.is_empty() {
-                        reply_cursors.remove(root_cid);
-                        reply_completed_pages.remove(root_cid);
+        if !reply_targets.is_empty() {
+            session.ensure_pointer_telemetry().await?;
+            let reply_page = session.ensure_page().await?;
+            let is_fake = session.mode() == doudou_cdp::SessionMode::Fake;
+
+            for chunk in reply_targets.chunks(REPLY_THREAD_CONCURRENCY) {
+                let batch_inputs: Vec<(String, u64, String, usize)> = chunk
+                    .iter()
+                    .map(|(root_cid, reported)| {
+                        let start_cursor = reply_cursors
+                            .get(root_cid)
+                            .cloned()
+                            .unwrap_or_else(|| "0".to_owned());
+                        let start_pages = reply_completed_pages.get(root_cid).copied().unwrap_or(0);
+                        (root_cid.clone(), *reported, start_cursor, start_pages)
+                    })
+                    .collect();
+
+                let outcomes: Vec<ConcurrentReplyOutcome> = stream::iter(batch_inputs)
+                    .map(|(root_cid, reported, start_cursor, start_pages)| {
+                        let page = Arc::clone(&reply_page);
+                        let template = root_template.clone();
+                        let aweme = aweme_id.to_owned();
+                        async move {
+                            fetch_reply_thread_concurrent(
+                                page,
+                                template,
+                                aweme,
+                                root_cid,
+                                reported,
+                                start_cursor,
+                                start_pages,
+                                max_pages,
+                                is_fake,
+                            )
+                            .await
+                        }
+                    })
+                    .buffer_unordered(REPLY_THREAD_CONCURRENCY)
+                    .collect()
+                    .await;
+
+                let mut retries: Vec<(String, u64, DoudouError, Option<ProtoFetchResponse>)> =
+                    Vec::new();
+                for outcome in outcomes {
+                    comments.extend(outcome.comments);
+                    pages.extend(outcome.pages);
+                    if let Some((err, raw_proto)) = outcome.error {
+                        if !outcome.next_cursor.is_empty() {
+                            reply_cursors.insert(outcome.root_cid.clone(), outcome.next_cursor);
+                            reply_completed_pages
+                                .insert(outcome.root_cid.clone(), outcome.completed_pages);
+                        }
+                        retries.push((outcome.root_cid, outcome.reported, err, raw_proto));
                     } else {
-                        reply_cursors.insert(root_cid.clone(), next_reply_cursor.to_owned());
-                        reply_completed_pages.insert(root_cid.clone(), page_number);
+                        completed_reply_root_ids.insert(outcome.root_cid.clone());
+                        reply_cursors.remove(&outcome.root_cid);
+                        reply_completed_pages.remove(&outcome.root_cid);
                     }
-                    persist(
-                        "running",
-                        &cursor,
-                        root_complete,
-                        completed_root_pages,
-                        &completed_reply_root_ids,
-                        Some(root_cid.as_str()),
-                        &embedded_reply_counts,
-                        &reply_cursors,
-                        &reply_completed_pages,
-                        &pages,
-                        None,
-                        &comments,
-                    )
-                },
-            )
-            .await;
-            if let Err(mut err) = reply_outcome {
-                let mut details = err
-                    .details
-                    .as_ref()
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default();
-                details.insert("root_cid".to_owned(), json!(root_cid));
-                err.details = Some(Value::Object(details));
-                return Err(err);
+                }
+
+                // Recover transient timeouts (e.g., pointer telemetry refresh) or accurately
+                // re-classify non-200/auth failures via live `classify_login()`.
+                let mut reprimer_used = false;
+                for (root_cid, reported, mut err, raw_proto) in retries {
+                    if err.code == "PROTOCOL_TRANSPORT_TIMEOUT" {
+                        if !reprimer_used {
+                            let _ = session.force_reprime_pointer_telemetry().await;
+                            reprimer_used = true;
+                        }
+                        let start_cursor = reply_cursors
+                            .get(&root_cid)
+                            .cloned()
+                            .unwrap_or_else(|| "0".to_owned());
+                        let start_pages =
+                            reply_completed_pages.get(&root_cid).copied().unwrap_or(0);
+                        let retry_outcome = collect_reply_thread(
+                            session,
+                            &root_template,
+                            aweme_id,
+                            &root_cid,
+                            reported,
+                            &start_cursor,
+                            start_pages,
+                            max_pages,
+                            |next_reply_cursor, page_number, page_record, page_comments| {
+                                comments.extend(page_comments);
+                                pages.push(page_record);
+                                if next_reply_cursor.is_empty() {
+                                    reply_cursors.remove(&root_cid);
+                                    reply_completed_pages.remove(&root_cid);
+                                } else {
+                                    reply_cursors
+                                        .insert(root_cid.clone(), next_reply_cursor.to_owned());
+                                    reply_completed_pages.insert(root_cid.clone(), page_number);
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                        if let Err(mut retry_err) = retry_outcome {
+                            let mut details = retry_err
+                                .details
+                                .as_ref()
+                                .and_then(Value::as_object)
+                                .cloned()
+                                .unwrap_or_default();
+                            details.insert("root_cid".to_owned(), json!(root_cid));
+                            retry_err.details = Some(Value::Object(details));
+                            return Err(retry_err);
+                        }
+                        completed_reply_root_ids.insert(root_cid.clone());
+                        reply_cursors.remove(&root_cid);
+                        reply_completed_pages.remove(&root_cid);
+                        continue;
+                    }
+
+                    if let Some(proto) = raw_proto
+                        && let Err(classified) =
+                            parse_result(session, &proto, COMMENT_CODES, "comment.reply.list").await
+                    {
+                        err = classified;
+                    }
+                    let mut details = err
+                        .details
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    details.insert("root_cid".to_owned(), json!(root_cid));
+                    err.details = Some(Value::Object(details));
+                    return Err(err);
+                }
+
+                let next_pending = reply_targets
+                    .iter()
+                    .find(|(cid, _)| !completed_reply_root_ids.contains(cid))
+                    .map(|(cid, _)| cid.as_str());
+                persist(
+                    "running",
+                    &cursor,
+                    root_complete,
+                    completed_root_pages,
+                    &completed_reply_root_ids,
+                    next_pending,
+                    &embedded_reply_counts,
+                    &reply_cursors,
+                    &reply_completed_pages,
+                    &pages,
+                    None,
+                    &comments,
+                )?;
             }
-            completed_reply_root_ids.insert(root_cid.clone());
-            reply_cursors.remove(root_cid);
-            reply_completed_pages.remove(root_cid);
-            let next_pending = reply_targets
-                .iter()
-                .find(|(cid, _)| !completed_reply_root_ids.contains(cid))
-                .map(|(cid, _)| cid.as_str());
-            persist(
-                "running",
-                &cursor,
-                root_complete,
-                completed_root_pages,
-                &completed_reply_root_ids,
-                next_pending,
-                &embedded_reply_counts,
-                &reply_cursors,
-                &reply_completed_pages,
-                &pages,
-                None,
-                &comments,
-            )?;
         }
         Ok(())
     }
@@ -2070,5 +2379,84 @@ mod tests {
                 .iter()
                 .all(|req| !req.url.contains("/comment/list/reply/"))
         );
+    }
+
+    #[tokio::test]
+    async fn collect_video_fetches_six_reply_threads_concurrently_with_larger_page_sizes() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let mut fake =
+            FakeBrowserSession::authenticated(profile_paths(&home, &root, "work").unwrap());
+        let page = Arc::clone(fake.fake_page());
+
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Ok(json_response(&json!({
+                "aweme_detail": {"aweme_id": "88", "author": {"sec_uid": "author"}}
+            }))),
+        );
+        let root_comments: Vec<Value> = (1..=6)
+            .map(|i| {
+                json!({
+                    "cid": format!("r{i}"),
+                    "text": format!("root {i}"),
+                    "reply_comment_total": 15
+                })
+            })
+            .collect();
+        page.push_fetch_result(
+            "/comment/list/?",
+            Ok(json_response(&json!({
+                "comments": root_comments,
+                "has_more": 0,
+                "cursor": 50
+            }))),
+        );
+        for i in 1..=6 {
+            page.push_fetch_result(
+                format!("comment_id=r{i}"),
+                Ok(json_response(&json!({
+                    "comments": [{
+                        "cid": format!("rep{i}"),
+                        "reply_id": format!("r{i}"),
+                        "text": format!("reply {i}")
+                    }],
+                    "has_more": 0,
+                    "cursor": 15
+                }))),
+            );
+        }
+
+        let res = collect_video_with_options(
+            fake.session_mut(),
+            &home,
+            &root,
+            "work",
+            "author",
+            "88",
+            CollectVideoOptions {
+                max_pages: 5,
+                incremental: false,
+                skip_cover: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res["comments"], 12);
+        let fetches = page.fetches();
+        let root_req = fetches
+            .iter()
+            .find(|r| r.url.contains("/comment/list/?"))
+            .unwrap();
+        assert!(root_req.url.contains("count=50"));
+        let reply_reqs: Vec<_> = fetches
+            .iter()
+            .filter(|r| r.url.contains("/comment/list/reply/"))
+            .collect();
+        assert_eq!(reply_reqs.len(), 6);
+        assert!(reply_reqs.iter().all(|r| r.url.contains("count=15")));
     }
 }

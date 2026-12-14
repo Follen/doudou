@@ -1100,4 +1100,49 @@ mod tests {
             Some("000100000001abcdef")
         );
     }
+
+    #[tokio::test]
+    async fn unverified_non_chat_page_navigates_to_chat_and_qr_modal_invalidates_carried_session() {
+        let (_dir, paths) = test_paths();
+        let page = Arc::new(FakeCdpPage::new());
+        // Parked on /video/... without any prior verification in this context.
+        page.set_url("https://www.douyin.com/video/7718866395114638634");
+        // Script verification probe across 5 classify_login calls:
+        // 1: initial /video/ -> None; 2: /chat -> None; 3: /video/ -> None;
+        // 4: /video/ -> qr_login (invalidates carried session); 5: /video/ -> None (stays unverified).
+        page.push_eval_result("second-verify-mask", Value::Null);
+        page.push_eval_result("second-verify-mask", Value::Null);
+        page.push_eval_result("second-verify-mask", Value::Null);
+        page.push_eval_result("second-verify-mask", json!("qr_login"));
+        page.push_eval_result("second-verify-mask", Value::Null);
+        // On /video/... chat_loaded is false; after navigating to /chat it becomes true.
+        page.push_eval_result("conversation-item", json!(false));
+        page.push_eval_result("conversation-item", json!(true));
+        page.push_eval_result("conversation-item", json!(false));
+
+        let mut fake = FakeBrowserSession::from_page(paths, Arc::clone(&page));
+        let auth = fake
+            .ensure_authenticated(AuthPolicy::FailFast)
+            .await
+            .expect("ensure_authenticated should recover by navigating to /chat");
+        assert!(auth.valid);
+        assert_eq!(page.navigations(), ["https://www.douyin.com/chat"]);
+
+        // Navigate back to /video/... — carried session stays valid while no modal appears.
+        let _ = fake
+            .navigate_douyin("/video/7718866395114638634")
+            .await
+            .unwrap();
+        let on_video = fake.session_mut().classify_login().await.unwrap();
+        assert!(on_video.valid);
+
+        // If a QR login modal appears on /video/..., carried session is immediately invalidated.
+        let logged_out = fake.session_mut().classify_login().await.unwrap();
+        assert!(!logged_out.valid);
+        assert_eq!(logged_out.status, LoginStatus::LoginRequired);
+
+        // Even if the modal later hides, re-verification on /chat is required.
+        let still_unverified = fake.session_mut().classify_login().await.unwrap();
+        assert!(!still_unverified.valid);
+    }
 }

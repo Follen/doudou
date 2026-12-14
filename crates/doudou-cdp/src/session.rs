@@ -312,6 +312,7 @@ pub struct ChromeSession {
     capture_buffer: NetworkCaptureBuffer,
     started_at: Option<String>,
     context_generation: u64,
+    verified_session_generation: Option<u64>,
     mode_transition_count: u64,
     last_transition: Option<ModeTransition>,
     takeover: TakeoverState,
@@ -344,6 +345,7 @@ impl ChromeSession {
             capture_buffer: NetworkCaptureBuffer::new(),
             started_at: None,
             context_generation: 0,
+            verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
             takeover: TakeoverState::default(),
@@ -363,6 +365,7 @@ impl ChromeSession {
             capture_buffer,
             started_at: Some(utc_now()),
             context_generation: 1,
+            verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
             takeover: TakeoverState::default(),
@@ -565,17 +568,38 @@ impl ChromeSession {
     /// Classify the current page's login state using cookies, IM capture, chat DOM, and modal checks.
     pub async fn classify_login(&mut self) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
+        let current_url = page.current_url().await.unwrap_or_default();
         let cookies = page
             .cookies(&["https://www.douyin.com/", "https://imapi.douyin.com/"])
             .await
             .unwrap_or_default();
         let nonempty_cookie_count = cookies.iter().filter(|c| !c.value.is_empty()).count();
+        let has_auth_cookie = contains_douyin_auth_cookie(&cookies);
         let verification_kind = detect_verification_on_page(page.as_ref()).await?;
         let verification_visible = verification_kind.is_some();
 
         let im_initialized = self.captured_im_init().is_some();
+        let im_sync_verified = self.has_authenticated_im_sync();
         let chat_loaded = check_chat_loaded(page.as_ref()).await;
-        let account_session_valid = im_initialized || chat_loaded;
+        let direct_session_valid = im_initialized || im_sync_verified || chat_loaded;
+
+        if verification_kind == Some(VerificationKind::QrLogin)
+            || (!self.fake_backend && !has_auth_cookie)
+        {
+            self.verified_session_generation = None;
+        } else if verification_kind.is_none() && direct_session_valid {
+            self.verified_session_generation = Some(self.context_generation);
+        }
+
+        // On non-/chat Douyin pages (e.g. /video/{id}, /user/{sec_uid}), CHAT_LOADED_DETECT_JS
+        // always returns false. Preserve an already-verified session in the same browser context
+        // as long as no login/verification modal is visible and auth cookies remain intact.
+        let on_non_chat_douyin_page =
+            current_url.starts_with(DOUYIN_WEB_ORIGIN) && !is_chat_url(&current_url);
+        let carried_session_valid = on_non_chat_douyin_page
+            && self.verified_session_generation == Some(self.context_generation)
+            && (self.fake_backend || has_auth_cookie);
+        let account_session_valid = direct_session_valid || carried_session_valid;
 
         let (status, reason_code) = match verification_kind {
             Some(VerificationKind::QrLogin) => (
@@ -620,14 +644,25 @@ impl ChromeSession {
         policy: AuthPolicy,
     ) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
-        let current = page.current_url().await.unwrap_or_default();
+        let mut current = page.current_url().await.unwrap_or_default();
         if !current.starts_with(DOUYIN_WEB_ORIGIN) {
-            let _ = self.navigate_douyin("/chat").await?;
+            current = self.navigate_douyin("/chat").await?.url;
         }
 
         let mut initial = self.classify_login().await?;
         if initial.valid {
             return Ok(initial);
+        }
+
+        // If the page was parked on a non-/chat Douyin page (for example /video/...) without a
+        // verified session in this browser context, navigate back to /chat before settling so
+        // chat DOM hydration and IM capture can verify the session instead of stalling on /video/.
+        if !initial.verification_visible && !is_chat_url(&current) {
+            let _ = self.navigate_douyin("/chat").await?;
+            initial = self.classify_login().await?;
+            if initial.valid {
+                return Ok(initial);
+            }
         }
 
         // After navigating to /chat in a freshly launched headless Chrome, Douyin's SPA
@@ -1022,6 +1057,31 @@ impl ChromeSession {
         })
     }
 
+    /// Return `true` when any captured `imapi.douyin.com` POST returned HTTP 200 binary Protobuf
+    /// (covering warm-IndexedDB `/v3/message/get_user_message` syncs that skip `get_by_user_init`).
+    fn has_authenticated_im_sync(&self) -> bool {
+        self.capture_buffer
+            .find_rev_map(|ex| {
+                if !ex.url.starts_with(DOUYIN_IM_ORIGIN)
+                    || !ex.method.eq_ignore_ascii_case("POST")
+                    || ex.status != Some(200)
+                {
+                    return None;
+                }
+                let req = ex.request_body.as_ref()?;
+                let resp = ex.response_body.as_ref()?;
+                if req.is_empty()
+                    || resp.is_empty()
+                    || looks_like_json(req)
+                    || looks_like_json(resp)
+                {
+                    return None;
+                }
+                Some(())
+            })
+            .is_some()
+    }
+
     /// Return the latest captured outer IM Protobuf request envelope from any `imapi.douyin.com`
     /// POST exchange (including warm-IndexedDB `/v3/message/get_user_message` syncs).
     pub fn captured_im_envelope(&self) -> Option<Vec<u8>> {
@@ -1081,6 +1141,7 @@ impl ChromeSession {
     }
 
     async fn close_browser_only(&mut self) -> Result<()> {
+        self.verified_session_generation = None;
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
         }
@@ -1137,6 +1198,7 @@ impl ChromeSession {
         }
         page.set_cookies(cookies).await?;
         self.capture_buffer.clear();
+        self.verified_session_generation = None;
         Ok(cookies.len())
     }
 
@@ -1221,6 +1283,10 @@ fn validate_douyin_fetch_url(raw_url: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+fn is_chat_url(url: &str) -> bool {
+    url.starts_with("https://www.douyin.com/chat")
 }
 
 fn looks_like_json(bytes: &[u8]) -> bool {

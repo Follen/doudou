@@ -601,7 +601,7 @@ where
             &url,
             COMMENT_CODES,
             "comment.reply.list",
-            15_000,
+            25_000,
             true,
         )
         .await
@@ -1010,7 +1010,7 @@ pub async fn collect_video(
                     &page_url,
                     COMMENT_CODES,
                     "comment.root.list",
-                    15_000,
+                    25_000,
                     true,
                 )
                 .await?;
@@ -1648,5 +1648,119 @@ mod tests {
         assert_eq!(ssr["hashtags"], json!(["rust", "douyin"]));
         assert_eq!(ssr["author"]["sec_uid"], "sec-author-B");
         assert_eq!(ssr["author"]["nickname"], "Author B");
+    }
+
+    #[tokio::test]
+    async fn warm_chat_profile_without_im_init_collects_multiple_videos_and_retries_reply_timeout()
+    {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "lychee", None).unwrap();
+        let paths = profile_paths(&home, &root, "lychee").unwrap();
+
+        // Simulate a warm-IndexedDB profile: NO get_message_by_init captured (`im_initialized=false`),
+        // `chat_loaded=true` only while on /chat, and `chat_loaded=false` after navigating to /video/*.
+        let page = Arc::new(doudou_cdp::FakeCdpPage::new());
+        page.set_url("https://www.douyin.com/chat");
+        page.push_eval_result("second-verify-mask", Value::Null);
+        // First eval (on /chat): chat_loaded = true; all subsequent evals (on /video/*): false.
+        page.push_eval_result("conversation-item", json!(true));
+        page.push_eval_result("conversation-item", json!(false));
+
+        page.push_fetch_result(
+            "aweme_id=22",
+            Ok(json_response(&json!({
+                "status_code": 0,
+                "aweme_detail": {"aweme_id": "22", "author": {"sec_uid": "author-1"}}
+            }))),
+        );
+        page.push_fetch_result(
+            "aweme_id=22",
+            Ok(json_response(&json!({
+                "status_code": 0,
+                "comments": [{"cid": "11", "text": "root", "reply_comment_total": 1}],
+                "has_more": 0,
+                "cursor": 0
+            }))),
+        );
+        // First reply fetch times out transiently; second attempt succeeds.
+        page.push_fetch_result(
+            "/comment/list/reply/",
+            Err(DoudouError::new(
+                "PROTOCOL_TRANSPORT_TIMEOUT",
+                "The page-context protocol request exceeded its bounded timeout.",
+            )),
+        );
+        page.push_fetch_result(
+            "/comment/list/reply/",
+            Ok(json_response(&json!({
+                "status_code": 0,
+                "comments": [{"cid": "12", "reply_id": "11", "text": "nested"}],
+                "has_more": 0,
+                "cursor": 0
+            }))),
+        );
+
+        let mut fake = FakeBrowserSession::from_page(paths, Arc::clone(&page));
+        let first = collect_video(
+            fake.session_mut(),
+            &home,
+            &root,
+            "lychee",
+            "author-1",
+            "22",
+            2,
+        )
+        .await
+        .expect("warm profile must not report LOGIN_REQUIRED on /video/22");
+        assert_eq!(first["comments"], 2);
+
+        // Profile metadata must stay `valid` (never polluted to `login_required`).
+        let meta = doudou_core::read_json(
+            &home.join("profiles").join("lychee").join("profile.json"),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(meta["login_status"], "valid");
+
+        // Second consecutive collect starts while parked on /video/22 (not /chat) and must
+        // stay authenticated without bouncing back to /chat or failing.
+        page.push_fetch_result(
+            "aweme_id=23",
+            Ok(json_response(&json!({
+                "status_code": 0,
+                "aweme_detail": {"aweme_id": "23", "author": {"sec_uid": "author-1"}}
+            }))),
+        );
+        page.push_fetch_result(
+            "aweme_id=23",
+            Ok(json_response(&json!({
+                "status_code": 0,
+                "comments": [],
+                "has_more": 0,
+                "cursor": 0
+            }))),
+        );
+        let second = collect_video(
+            fake.session_mut(),
+            &home,
+            &root,
+            "lychee",
+            "author-1",
+            "23",
+            2,
+        )
+        .await
+        .expect("second consecutive video collect must succeed from /video/22");
+        assert_eq!(second["comments"], 0);
+        assert_eq!(
+            page.navigations(),
+            [
+                "https://www.douyin.com/video/22",
+                "https://www.douyin.com/video/23"
+            ]
+        );
     }
 }

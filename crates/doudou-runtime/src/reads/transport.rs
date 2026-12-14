@@ -40,7 +40,7 @@ pub async fn parse_result(
 }
 
 /// Fetch JSON via in-page `fetch()` with bounded timeout and optional single retry on
-/// `UPSTREAM_UNAVAILABLE`.
+/// transient read-only failures (`UPSTREAM_UNAVAILABLE` or `PROTOCOL_TRANSPORT_TIMEOUT`).
 pub async fn fetch_json(
     session: &mut ChromeSession,
     url: &str,
@@ -51,9 +51,23 @@ pub async fn fetch_json(
 ) -> Result<Map<String, Value>> {
     let attempts = if retry_upstream_once { 2 } else { 1 };
     let request = FetchRequest::get_text(url).with_timeout_ms(timeout_ms);
+    let retry_delay = if session.mode() == doudou_cdp::SessionMode::Fake {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_millis(500)
+    };
 
     for attempt in 1..=attempts {
-        let raw = session.page_fetch(&request).await?;
+        let raw = match session.page_fetch(&request).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                if err.code == "PROTOCOL_TRANSPORT_TIMEOUT" && attempt < attempts {
+                    tokio::time::sleep(retry_delay).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        };
         let proto = to_protocol_fetch_response(&raw);
         match parse_result(session, &proto, codes, operation).await {
             Ok(parsed) => return Ok(parsed),
@@ -61,7 +75,7 @@ pub async fn fetch_json(
                 if err.code != "UPSTREAM_UNAVAILABLE" || attempt == attempts {
                     return Err(err);
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                tokio::time::sleep(retry_delay).await;
             }
         }
     }

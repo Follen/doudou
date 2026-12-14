@@ -975,6 +975,87 @@ impl CliTreeFilter {
     }
 }
 
+/// Creator Studio comment status filter for `doudou video comments`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum CreatorCommentFilter {
+    /// All comments. / 全部评论
+    #[default]
+    All,
+    /// Unreplied comments awaiting creator reply. / 未回复评论
+    Unreplied,
+    /// Comments containing audience questions. / 包含问题
+    Question,
+    /// Potentially unfriendly / spam comments. / 可能打扰
+    Disturb,
+}
+
+impl CreatorCommentFilter {
+    /// Lowercase API filter label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Unreplied => "unreplied",
+            Self::Question => "question",
+            Self::Disturb => "disturb",
+        }
+    }
+}
+
+/// Creator Studio commenter audience filter for `doudou video comments`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum CreatorCommentCrowd {
+    /// All audiences. / 全部人群
+    #[default]
+    All,
+    /// Followers / fans. / 粉丝
+    Fans,
+    /// Mutual-follow friends. / 互关朋友
+    Friend,
+    /// Accounts I follow. / 我关注的
+    Following,
+    /// Long-form comments. / 长评
+    Long,
+}
+
+impl CreatorCommentCrowd {
+    /// Lowercase API crowd label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Fans => "fans",
+            Self::Friend => "friend",
+            Self::Following => "following",
+            Self::Long => "long",
+        }
+    }
+}
+
+/// Creator Studio comment sort order for `doudou video comments`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+pub enum CreatorCommentSort {
+    /// Newest first (`CreateTimeDesc`). / 按最新时间
+    #[default]
+    Latest,
+    /// Oldest first (`CreateTimeAsc`). / 按最早时间
+    Oldest,
+    /// Most liked first (`DiggDesc`). / 按点赞热度
+    Hot,
+    /// Creator Studio smart opinion ranking (`OpinionRankAsc`). / 按智能排序
+    Smart,
+}
+
+impl CreatorCommentSort {
+    /// Lowercase API sort label.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latest => "latest",
+            Self::Oldest => "oldest",
+            Self::Hot => "hot",
+            Self::Smart => "smart",
+        }
+    }
+}
+
 /// Creator Studio publish options.
 #[derive(Debug, Args)]
 pub struct PublishArgs {
@@ -1223,9 +1304,120 @@ pub enum VideoCommand {
         #[arg(long, default_value_t = 0, value_name = "CURSOR")]
         cursor: u64,
     },
-    /// Collect a video's detail, cover image, and complete comment/reply tree.
+    /// Fast Creator Studio comments query across all works or one work (supports unreplied/sort/replies).
     #[command(
-        after_help = "EXAMPLE:\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000"
+        long_about = "Fast read-only query against Douyin Creator Studio's comment management APIs (`creator.douyin.com`) without visiting main-site `/video/<id>` pages.\n\nOmit `--aweme-id` to scan all recent works that have comments (skipping zero-comment works) and return a unified globally sorted comment feed in seconds. Pass `--filter unreplied` to pull only comments awaiting your reply, and `--include-replies` to attach nested reply threads.",
+        after_help = "EXAMPLES:\n  doudou video comments --profile work                                           # 秒级拉取全账号有评论作品的最新评论\n  doudou video comments --profile work --filter unreplied --include-replies      # 仅拉取全部待回复评论及楼中楼回复\n  doudou video comments --profile work --aweme-id 7300000000000000000 --sort hot # 查看单个作品的热门评论\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_COMMENTS_FAILED, PROTOCOL_SCHEMA_DRIFTED, INVALID_PARAMS"
+    )]
+    Comments {
+        /// Profile signed in to Creator Studio.
+        #[arg(
+            long,
+            value_name = "NAME",
+            help_heading = "Target",
+            help = "Profile signed in to Creator Studio / 已登录创作者中心的 Profile 名称"
+        )]
+        profile: String,
+        /// Optional single work `aweme_id`; omit to scan across all works with comments.
+        #[arg(
+            long = "aweme-id",
+            value_name = "AWEME_ID",
+            help_heading = "Target",
+            help = "Single work aweme_id (omit to scan across all commented works) / 指定作品 ID（省略则跨全账号有评论作品拉取）"
+        )]
+        aweme_id: Option<String>,
+        /// Comment status filter (`all`, `unreplied`, `question`, `disturb`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = CreatorCommentFilter::All,
+            help_heading = "Filter & Sort",
+            help = "Comment status filter / 评论状态筛选（all/unreplied/question/disturb）"
+        )]
+        filter: CreatorCommentFilter,
+        /// Commenter audience filter (`all`, `fans`, `friend`, `following`, `long`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = CreatorCommentCrowd::All,
+            help_heading = "Filter & Sort",
+            help = "Commenter audience filter / 评论人群筛选（all/fans/friend/following/long）"
+        )]
+        crowd: CreatorCommentCrowd,
+        /// Sort order (`latest`, `oldest`, `hot`, `smart`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = CreatorCommentSort::Latest,
+            help_heading = "Filter & Sort",
+            help = "Sort order / 排序方式（latest/oldest/hot/smart）"
+        )]
+        sort: CreatorCommentSort,
+        /// Optional server-side keyword filter.
+        #[arg(
+            long,
+            default_value = "",
+            value_name = "TEXT",
+            help_heading = "Filter & Sort",
+            help = "Keyword filter matched by Creator Studio / 按关键词筛选评论"
+        )]
+        keyword: String,
+        /// Fetch nested reply threads for comments with replies.
+        #[arg(
+            long = "include-replies",
+            help_heading = "Pagination & Depth",
+            help = "Also fetch nested replies via Creator Studio reply API / 同时拉取楼中楼二级回复"
+        )]
+        include_replies: bool,
+        /// Comments per page per work (1..=50).
+        #[arg(
+            long,
+            default_value_t = 20,
+            value_name = "N",
+            help_heading = "Pagination & Depth",
+            help = "Comments per page (1..=50) / 每页拉取条数（1..=50）"
+        )]
+        count: u64,
+        /// Starting cursor when querying a single `--aweme-id`.
+        #[arg(
+            long,
+            default_value_t = 0,
+            value_name = "CURSOR",
+            help_heading = "Pagination & Depth",
+            help = "Starting cursor (single-work mode) / 起始游标（单作品模式）"
+        )]
+        cursor: u64,
+        /// Max comment pages to fetch per work (default: 1 in all-works mode, 5 in single-work mode).
+        #[arg(
+            long = "max-pages",
+            value_name = "N",
+            help_heading = "Pagination & Depth",
+            help = "Max comment pages per work (1..=50) / 每个作品最多翻页数（1..=50）"
+        )]
+        max_pages: Option<u64>,
+        /// Max commented works to scan when `--aweme-id` is omitted (1..=100).
+        #[arg(
+            long = "max-works",
+            default_value_t = 20,
+            value_name = "N",
+            help_heading = "Pagination & Depth",
+            help = "Max works with comments to scan in all-works mode (1..=100) / 全账号模式最多扫描的有评论作品数"
+        )]
+        max_works: u64,
+        /// Max reply pages per comment thread when `--include-replies` is enabled (1..=20).
+        #[arg(
+            long = "max-reply-pages",
+            default_value_t = 3,
+            value_name = "N",
+            help_heading = "Pagination & Depth",
+            help = "Max reply pages per thread when --include-replies is set / 每条主评论最多拉取的回复页数"
+        )]
+        max_reply_pages: u64,
+    },
+    /// Collect a video's detail, optional cover image, and complete comment/reply tree.
+    #[command(
+        long_about = "Collect a video's detail metadata, optional cover image, and full root + nested reply comment tree into local storage with resumable checkpoints.\n\nReuses an active `www.douyin.com` page via direct in-page fetch without full page reloads when possible. Pass `--incremental` to stop early on already-collected history and skip complete reply threads; pass `--skip-cover` to skip downloading `cover.bin`.",
+        after_help = "EXAMPLES:\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000 --incremental --skip-cover"
     )]
     Collect {
         /// Profile name.
@@ -1243,6 +1435,20 @@ pub enum VideoCommand {
         /// Maximum comment/reply pages to fetch.
         #[arg(long = "max-pages", default_value_t = 1000, value_name = "N")]
         max_pages: usize,
+
+        /// Stop early when reaching already-stored comments and skip unchanged reply threads.
+        #[arg(
+            long,
+            help = "Incremental refresh: stop early on known comments and skip already-complete reply threads / 增量采集（遇到已入库评论提前停止并跳过未变化楼中楼）"
+        )]
+        incremental: bool,
+
+        /// Skip downloading the video cover image (`cover.bin`).
+        #[arg(
+            long = "skip-cover",
+            help = "Skip downloading cover image bytes / 跳过封面图片下载以提速"
+        )]
+        skip_cover: bool,
     },
 
     /// Preview or confirm posting a top-level comment on a video.

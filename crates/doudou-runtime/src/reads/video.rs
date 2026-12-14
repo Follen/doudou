@@ -36,8 +36,13 @@ const VIDEO_LIST_CODES: ResponseCodes = ResponseCodes {
 };
 
 const VOLATILE_QUERY_KEYS: &[&str] = &["msToken", "a_bogus"];
-const REPLY_INCOMPATIBLE_QUERY_KEYS: &[&str] =
-    &["aweme_id", "insert_ids", "whale_cut_token", "rcFT"];
+const REPLY_INCOMPATIBLE_QUERY_KEYS: &[&str] = &[
+    "aweme_id",
+    "insert_ids",
+    "whale_cut_token",
+    "rcFT",
+    "pc_img_format",
+];
 
 fn url_with_query(raw: &str, remove: &[&str], changes: &[(&str, &str)]) -> String {
     let Ok(mut parsed) = Url::parse(raw) else {
@@ -109,7 +114,8 @@ fn reply_url(
             ("comment_id", root_cid),
             ("count", &count),
             ("item_type", "0"),
-            ("pc_img_format", "webp"),
+            ("cut_version", "1"),
+            ("update_version_code", "170400"),
         ],
     );
     let Ok(mut parsed) = Url::parse(&updated) else {
@@ -584,11 +590,16 @@ where
     let pacing = if session.mode() == doudou_cdp::SessionMode::Fake {
         Duration::from_millis(1)
     } else {
-        Duration::from_secs(3)
+        Duration::from_millis(250)
     };
+    // Douyin's `/aweme/v1/web/comment/list/reply/` enforces `bdms` pointer telemetry;
+    // prime gentle CDP `mouseMoved` events once per document before issuing reply fetches.
+    session.ensure_pointer_telemetry().await?;
 
     for page_number in (completed_pages + 1)..=max_pages {
-        tokio::time::sleep(pacing).await;
+        if page_number > completed_pages + 1 {
+            tokio::time::sleep(pacing).await;
+        }
         let url = reply_url(
             reply_template,
             aweme_id,
@@ -794,6 +805,55 @@ async fn wait_for_matching_video_detail(
     Ok(detail)
 }
 
+/// Options controlling `collect_video` speed and incremental behavior.
+#[derive(Debug, Clone, Copy)]
+pub struct CollectVideoOptions {
+    /// Maximum comment/reply pages to fetch.
+    pub max_pages: usize,
+    /// Stop root pagination early and skip already-complete reply threads when local
+    /// `comments.jsonl` already has the history.
+    pub incremental: bool,
+    /// Skip downloading the video cover image (`cover.bin`).
+    pub skip_cover: bool,
+}
+
+impl Default for CollectVideoOptions {
+    fn default() -> Self {
+        Self {
+            max_pages: 1000,
+            incremental: false,
+            skip_cover: false,
+        }
+    }
+}
+
+async fn fetch_video_detail_direct(
+    session: &mut ChromeSession,
+    detail_path: &str,
+    aweme_id: &str,
+) -> Result<Value> {
+    let url = build_web_api_url(detail_path, &[("aweme_id", aweme_id)]);
+    let body = fetch_json(
+        session,
+        &url,
+        VIDEO_DETAIL_CODES,
+        "video.detail",
+        15_000,
+        true,
+    )
+    .await?;
+    let detail =
+        normalize_video_detail(contract_value(&body, "video_detail").unwrap_or(&Value::Null));
+    if detail["aweme_id"] != aweme_id {
+        return Err(DoudouError::new(
+            "VIDEO_DETAIL_MISMATCH",
+            "API detail does not match the requested video.",
+        )
+        .with_details(json!({"expected": aweme_id, "actual": detail["aweme_id"]})));
+    }
+    Ok(detail)
+}
+
 /// Collect a video's detail metadata, cover image, and full root + reply comments with
 /// resumable on-disk pagination checkpoints.
 pub async fn collect_video(
@@ -805,6 +865,33 @@ pub async fn collect_video(
     aweme_id: &str,
     max_pages: usize,
 ) -> Result<Value> {
+    collect_video_with_options(
+        session,
+        home,
+        data_root,
+        profile,
+        sec_uid,
+        aweme_id,
+        CollectVideoOptions {
+            max_pages,
+            ..CollectVideoOptions::default()
+        },
+    )
+    .await
+}
+
+/// Collect a video's detail metadata, optional cover image, and comment/reply tree with
+/// configurable incremental / lightweight options.
+pub async fn collect_video_with_options(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    sec_uid: &str,
+    aweme_id: &str,
+    options: CollectVideoOptions,
+) -> Result<Value> {
+    let max_pages = options.max_pages;
     let expected_sec_uid = sec_uid.trim();
     let aweme_id = aweme_id.trim();
     if expected_sec_uid.is_empty() || aweme_id.is_empty() {
@@ -821,16 +908,48 @@ pub async fn collect_video(
     let buffer = page
         .enable_network_capture(vec![root_path.to_owned(), detail_path.to_owned()])
         .await?;
-    let seen_request_ids = buffer.request_ids();
     let source_url = format!("https://www.douyin.com/video/{aweme_id}");
-    session.navigate_douyin(&source_url).await?;
 
-    let render = read_render_data(page.as_ref()).await;
-    let ssr = render
-        .as_ref()
-        .and_then(|data| data.pointer("/app/videoDetail"))
-        .filter(|detail| detail.as_object().is_some_and(|obj| !obj.is_empty()));
-    let mut normalized = {
+    // Fast path: when the active page is already on `https://www.douyin.com/`, fetch video
+    // detail directly via in-page `fetch()` without paying a full `/video/<id>` page reload.
+    // Fall back to full page navigation + SSR `#RENDER_DATA` if off-origin or direct fetch
+    // cannot resolve an authoritative detail payload.
+    let current_url = page.current_url().await.unwrap_or_default();
+    let mut detail_source = "page_navigation";
+    let mut normalized_opt: Option<Value> = None;
+    if current_url.starts_with("https://www.douyin.com/") {
+        match fetch_video_detail_direct(session, detail_path, aweme_id).await {
+            Ok(detail)
+                if detail["author"]["sec_uid"]
+                    .as_str()
+                    .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                detail_source = "direct_fetch";
+                normalized_opt = Some(detail);
+            }
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "VIDEO_DETAIL_MISMATCH" | "LOGIN_REQUIRED" | "VERIFICATION_REQUIRED"
+                ) =>
+            {
+                return Err(err);
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    let mut normalized = if let Some(detail) = normalized_opt {
+        detail
+    } else {
+        let seen_request_ids = buffer.request_ids();
+        session.navigate_douyin(&source_url).await?;
+
+        let render = read_render_data(page.as_ref()).await;
+        let ssr = render
+            .as_ref()
+            .and_then(|data| data.pointer("/app/videoDetail"))
+            .filter(|detail| detail.as_object().is_some_and(|obj| !obj.is_empty()));
         let api_detail = wait_for_matching_video_detail(
             session,
             &buffer,
@@ -886,11 +1005,34 @@ pub async fn collect_video(
             )
         });
 
+    let existing = read_video_comments(home, data_root, profile, aweme_id)?;
+    let existing_cids: HashSet<String> = existing
+        .iter()
+        .map(|item| value_as_string(item.get("cid")))
+        .filter(|cid| !cid.is_empty())
+        .collect();
+    let mut existing_reply_counts: HashMap<String, u64> = HashMap::new();
+    for item in &existing {
+        let cid = value_as_string(item.get("cid"));
+        let reply_id = value_as_string(item.get("reply_id"));
+        if !reply_id.is_empty() && reply_id != "0" && reply_id != cid {
+            *existing_reply_counts.entry(reply_id).or_insert(0) += 1;
+        }
+    }
+
     let (cp_opt, partial) = read_comment_checkpoint(home, data_root, profile, aweme_id)?;
-    let (checkpoint, mut comments) = match cp_opt {
-        Some(cp) if cp.get("status").and_then(Value::as_str) != Some("completed") => (cp, partial),
-        _ => (json!({}), Vec::new()),
+    let resuming_checkpoint = matches!(
+        &cp_opt,
+        Some(cp) if cp.get("status").and_then(Value::as_str) != Some("completed")
+    );
+    let (checkpoint, mut comments) = if resuming_checkpoint {
+        (cp_opt.unwrap_or_else(|| json!({})), partial)
+    } else {
+        (json!({}), Vec::new())
     };
+    let incremental_active = options.incremental && !existing.is_empty() && !resuming_checkpoint;
+    let mut skipped_reply_threads: usize = 0;
+    let mut incremental_stopped_early = false;
 
     let mut pages: Vec<Value> = checkpoint
         .get("pages")
@@ -1019,6 +1161,7 @@ pub async fn collect_video(
                     .iter()
                     .map(|raw| normalize_comment(raw, aweme_id))
                     .collect();
+                let mut page_has_new_activity = false;
                 for (raw_root, root) in raw_roots.iter().zip(batch.iter()) {
                     comments.push(root.clone());
                     let embedded = raw_root
@@ -1028,14 +1171,37 @@ pub async fn collect_video(
                         .cloned()
                         .unwrap_or_default();
                     let root_cid = value_as_string(root.get("cid"));
+                    if incremental_active {
+                        if !root_cid.is_empty() && !existing_cids.contains(&root_cid) {
+                            page_has_new_activity = true;
+                        }
+                        let reported = root
+                            .get("reported_reply_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let stored_replies =
+                            existing_reply_counts.get(&root_cid).copied().unwrap_or(0);
+                        if reported > stored_replies {
+                            page_has_new_activity = true;
+                        }
+                    }
                     embedded_reply_counts.insert(root_cid, embedded.len());
                     for emb in &embedded {
-                        comments.push(normalize_comment(emb, aweme_id));
+                        let normalized_emb = normalize_comment(emb, aweme_id);
+                        if incremental_active {
+                            let emb_cid = value_as_string(normalized_emb.get("cid"));
+                            if !emb_cid.is_empty() && !existing_cids.contains(&emb_cid) {
+                                page_has_new_activity = true;
+                            }
+                        }
+                        comments.push(normalized_emb);
                     }
                 }
                 let next_cursor_val = contract_value(&value, "comment_cursor").cloned();
                 let next_cursor = value_as_string(next_cursor_val.as_ref());
                 let has_more = value_as_bool(contract_value(&value, "has_more"));
+                let stopped_by_incremental =
+                    incremental_active && has_more && !batch.is_empty() && !page_has_new_activity;
                 pages.push(json!({
                     "kind": "root",
                     "page": page_number,
@@ -1043,10 +1209,14 @@ pub async fn collect_video(
                     "cursor_out": next_cursor_val,
                     "received": batch.len(),
                     "has_more": has_more,
+                    "stopped_incremental": stopped_by_incremental,
                 }));
                 completed_root_pages = page_number;
-                root_complete = !has_more;
-                if has_more && next_cursor == cursor {
+                root_complete = !has_more || stopped_by_incremental;
+                if stopped_by_incremental {
+                    incremental_stopped_early = true;
+                }
+                if !root_complete && next_cursor == cursor {
                     return Err(DoudouError::new(
                         "COMMENT_CURSOR_STALLED",
                         "Root comment cursor did not advance.",
@@ -1095,6 +1265,13 @@ pub async fn collect_video(
                     .unwrap_or(0);
                 let embedded = embedded_reply_counts.get(&cid).copied().unwrap_or(0) as u64;
                 if reported > embedded && !completed_reply_root_ids.contains(&cid) {
+                    if incremental_active {
+                        let stored_replies = existing_reply_counts.get(&cid).copied().unwrap_or(0);
+                        if stored_replies >= reported {
+                            skipped_reply_threads += 1;
+                            return None;
+                        }
+                    }
                     Some((cid, reported))
                 } else {
                     None
@@ -1102,7 +1279,15 @@ pub async fn collect_video(
             })
             .collect();
 
-        for (root_cid, reported) in &reply_targets {
+        let thread_pacing = if session.mode() == doudou_cdp::SessionMode::Fake {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(150)
+        };
+        for (idx, (root_cid, reported)) in reply_targets.iter().enumerate() {
+            if idx > 0 {
+                tokio::time::sleep(thread_pacing).await;
+            }
             let start_cursor = reply_cursors
                 .get(root_cid)
                 .cloned()
@@ -1200,15 +1385,19 @@ pub async fn collect_video(
     }
 
     let current_comments = merge_video_comments(&[], &comments);
-    let cover = match normalized
-        .get("cover_url")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        Some(url) if session.mode() != doudou_cdp::SessionMode::Fake => {
-            download_cover_bytes(url).await
+    let cover = if options.skip_cover {
+        None
+    } else {
+        match normalized
+            .get("cover_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(url) if session.mode() != doudou_cdp::SessionMode::Fake => {
+                download_cover_bytes(url).await
+            }
+            _ => None,
         }
-        _ => None,
     };
 
     let mut cache = IdentityCache::load(home, data_root, profile)?;
@@ -1225,8 +1414,8 @@ pub async fn collect_video(
         .iter()
         .map(|item| enrich_known_identities(item, &cache, "comment"))
         .collect();
-    let existing = read_video_comments(home, data_root, profile, aweme_id)?;
     let mut merged_comments = merge_video_comments(&existing, &enriched_current);
+    let new_comments = merged_comments.len().saturating_sub(existing.len());
     resolve_comment_parents(&mut merged_comments);
     cache.save()?;
 
@@ -1258,6 +1447,12 @@ pub async fn collect_video(
         "status": "collected",
         "video": normalized,
         "comments": merged_comments.len(),
+        "new_comments": new_comments,
+        "incremental": options.incremental,
+        "incremental_stopped_early": incremental_stopped_early,
+        "skipped_reply_threads": skipped_reply_threads,
+        "cover_skipped": options.skip_cover,
+        "detail_source": detail_source,
         "pages": pages,
         "files": files,
     }))
@@ -1484,7 +1679,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result["comments"], 2);
-        assert_eq!(page.navigations(), ["https://www.douyin.com/video/22"]);
+        assert_eq!(result["detail_source"], "direct_fetch");
+        // Already on https://www.douyin.com/chat, so zero full-page /video/22 reload needed!
+        assert_eq!(page.navigations(), Vec::<String>::new());
         assert_eq!(page.clicks(), []);
         let requests = page.fetches();
         assert_eq!(requests.len(), 3);
@@ -1493,6 +1690,8 @@ mod tests {
         assert!(requests[1].url.contains("aweme_id=22"));
         assert!(requests[2].url.contains("item_id=22"));
         assert!(requests[2].url.contains("comment_id=11"));
+        assert!(requests[2].url.contains("cut_version=1"));
+        assert!(!requests[2].url.contains("pc_img_format="));
     }
 
     #[tokio::test]
@@ -1508,11 +1707,30 @@ mod tests {
             "awemeId":"22", "itemTitle":"SSR title", "authorInfo":{"nickname":"SSR author"}
         }}});
         page.push_eval_result("#RENDER_DATA", json!(ssr.to_string()));
-        for id in ["other", "22"] {
-            page.push_fetch_result("/aweme/detail/", Ok(json_response(&json!({
-                "aweme_detail":{"aweme_id":id, "author":{"sec_uid":"author","nickname":"API author"}}
-            }))));
-        }
+        // 1st attempt: direct fetch fails with non-auth transport error so collect_video falls
+        // back to navigating to /video/22 and reading SSR #RENDER_DATA, then API detail returns
+        // mismatched aweme_id ("other") -> VIDEO_DETAIL_MISMATCH.
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Err(DoudouError::new("VIDEO_DETAIL_RESPONSE_EMPTY", "empty")),
+        );
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Ok(json_response(&json!({
+                "aweme_detail":{"aweme_id":"other", "author":{"sec_uid":"author","nickname":"API author"}}
+            }))),
+        );
+        // 2nd attempt: direct fetch returns empty -> falls back to SSR + API author supplement ("22").
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Err(DoudouError::new("VIDEO_DETAIL_RESPONSE_EMPTY", "empty")),
+        );
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Ok(json_response(&json!({
+                "aweme_detail":{"aweme_id":"22", "author":{"sec_uid":"author","nickname":"API author"}}
+            }))),
+        );
         page.push_fetch_result(
             "/comment/list/",
             Ok(json_response(&json!({"comments":[], "has_more":0}))),
@@ -1521,11 +1739,11 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "VIDEO_DETAIL_MISMATCH");
-        assert_eq!(page.fetches().len(), 1);
 
         let result = collect_video(fake.session_mut(), &home, &root, "work", "author", "22", 1)
             .await
             .unwrap();
+        assert_eq!(result["detail_source"], "page_navigation");
         assert_eq!(result["video"]["title"], "SSR title");
         assert_eq!(result["video"]["author"]["nickname"], "SSR author");
         assert_eq!(result["video"]["author"]["sec_uid"], "author");
@@ -1660,13 +1878,12 @@ mod tests {
         let paths = profile_paths(&home, &root, "lychee").unwrap();
 
         // Simulate a warm-IndexedDB profile: NO get_message_by_init captured (`im_initialized=false`),
-        // `chat_loaded=true` only while on /chat, and `chat_loaded=false` after navigating to /video/*.
+        // `chat_loaded=true` while on /chat, and `chat_loaded=false` after navigating to /video/*.
         let page = Arc::new(doudou_cdp::FakeCdpPage::new());
         page.set_url("https://www.douyin.com/chat");
         page.push_eval_result("second-verify-mask", Value::Null);
-        // First eval (on /chat): chat_loaded = true; all subsequent evals (on /video/*): false.
+        // Stay authenticated on /chat via direct_fetch fast path without reloading to /video/22.
         page.push_eval_result("conversation-item", json!(true));
-        page.push_eval_result("conversation-item", json!(false));
 
         page.push_fetch_result(
             "aweme_id=22",
@@ -1684,7 +1901,7 @@ mod tests {
                 "cursor": 0
             }))),
         );
-        // First reply fetch times out transiently; second attempt succeeds.
+        // First reply fetch times out transiently; second attempt succeeds after pointer re-prime.
         page.push_fetch_result(
             "/comment/list/reply/",
             Err(DoudouError::new(
@@ -1713,8 +1930,9 @@ mod tests {
             2,
         )
         .await
-        .expect("warm profile must not report LOGIN_REQUIRED on /video/22");
+        .expect("warm profile must not report LOGIN_REQUIRED on /chat direct fetch");
         assert_eq!(first["comments"], 2);
+        assert_eq!(first["detail_source"], "direct_fetch");
 
         // Profile metadata must stay `valid` (never polluted to `login_required`).
         let meta = doudou_core::read_json(
@@ -1725,8 +1943,10 @@ mod tests {
         .unwrap();
         assert_eq!(meta["login_status"], "valid");
 
-        // Second consecutive collect starts while parked on /video/22 (not /chat) and must
-        // stay authenticated without bouncing back to /chat or failing.
+        // Second consecutive collect simulates already being parked on /video/22 (non-/chat page
+        // where `chat_loaded == false`): carried verified session must keep it valid with zero reload.
+        page.set_url("https://www.douyin.com/video/22");
+        page.push_eval_result("conversation-item", json!(false));
         page.push_fetch_result(
             "aweme_id=23",
             Ok(json_response(&json!({
@@ -1755,12 +1975,100 @@ mod tests {
         .await
         .expect("second consecutive video collect must succeed from /video/22");
         assert_eq!(second["comments"], 0);
-        assert_eq!(
-            page.navigations(),
-            [
-                "https://www.douyin.com/video/22",
-                "https://www.douyin.com/video/23"
-            ]
+        assert_eq!(second["detail_source"], "direct_fetch");
+        assert_eq!(page.navigations(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn collect_video_incremental_stops_early_and_skips_complete_reply_threads() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let mut fake =
+            FakeBrowserSession::authenticated(profile_paths(&home, &root, "work").unwrap());
+        let page = Arc::clone(fake.fake_page());
+
+        // Queue both comment list responses up front (FakeCdpPage pops when len > 1,
+        // otherwise reuses the last entry).
+        page.push_fetch_result(
+            "/aweme/detail/",
+            Ok(json_response(&json!({
+                "aweme_detail": {"aweme_id": "55", "author": {"sec_uid": "author"}}
+            }))),
+        );
+        page.push_fetch_result(
+            "/comment/list/?",
+            Ok(json_response(&json!({
+                "comments": [{"cid": "r1", "text": "old root", "reply_comment_total": 1}],
+                "has_more": 0,
+                "cursor": 20
+            }))),
+        );
+        page.push_fetch_result(
+            "/comment/list/?",
+            Ok(json_response(&json!({
+                "comments": [{"cid": "r1", "text": "old root", "reply_comment_total": 1}],
+                "has_more": 1,
+                "cursor": 20
+            }))),
+        );
+        page.push_fetch_result(
+            "/comment/list/reply/",
+            Ok(json_response(&json!({
+                "comments": [{"cid": "rep1", "reply_id": "r1", "text": "old reply"}],
+                "has_more": 0,
+                "cursor": 1
+            }))),
+        );
+        let initial = collect_video_with_options(
+            fake.session_mut(),
+            &home,
+            &root,
+            "work",
+            "author",
+            "55",
+            CollectVideoOptions {
+                max_pages: 5,
+                incremental: false,
+                skip_cover: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial["comments"], 2);
+        assert_eq!(initial["cover_skipped"], true);
+
+        // Incremental run: server reports has_more=1 on page 1, but all comments on page 1 are
+        // already stored and r1's reply count is unchanged (1 <= 1). Must stop after page 1 and
+        // NOT call /comment/list/reply/!
+        let before_fetches = page.fetches().len();
+        let inc = collect_video_with_options(
+            fake.session_mut(),
+            &home,
+            &root,
+            "work",
+            "author",
+            "55",
+            CollectVideoOptions {
+                max_pages: 5,
+                incremental: true,
+                skip_cover: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(inc["comments"], 2);
+        assert_eq!(inc["new_comments"], 0);
+        assert_eq!(inc["incremental"], true);
+        assert_eq!(inc["incremental_stopped_early"], true);
+        assert_eq!(inc["skipped_reply_threads"], 1);
+        let new_fetches = &page.fetches()[before_fetches..];
+        assert_eq!(new_fetches.len(), 2);
+        assert!(
+            new_fetches
+                .iter()
+                .all(|req| !req.url.contains("/comment/list/reply/"))
         );
     }
 }

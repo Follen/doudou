@@ -646,7 +646,15 @@ fn command_contract(path: &str) -> CommandContract {
                 "PROTOCOL_SCHEMA_DRIFTED",
                 "RATE_LIMITED",
             ],
-            keywords: &["aweme", "comments", "replies", "detail", "cover"],
+            keywords: &[
+                "aweme",
+                "comments",
+                "replies",
+                "detail",
+                "cover",
+                "incremental",
+                "skip-cover",
+            ],
         },
         "video publish" => CommandContract {
             semantics: "write",
@@ -683,6 +691,28 @@ fn command_contract(path: &str) -> CommandContract {
             two_phase_write: false,
             error_codes: &["CREATOR_AUTH_UNAVAILABLE", "PROTOCOL_SCHEMA_DRIFTED"],
             keywords: &["creator", "works", "list", "readback", "publish"],
+        },
+        "video comments" => CommandContract {
+            semantics: "read",
+            broker_command: Some("video.comments.list"),
+            two_phase_write: false,
+            error_codes: &[
+                "CREATOR_AUTH_UNAVAILABLE",
+                "CREATOR_COMMENTS_FAILED",
+                "PROTOCOL_SCHEMA_DRIFTED",
+                "INVALID_PARAMS",
+            ],
+            keywords: &[
+                "creator",
+                "comments",
+                "unreplied",
+                "replies",
+                "global",
+                "filter",
+                "fast",
+                "question",
+                "hot",
+            ],
         },
         "video comment" => CommandContract {
             semantics: "write",
@@ -1284,6 +1314,18 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
             recovery: "Check the profile login and Creator Studio access.",
         },
         ErrorCodeDoc {
+            code: "CREATOR_COMMENTS_FAILED",
+            category: "VIDEO",
+            description: "Creator Studio rejected the comment management query with a non-zero status_code.",
+            recovery: "Verify the work aweme_id and filter parameters, or check Creator Studio session status.",
+        },
+        ErrorCodeDoc {
+            code: "INVALID_PARAMS",
+            category: "CLI",
+            description: "One or more command or broker request parameters are invalid or unsupported.",
+            recovery: "Run `doudou cli schema <command>` or `doudou <command> --help` to inspect valid parameter values.",
+        },
+        ErrorCodeDoc {
             code: "UPLOAD_FAILED",
             category: "VIDEO",
             description: "A video or cover transfer failed before submission.",
@@ -1692,6 +1734,23 @@ fn command_guidance(path: &str) -> Option<CommandGuidance> {
             readback_command: None,
             workflow: &[],
         },
+        "video comments" => CommandGuidance {
+            zh_summary: "秒级拉取创作者中心跨作品或单作品评论（支持仅未回复/人群/排序/关键词/楼中楼）",
+            zh_keywords: &[
+                "创作者评论",
+                "全局评论",
+                "评论管理",
+                "未回复",
+                "待回复",
+                "查评论",
+                "批量评论",
+                "楼中楼",
+                "回复",
+                "快速",
+            ],
+            readback_command: None,
+            workflow: &[],
+        },
         "video comment" => CommandGuidance {
             zh_summary: "两阶段安全在指定视频下发表一级评论",
             zh_keywords: &["评论", "发评论", "留言", "视频", "互动"],
@@ -1783,7 +1842,9 @@ fn top_level_module_summary_zh(name: &str) -> &'static str {
         "chat" => "聊天互动与诊断（两阶段点赞 / 发送 / 回复 / 批量发送 / 页面诊断）",
         "identity" => "抖音号解析（unique_id -> uid / sec_uid / 昵称元数据）",
         "videos" => "作者作品列表采集（按抖音号分页采集全部视频）",
-        "video" => "视频全链路（创作者发布 / 作品列表回查 / 详情与评论采集 / 评论回复点赞）",
+        "video" => {
+            "视频全链路（创作者发布 / 作品列表 / 全局评论管理 / 详情与增量评论采集 / 评论回复点赞）"
+        }
         "page-doctor" => "页面组件体检（DOM 选择器漂移检测，别名 ui-probe / diagnose）",
         "cli" => "CLI 自解释发现（中英文意图检索 / 全命令树 / JSON Schema / 错误码手册）",
         "stdio" => "常驻只读 NDJSON 管道（单进程连续执行多条只读命令）",

@@ -20,7 +20,9 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::features::chat::service::PlanExecutionGuard;
-use crate::reads::video::{collect_user_videos, collect_video, resolve_identity};
+use crate::reads::video::{
+    CollectVideoOptions, collect_user_videos, collect_video_with_options, resolve_identity,
+};
 
 fn value_as_string(value: Option<&Value>) -> String {
     match value {
@@ -240,9 +242,27 @@ pub async fn video(
         .get("max_pages")
         .and_then(Value::as_u64)
         .map_or(1000, |v| v as usize);
+    let incremental = params
+        .get("incremental")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let skip_cover = params
+        .get("skip_cover")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut guard = session.lock().await;
-    collect_video(
-        &mut guard, home, data_root, profile, sec_uid, aweme_id, max_pages,
+    collect_video_with_options(
+        &mut guard,
+        home,
+        data_root,
+        profile,
+        sec_uid,
+        aweme_id,
+        CollectVideoOptions {
+            max_pages,
+            incremental,
+            skip_cover,
+        },
     )
     .await
 }

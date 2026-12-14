@@ -204,7 +204,9 @@ pub async fn list_creator_works(
     params: &Value,
 ) -> Result<Value> {
     let mut session = session.lock().await;
-    session.navigate_douyin(UPLOAD_PAGE).await?;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
     list_creator_works_on_session(&mut session, params).await
 }
 async fn transcode(session: &mut ChromeSession, vid: &str) -> Result<Value> {

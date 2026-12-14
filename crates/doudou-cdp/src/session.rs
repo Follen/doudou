@@ -312,6 +312,8 @@ pub struct ChromeSession {
     capture_buffer: NetworkCaptureBuffer,
     started_at: Option<String>,
     context_generation: u64,
+    navigation_generation: u64,
+    pointer_primed_generation: Option<u64>,
     verified_session_generation: Option<u64>,
     mode_transition_count: u64,
     last_transition: Option<ModeTransition>,
@@ -345,6 +347,8 @@ impl ChromeSession {
             capture_buffer: NetworkCaptureBuffer::new(),
             started_at: None,
             context_generation: 0,
+            navigation_generation: 0,
+            pointer_primed_generation: None,
             verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
@@ -365,6 +369,8 @@ impl ChromeSession {
             capture_buffer,
             started_at: Some(utc_now()),
             context_generation: 1,
+            navigation_generation: 0,
+            pointer_primed_generation: None,
             verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
@@ -525,8 +531,53 @@ impl ChromeSession {
                 Duration::from_secs(60),
             )
             .await?;
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.pointer_primed_generation = None;
         let title = page.title().await.unwrap_or_default();
         Ok(NavigationResult { url, title })
+    }
+
+    /// Ensure the active page is already on `origin_prefix`; navigate to `fallback_url` only if not.
+    ///
+    /// Returns `Ok(true)` when a navigation occurred and `Ok(false)` when the current origin was reused.
+    pub async fn ensure_origin(&mut self, origin_prefix: &str, fallback_url: &str) -> Result<bool> {
+        let page = self.ensure_page().await?;
+        let current = page.current_url().await.unwrap_or_default();
+        if current.starts_with(origin_prefix) {
+            return Ok(false);
+        }
+        let _ = self.navigate_douyin(fallback_url).await?;
+        Ok(true)
+    }
+
+    /// Dispatch benign native CDP `mouseMoved` events once per loaded document so Douyin's `bdms`
+    /// anti-bot telemetry has non-empty pointer samples before endpoints such as
+    /// `/aweme/v1/web/comment/list/reply/` are invoked.
+    pub async fn ensure_pointer_telemetry(&mut self) -> Result<()> {
+        if self.pointer_primed_generation == Some(self.navigation_generation) {
+            return Ok(());
+        }
+        let page = self.ensure_page().await?;
+        let pause = if self.fake_backend {
+            Duration::from_millis(0)
+        } else {
+            Duration::from_millis(25)
+        };
+        for (x, y) in [(120.0, 120.0), (260.0, 210.0), (340.0, 260.0)] {
+            page.mouse_move(x, y).await?;
+            if !pause.is_zero() {
+                tokio::time::sleep(pause).await;
+            }
+        }
+        self.pointer_primed_generation = Some(self.navigation_generation);
+        Ok(())
+    }
+
+    /// Force re-dispatching pointer telemetry on the active document (used before retrying a
+    /// timed-out reply transport request).
+    pub async fn force_reprime_pointer_telemetry(&mut self) -> Result<()> {
+        self.pointer_primed_generation = None;
+        self.ensure_pointer_telemetry().await
     }
 
     /// Return the active document's accessibility tree.
@@ -1142,6 +1193,8 @@ impl ChromeSession {
 
     async fn close_browser_only(&mut self) -> Result<()> {
         self.verified_session_generation = None;
+        self.pointer_primed_generation = None;
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
         }

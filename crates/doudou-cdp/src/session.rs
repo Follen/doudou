@@ -388,6 +388,11 @@ impl ChromeSession {
         self.mode
     }
 
+    /// Return `true` when this browser context generation has already passed login verification.
+    pub fn is_session_verified(&self) -> bool {
+        self.page.is_some() && self.verified_session_generation == Some(self.context_generation)
+    }
+
     /// Return the current interactive takeover state.
     pub fn takeover(&self) -> &TakeoverState {
         &self.takeover

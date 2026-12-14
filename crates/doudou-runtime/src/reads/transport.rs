@@ -23,12 +23,23 @@ pub fn to_protocol_fetch_response(resp: &CdpFetchResponse) -> ProtoFetchResponse
 }
 
 /// Classify a raw page-context response using live login/verification status from `session`.
+///
+/// When `session` has already verified authentication on the active browser context and the
+/// response is a clean HTTP 2xx JSON object with `status_code == 0` (and no verification `KICK`),
+/// skips redundant per-request `classify_login()` CDP probes (cookies + DOM evaluations).
+/// Any non-2xx, empty, non-JSON, `KICK`, or business-error response still runs full live login
+/// and verification classification.
 pub async fn parse_result(
     session: &mut ChromeSession,
     response: &ProtoFetchResponse,
     codes: ResponseCodes,
     operation: &str,
 ) -> Result<Map<String, Value>> {
+    if session.is_session_verified()
+        && let Ok(parsed) = parse_json_response(response, codes, true, false, operation)
+    {
+        return Ok(parsed);
+    }
     let login = session.classify_login().await?;
     parse_json_response(
         response,

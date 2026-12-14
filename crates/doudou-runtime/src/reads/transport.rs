@@ -62,6 +62,7 @@ pub async fn fetch_json(
             Ok(resp) => resp,
             Err(err) => {
                 if err.code == "PROTOCOL_TRANSPORT_TIMEOUT" && attempt < attempts {
+                    let _ = session.force_reprime_pointer_telemetry().await;
                     tokio::time::sleep(retry_delay).await;
                     continue;
                 }

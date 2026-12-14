@@ -800,6 +800,153 @@ pub fn parse_creator_works_response(body: &[u8]) -> Result<Value> {
     )
 }
 
+/// Build the Creator Studio `comment_select_options` query parameter from CLI filter & crowd names.
+pub fn creator_comment_select_options(filter: &str, crowd: &str) -> Result<String> {
+    let filter_val = match filter.trim().to_ascii_lowercase().as_str() {
+        "" | "all" | "0" => "0",
+        "unreplied" | "not_replied" => "not_replied",
+        "question" => "question",
+        "disturb" => "disturb",
+        other => {
+            return Err(DoudouError::new(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported creator comment filter `{other}` (expected: all, unreplied, question, disturb)."
+                ),
+            ));
+        }
+    };
+    let crowd_val = match crowd.trim().to_ascii_lowercase().as_str() {
+        "" | "all" | "0" => "0",
+        "fans" => "fans",
+        "friend" => "friend",
+        "following" => "following",
+        "long" => "long",
+        other => {
+            return Err(DoudouError::new(
+                "INVALID_PARAMS",
+                format!(
+                    "Unsupported creator comment crowd `{other}` (expected: all, fans, friend, following, long)."
+                ),
+            ));
+        }
+    };
+    let combined = if crowd_val == filter_val || crowd_val == "0" {
+        filter_val.to_owned()
+    } else if filter_val == "0" {
+        crowd_val.to_owned()
+    } else {
+        format!("{crowd_val},{filter_val}")
+    };
+    Ok(combined)
+}
+
+/// Map a CLI sort name to Creator Studio's numeric `sort_options` value.
+pub fn creator_comment_sort_option(sort: &str) -> Result<u64> {
+    match sort.trim().to_ascii_lowercase().as_str() {
+        "" | "latest" | "0" => Ok(0),
+        "oldest" | "1" => Ok(1),
+        "hot" | "2" => Ok(2),
+        "smart" | "3" => Ok(3),
+        other => Err(DoudouError::new(
+            "INVALID_PARAMS",
+            format!(
+                "Unsupported creator comment sort `{other}` (expected: latest, oldest, hot, smart)."
+            ),
+        )),
+    }
+}
+
+/// Parsed page from Creator Studio's `comment/list/select/` or `comment/list/reply/` endpoints.
+#[derive(Debug, Clone)]
+pub struct CreatorCommentPage {
+    pub comments: Vec<Value>,
+    pub total: u64,
+    pub cursor: i64,
+    pub has_more: bool,
+}
+
+/// Parse a Creator Studio comment list or reply list JSON payload into normalized comment records.
+pub fn parse_creator_comments_response(
+    body: &[u8],
+    fallback_aweme_id: &str,
+) -> Result<CreatorCommentPage> {
+    let drifted = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator Studio comment response is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| drifted())?;
+    let status_code = root
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(drifted)?;
+    if status_code == 8 {
+        return Err(DoudouError::new(
+            "CREATOR_AUTH_UNAVAILABLE",
+            "Creator Studio session is not logged in.",
+        )
+        .with_details(json!({
+            "status_code": status_code,
+            "status_msg": root.get("status_msg").and_then(Value::as_str).unwrap_or(""),
+        })));
+    }
+    if status_code != 0 {
+        return Err(DoudouError::new(
+            "CREATOR_COMMENTS_FAILED",
+            "Creator Studio rejected the comment query.",
+        )
+        .with_details(json!({
+            "status_code": status_code,
+            "status_msg": root.get("status_msg").and_then(Value::as_str).unwrap_or(""),
+        })));
+    }
+    let raw_comments = match root.get("comments") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(_) => return Err(drifted()),
+    };
+    let mut comments = Vec::with_capacity(raw_comments.len());
+    for raw in raw_comments {
+        let mut normalized = crate::web::normalize_comment(raw, fallback_aweme_id);
+        if let Some(obj) = normalized.as_object_mut() {
+            if let Some(v) = raw.get("is_author_digged").and_then(Value::as_bool) {
+                obj.insert("is_author_digged".to_owned(), json!(v));
+            }
+            if let Some(v) = raw
+                .get("ip_label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("ip_label".to_owned(), json!(v));
+            }
+            if let Some(labels) = raw.get("label_list").and_then(Value::as_array)
+                && !labels.is_empty()
+            {
+                obj.insert("label_list".to_owned(), Value::Array(labels.clone()));
+            }
+        }
+        comments.push(normalized);
+    }
+    let total = root
+        .get("total")
+        .and_then(Value::as_u64)
+        .unwrap_or(comments.len() as u64);
+    let cursor = root.get("cursor").and_then(Value::as_i64).unwrap_or(0);
+    let has_more = match root.get("has_more") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64() == Some(1),
+        _ => false,
+    };
+    Ok(CreatorCommentPage {
+        comments,
+        total,
+        cursor,
+        has_more,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -905,5 +1052,62 @@ mod tests {
         assert!(
             matches!(parse_create_v2_response(200,&BTreeMap::new(),br#"{"status_code":0,"data":{"item_id":123}}"#).unwrap(),CreateV2Outcome::Published{aweme_id,..} if aweme_id=="123")
         );
+    }
+
+    #[test]
+    fn creator_comment_options_and_response_parser_match_contract() {
+        assert_eq!(creator_comment_select_options("all", "all").unwrap(), "0");
+        assert_eq!(
+            creator_comment_select_options("unreplied", "all").unwrap(),
+            "not_replied"
+        );
+        assert_eq!(
+            creator_comment_select_options("all", "fans").unwrap(),
+            "fans"
+        );
+        assert_eq!(
+            creator_comment_select_options("question", "fans").unwrap(),
+            "fans,question"
+        );
+        assert_eq!(
+            creator_comment_select_options("bogus", "all")
+                .unwrap_err()
+                .code,
+            "INVALID_PARAMS"
+        );
+        assert_eq!(creator_comment_sort_option("latest").unwrap(), 0);
+        assert_eq!(creator_comment_sort_option("oldest").unwrap(), 1);
+        assert_eq!(creator_comment_sort_option("hot").unwrap(), 2);
+        assert_eq!(creator_comment_sort_option("smart").unwrap(), 3);
+        assert_eq!(
+            creator_comment_sort_option("random").unwrap_err().code,
+            "INVALID_PARAMS"
+        );
+
+        let page = parse_creator_comments_response(
+            br#"{"status_code":0,"total":3,"cursor":20,"has_more":1,"comments":[{"cid":"10","aweme_id":"99","text":"hello","create_time":1700000000,"digg_count":4,"reply_comment_total":2,"is_author_digged":true,"ip_label":"Guangdong","user":{"uid":"1","nickname":"Alice"}}]}"#,
+            "99",
+        )
+        .unwrap();
+        assert_eq!(page.total, 3);
+        assert_eq!(page.cursor, 20);
+        assert!(page.has_more);
+        assert_eq!(page.comments.len(), 1);
+        assert_eq!(page.comments[0]["cid"], "10");
+        assert_eq!(page.comments[0]["is_author_digged"], true);
+        assert_eq!(page.comments[0]["ip_label"], "Guangdong");
+        assert_eq!(page.comments[0]["reported_reply_count"], 2);
+
+        let unauth = parse_creator_comments_response(
+            br#"{"status_code":8,"status_msg":"not logged in"}"#,
+            "99",
+        )
+        .unwrap_err();
+        assert_eq!(unauth.code, "CREATOR_AUTH_UNAVAILABLE");
+
+        let biz =
+            parse_creator_comments_response(br#"{"status_code":5,"status_msg":"invalid"}"#, "99")
+                .unwrap_err();
+        assert_eq!(biz.code, "CREATOR_COMMENTS_FAILED");
     }
 }

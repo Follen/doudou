@@ -127,6 +127,9 @@ impl BrokerHandler for DefaultBrokerHandler {
             "video.works.list" => {
                 video::list_creator_works(session, home, data_root, profile_name, params).await?
             }
+            "video.comments.list" => {
+                video::list_creator_comments(session, home, data_root, profile_name, params).await?
+            }
             "video.interaction.preview" => {
                 let operation = params
                     .get("operation")

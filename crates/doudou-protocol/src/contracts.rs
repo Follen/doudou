@@ -14,6 +14,12 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "creator_video_transend" => Some("/web/api/media/video/transend/"),
         "creator_aweme_create_v2" => Some("/web/api/media/aweme/create_v2/"),
         "creator_work_list" => Some("/janus/douyin/creator/pc/work_list"),
+        "creator_comment_select" => {
+            Some("/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/")
+        }
+        "creator_comment_reply" => {
+            Some("/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/reply/")
+        }
         "creator_item_info" => Some("/web/api/media/item/info/"),
         "creator_hashtag_sug" => Some("/aweme/v1/search/challengesug/"),
         "video_list" => Some("/aweme/v1/web/aweme/post/"),

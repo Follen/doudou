@@ -1435,11 +1435,54 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                 .await?;
             Ok(broker_result(&response))
         }
+        VideoCommand::Comments {
+            profile,
+            aweme_id,
+            filter,
+            crowd,
+            sort,
+            keyword,
+            include_replies,
+            count,
+            cursor,
+            max_pages,
+            max_works,
+            max_reply_pages,
+        } => {
+            let client = build_broker_client(home, data_root, profile, false)?;
+            let mut params = json!({
+                "aweme_id": aweme_id,
+                "filter": filter.as_str(),
+                "crowd": crowd.as_str(),
+                "sort": sort.as_str(),
+                "keyword": keyword,
+                "include_replies": include_replies,
+                "count": count,
+                "cursor": cursor,
+                "max_works": max_works,
+                "max_reply_pages": max_reply_pages,
+            });
+            if let Some(pages) = max_pages {
+                params["max_pages"] = json!(pages);
+            }
+            let response = client
+                .request_async(
+                    "video.comments.list",
+                    params,
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
         VideoCommand::Collect {
             profile,
             sec_uid,
             aweme_id,
             max_pages,
+            incremental,
+            skip_cover,
         } => {
             let client = build_broker_client(home, data_root, profile, false)?;
             let resp = client
@@ -1449,6 +1492,8 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                         "sec_uid": sec_uid,
                         "aweme_id": aweme_id,
                         "max_pages": max_pages,
+                        "incremental": incremental,
+                        "skip_cover": skip_cover,
                     }),
                     CommandSemantics::Read,
                     None,

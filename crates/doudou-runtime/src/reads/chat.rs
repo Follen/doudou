@@ -603,6 +603,17 @@ pub async fn refresh_session_index(
     profile: &str,
     force: bool,
 ) -> Result<Value> {
+    refresh_scoped(session, home, data_root, profile, force, false).await
+}
+
+async fn refresh_scoped(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    force: bool,
+    established_only: bool,
+) -> Result<Value> {
     let cached = read_session_index_snapshot(home, data_root, profile)?;
     let age = cached
         .as_ref()
@@ -611,7 +622,8 @@ pub async fn refresh_session_index(
 
     if !force
         && let Some(ref snap) = cached
-        && snap.get("inbox_count").is_some()
+        && (snap.get("inbox_count").is_some()
+            || (established_only && snap["scope"] == "established"))
         && let Some(a) = age
         && a <= INDEX_MAX_AGE_SECONDS
     {
@@ -689,13 +701,112 @@ pub async fn refresh_session_index(
     let mut conversations = find_conversations(&init_response);
     let established_count = conversations.len();
 
-    // Fetch stranger message requests via cmd 1001; merge only after every page succeeds so
-    // any protocol failure preserves the existing conversation index.
+    // An established refresh must not rely on the availability of the request inbox.
+    // Keep the previous request entries but do not advance their freshness.
+    let requests = if established_only {
+        let previous = read_conversation_index(home, data_root, profile)?;
+        let entries = previous
+            .as_ref()
+            .and_then(|index| index.get("conversations")?.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let established_ids: HashSet<_> = conversations
+            .iter()
+            .filter_map(|row| row["conversation_id"].as_str())
+            .collect();
+        let mut retained = filter_conversations(entries, "all", "request");
+        retained.retain(|row| {
+            row["conversation_id"]
+                .as_str()
+                .is_some_and(|id| !established_ids.contains(id))
+        });
+        retained
+    } else {
+        fetch_request_inbox(session, &init_request).await?
+    };
+
+    // If established conversations were empty, require an explicitly confirmed IM init
+    // success envelope (`status == 0` with a response body) before overwriting the index.
+    if established_count == 0 {
+        let cmd = outer_cmd.unwrap_or(203);
+        let init_resp = response_body(&init_response, cmd)?;
+        if init_resp.gateway.is_some() {
+            return Err(DoudouError::new(
+                "VERIFICATION_REQUIRED",
+                "IM initialization reached a verification gateway.",
+            ));
+        }
+        if init_resp.status != 0 || init_resp.body.is_none() {
+            return Err(DoudouError::new(
+                "IM_INITIALIZATION_FAILED",
+                "IM initialization did not return a confirmed success envelope; keeping existing conversation index.",
+            )
+            .with_details(json!({
+                "status": init_resp.status,
+                "status_text": init_resp.status_text,
+                "body_present": init_resp.body.is_some(),
+            })));
+        }
+    }
+
+    let established_len = conversations.len();
+    conversations.extend(requests);
+    let end = if established_only {
+        established_len
+    } else {
+        conversations.len()
+    };
+    enrich_conversation_identities(session, home, data_root, profile, &mut conversations[..end])
+        .await?;
+    let index = write_conversation_index(home, data_root, profile, &conversations)?;
+    let status = session.status().await;
+    let direct_count = conversations
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("direct"))
+        .count();
+    let group_count = conversations
+        .iter()
+        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("group"))
+        .count();
+    let inbox_count = conversations
+        .iter()
+        .filter(|c| c.get("inbox").and_then(Value::as_str) == Some("request"))
+        .count();
+
+    let paths = profile_paths(home, data_root, profile)?;
+    let mut snapshot = json!({
+        "schema": "doudou.session-index-snapshot.v1",
+        "profile_id": paths.profile_id,
+        "completed_at": utc_now(),
+        "conversation_count": conversations.len(),
+        "direct_count": direct_count,
+        "group_count": group_count,
+        "browser_initialization_count": status.context_generation,
+    });
+    if established_only {
+        snapshot["scope"] = json!("established");
+    } else {
+        snapshot["inbox_count"] = json!(inbox_count);
+    }
+    let files = write_session_index_snapshot(home, data_root, profile, &snapshot)?;
+
+    Ok(json!({
+        "source": "live",
+        "age_seconds": 0.0,
+        "snapshot": snapshot,
+        "index": index,
+        "files": files,
+    }))
+}
+
+async fn fetch_request_inbox(
+    session: &mut ChromeSession,
+    init_request: &[u8],
+) -> Result<Vec<Value>> {
     let mut stranger_by_id: BTreeMap<String, Value> = BTreeMap::new();
     let mut cursor: u64 = 0;
     let mut seen: HashSet<u64> = HashSet::new();
     let mut completed_stranger = false;
-
     for _ in 0..100 {
         if !seen.insert(cursor) {
             return Err(DoudouError::new(
@@ -704,7 +815,7 @@ pub async fn refresh_session_index(
             ));
         }
         let req_bytes = stranger_request(
-            &init_request,
+            init_request,
             1001,
             &stranger_conversations_request(cursor, 50, true),
             None,
@@ -783,68 +894,7 @@ pub async fn refresh_session_index(
         ));
     }
 
-    // If established conversations were empty, require an explicitly confirmed IM init
-    // success envelope (`status == 0` with a response body) before overwriting the index.
-    if established_count == 0 {
-        let cmd = outer_cmd.unwrap_or(203);
-        let init_resp = response_body(&init_response, cmd)?;
-        if init_resp.gateway.is_some() {
-            return Err(DoudouError::new(
-                "VERIFICATION_REQUIRED",
-                "IM initialization reached a verification gateway.",
-            ));
-        }
-        if init_resp.status != 0 || init_resp.body.is_none() {
-            return Err(DoudouError::new(
-                "IM_INITIALIZATION_FAILED",
-                "IM initialization did not return a confirmed success envelope; keeping existing conversation index.",
-            )
-            .with_details(json!({
-                "status": init_resp.status,
-                "status_text": init_resp.status_text,
-                "body_present": init_resp.body.is_some(),
-            })));
-        }
-    }
-
-    conversations.extend(stranger_by_id.into_values());
-
-    enrich_conversation_identities(session, home, data_root, profile, &mut conversations).await?;
-    let index = write_conversation_index(home, data_root, profile, &conversations)?;
-    let status = session.status().await;
-    let direct_count = conversations
-        .iter()
-        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("direct"))
-        .count();
-    let group_count = conversations
-        .iter()
-        .filter(|c| c.get("kind").and_then(Value::as_str) == Some("group"))
-        .count();
-    let inbox_count = conversations
-        .iter()
-        .filter(|c| c.get("inbox").and_then(Value::as_str) == Some("request"))
-        .count();
-
-    let paths = profile_paths(home, data_root, profile)?;
-    let snapshot = json!({
-        "schema": "doudou.session-index-snapshot.v1",
-        "profile_id": paths.profile_id,
-        "completed_at": utc_now(),
-        "conversation_count": conversations.len(),
-        "direct_count": direct_count,
-        "group_count": group_count,
-        "inbox_count": inbox_count,
-        "browser_initialization_count": status.context_generation,
-    });
-    let files = write_session_index_snapshot(home, data_root, profile, &snapshot)?;
-
-    Ok(json!({
-        "source": "live",
-        "age_seconds": 0.0,
-        "snapshot": snapshot,
-        "index": index,
-        "files": files,
-    }))
+    Ok(stranger_by_id.into_values().collect())
 }
 
 /// Filter a conversation index slice by `kind` (`all|direct|group`) and `inbox` (`all|established|request`).
@@ -900,7 +950,15 @@ pub async fn list_conversations(
     kind: &str,
     inbox: &str,
 ) -> Result<Value> {
-    let refreshed = refresh_session_index(session, home, data_root, profile, force).await?;
+    let refreshed = refresh_scoped(
+        session,
+        home,
+        data_root,
+        profile,
+        force,
+        inbox == "established",
+    )
+    .await?;
     let all = refreshed
         .pointer("/index/conversations")
         .and_then(Value::as_array)
@@ -980,6 +1038,36 @@ pub async fn collect_messages_for_target(
     stop_at_message_id: Option<&str>,
     start_anchor: Option<u64>,
 ) -> Result<Value> {
+    Box::pin(collect_target_inner(
+        session,
+        home,
+        data_root,
+        profile,
+        target,
+        from_time,
+        to_time,
+        max_pages,
+        download_images,
+        stop_at_message_id,
+        start_anchor,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn collect_target_inner(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    target: &str,
+    from_time: Option<&str>,
+    to_time: Option<&str>,
+    max_pages: usize,
+    download_images: bool,
+    stop_at_message_id: Option<&str>,
+    start_anchor: Option<u64>,
+) -> Result<Value> {
     let lower_ms = from_time.map(parse_rfc3339_ms).transpose()?;
     let upper_ms = to_time.map(parse_rfc3339_ms).transpose()?;
     if let (Some(lower), Some(upper)) = (lower_ms, upper_ms)
@@ -995,7 +1083,10 @@ pub async fn collect_messages_for_target(
         })));
     }
 
-    let refreshed = refresh_session_index(session, home, data_root, profile, false).await?;
+    let established = read_conversation_index(home, data_root, profile)?
+        .and_then(|idx| resolve_conversation(idx.get("conversations")?.as_array()?, target).ok())
+        .is_some_and(|item| item.get("inbox").and_then(Value::as_str) != Some("request"));
+    let refreshed = refresh_scoped(session, home, data_root, profile, false, established).await?;
     let conversations = refreshed
         .pointer("/index/conversations")
         .and_then(Value::as_array)

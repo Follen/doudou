@@ -1,15 +1,19 @@
 //! Video feature services: identity lookup, user videos, video/comment collection,
 //! and confirmed comment create / reply / like writes with read-back verification.
 
+use std::fs::File;
 use std::future::Future;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
-use doudou_cdp::{AuthPolicy, ChromeSession};
-use doudou_core::{DoudouError, IdentityCache, Result};
+use doudou_cdp::{AuthPolicy, ChromeSession, FetchRequest};
+use doudou_core::{DoudouError, IdentityCache, Result, absolutize_path, io::sha256_file};
 use doudou_protocol::{
-    build_comment_digg_form, build_comment_publish_form, build_web_api_url,
-    parse_page_write_response, response_comment, web_path,
+    CommentImageAttachment, VodUploadEndpoints, build_comment_delete_form, build_comment_digg_form,
+    build_comment_publish_form_with_image, build_video_collect_form, build_video_digg_form,
+    build_web_api_url, detect_image, parse_comment_upload_auth, parse_page_write_response,
+    response_comment, upload_image_to_imagex, web_path,
 };
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, WritePlan, complete_plan,
@@ -49,6 +53,49 @@ fn comment_text_matches(actual: &str, planned: &str) -> bool {
     let planned = planned.replace("\r\n", "\n");
     let actual = actual.replace("\r\n", "\n");
     actual == planned || actual == planned.trim_end_matches('\n')
+}
+
+fn comment_text_matches_with_image(actual: &str, planned: &str, has_image: bool) -> bool {
+    if has_image && planned.trim().is_empty() {
+        actual.trim().is_empty() || actual.trim() == "[图片]"
+    } else {
+        comment_text_matches(actual, planned)
+    }
+}
+
+fn fingerprint_comment_image(path: &Path, check_magic: bool) -> Result<Value> {
+    let missing = || {
+        DoudouError::new(
+            "IMAGE_NOT_FOUND",
+            format!(
+                "Expected a readable regular image file at {}",
+                path.display()
+            ),
+        )
+    };
+    let metadata = path.metadata().map_err(|_| missing())?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(missing());
+    }
+    let format = if check_magic {
+        let mut header = [0u8; 32];
+        let n = File::open(path)
+            .and_then(|mut f| f.read(&mut header))
+            .map_err(|_| missing())?;
+        let (ext, _) = detect_image(&header[..n])?;
+        Some(ext.to_owned())
+    } else {
+        None
+    };
+    let sha256 = sha256_file(path).map_err(|_| missing())?;
+    let mut out = json!({
+        "sha256": sha256,
+        "size_bytes": metadata.len(),
+    });
+    if let Some(ext) = format {
+        out["format"] = json!(ext);
+    }
+    Ok(out)
 }
 
 fn reply_target<'a>(cid: &'a str, reply_id: &'a str) -> (&'a str, Option<&'a str>) {
@@ -141,6 +188,17 @@ fn stored_protocol_recheck(
     plan: &WritePlan,
     result: &Value,
 ) -> Result<Value> {
+    if matches!(
+        operation,
+        "video.comment.delete" | "video.digg" | "video.favorite"
+    ) {
+        return Ok(json!({
+            "passed": true,
+            "authoritative": true,
+            "source": "protocol_write_response",
+            "operation": operation,
+        }));
+    }
     let aweme_id = value_as_string(plan.payload.get("aweme_id"));
     let comments = read_video_comments(home, data_root, profile, &aweme_id)?;
     let mut verification = verify_interaction_readback(operation, &plan.payload, result, &comments);
@@ -267,7 +325,7 @@ pub async fn video(
     .await
 }
 
-/// Create a confirmation-required write plan for a video comment create, reply, or like.
+/// Create a confirmation-required write plan for a video comment create, reply, like, delete, digg, or favorite.
 pub fn preview_interaction(
     home: &Path,
     data_root: &Path,
@@ -285,29 +343,77 @@ pub fn preview_interaction(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let (Some(aweme_id), Some(sec_uid)) = (aweme_id, sec_uid) else {
+    let requires_sec_uid = matches!(
+        operation,
+        "video.comment.create" | "video.comment.reply" | "video.comment.like"
+    );
+    let Some(aweme_id) = aweme_id else {
+        return Err(DoudouError::new(
+            "VIDEO_TARGET_REQUIRED",
+            "A target aweme_id is required.",
+        ));
+    };
+    if requires_sec_uid && sec_uid.is_none() {
         return Err(DoudouError::new(
             "VIDEO_TARGET_REQUIRED",
             "A resolved sec_uid and aweme_id are required.",
         ));
-    };
-
-    if matches!(operation, "video.comment.create" | "video.comment.reply")
-        && payload
-            .get("text")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-    {
-        return Err(DoudouError::new(
-            "COMMENT_TEXT_REQUIRED",
-            "A non-empty confirmed comment body is required.",
-        ));
     }
+
+    let raw_image = payload
+        .get("image_path")
+        .or_else(|| payload.get("image"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let mut final_payload = payload.clone();
     if let Some(obj) = final_payload.as_object_mut() {
         obj.insert("aweme_id".to_owned(), json!(aweme_id));
-        obj.insert("sec_uid".to_owned(), json!(sec_uid));
+        if let Some(sec_uid) = sec_uid {
+            obj.insert("sec_uid".to_owned(), json!(sec_uid));
+        }
+    }
+
+    if matches!(operation, "video.comment.create" | "video.comment.reply") {
+        let has_text = payload
+            .get("text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if let Some(img_str) = raw_image {
+            let abs = absolutize_path(&doudou_core::expand_tilde(Path::new(img_str)));
+            let fp = fingerprint_comment_image(&abs, true)?;
+            if let Some(obj) = final_payload.as_object_mut() {
+                obj.insert("image_path".to_owned(), json!(abs.display().to_string()));
+                obj.insert("image_fingerprint".to_owned(), fp);
+            }
+        } else if !has_text {
+            return Err(DoudouError::new(
+                "COMMENT_TEXT_REQUIRED",
+                "A non-empty comment text or --image path is required.",
+            ));
+        }
+    }
+
+    if operation == "video.comment.delete" {
+        let comment_id = value_as_string(
+            payload
+                .pointer("/comment/cid")
+                .or_else(|| payload.get("comment_id")),
+        )
+        .trim()
+        .to_owned();
+        if comment_id.is_empty() {
+            return Err(DoudouError::new(
+                "COMMENT_TARGET_NOT_FOUND",
+                "A non-empty --comment-id is required to delete a comment.",
+            ));
+        }
+        if let Some(obj) = final_payload.as_object_mut() {
+            obj.insert("comment".to_owned(), json!({ "cid": comment_id }));
+            let block = obj.get("block").and_then(Value::as_bool).unwrap_or(false);
+            obj.insert("block".to_owned(), json!(block));
+        }
     }
     if matches!(operation, "video.comment.reply" | "video.comment.like") {
         let comment_id = value_as_string(payload.pointer("/comment/cid"))
@@ -567,7 +673,135 @@ where
     outcome
 }
 
-async fn submit_interaction(session: &mut ChromeSession, plan: &WritePlan) -> Result<Value> {
+/// Plan deleting a video comment (`video.comment.delete`).
+pub fn plan_comment_delete(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    payload: &Value,
+) -> Result<Value> {
+    preview_interaction(home, data_root, profile, "video.comment.delete", payload)
+}
+
+/// Plan liking or unliking a video (`video.digg`).
+pub fn plan_video_digg(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    payload: &Value,
+) -> Result<Value> {
+    preview_interaction(home, data_root, profile, "video.digg", payload)
+}
+
+/// Plan collecting or unfavoriting a video (`video.favorite`).
+pub fn plan_video_favorite(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    payload: &Value,
+) -> Result<Value> {
+    preview_interaction(home, data_root, profile, "video.favorite", payload)
+}
+
+async fn upload_comment_image(
+    session: &mut ChromeSession,
+    image_path: &Path,
+    detected_format: &str,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<CommentImageAttachment> {
+    let auth_path = web_path("comment_upload_auth").unwrap_or("/aweme/v1/web/comment/upload/auth/");
+    let auth_url = build_web_api_url(auth_path, &[("content_type", "0")]);
+    let auth_resp = session
+        .page_fetch(&FetchRequest::get_text(&auth_url))
+        .await?;
+    let auth_json: Value = auth_resp
+        .body_text
+        .as_deref()
+        .filter(|_| auth_resp.ok)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| {
+            DoudouError::new(
+                "UPLOAD_FAILED",
+                "Failed to fetch comment image upload credentials.",
+            )
+        })?;
+    let auth = parse_comment_upload_auth(&auth_json)?;
+
+    // Best-effort lookup of signed-in user ID for ImageX X-Storage-U header.
+    let uid = {
+        let user_url = build_web_api_url(
+            web_path("user_info").unwrap_or("/aweme/v1/web/im/user/info/"),
+            &[],
+        );
+        session
+            .page_fetch(&FetchRequest::get_text(&user_url))
+            .await
+            .ok()
+            .and_then(|r| r.body_text)
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| {
+                ["/uid", "/user/uid", "/data/uid", "/data/user/uid"]
+                    .iter()
+                    .find_map(|p| v.pointer(p).and_then(doudou_protocol::creator_id))
+            })
+            .unwrap_or_default()
+    };
+
+    let endpoints = if let Some(custom) = endpoints_override {
+        VodUploadEndpoints {
+            vod_base: custom.vod_base.clone(),
+            imagex_base: custom.imagex_base.clone(),
+            region: custom.region.clone(),
+            app_id: "6383".into(),
+            space_name: custom.space_name.clone(),
+            image_service_id: auth.service_id.clone(),
+            tos_scheme_override: custom.tos_scheme_override.clone(),
+        }
+    } else {
+        let imagex_base = if auth.upload_domain.starts_with("http://")
+            || auth.upload_domain.starts_with("https://")
+        {
+            auth.upload_domain.clone()
+        } else {
+            format!("https://{}", auth.upload_domain)
+        };
+        VodUploadEndpoints {
+            imagex_base,
+            app_id: "6383".into(),
+            image_service_id: auth.service_id.clone(),
+            ..Default::default()
+        }
+    };
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
+    let committed =
+        upload_image_to_imagex(&client, &endpoints, &auth.sts, &uid, image_path).await?;
+    let format = committed
+        .format
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if detected_format == "jpg" {
+                "jpeg".to_owned()
+            } else {
+                detected_format.to_owned()
+            }
+        });
+    Ok(CommentImageAttachment {
+        uri: committed.uri,
+        width: committed.width.unwrap_or(0),
+        height: committed.height.unwrap_or(0),
+        format,
+    })
+}
+
+async fn submit_interaction(
+    session: &mut ChromeSession,
+    plan: &WritePlan,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<Value> {
     let payload = &plan.payload;
     let operation = plan.operation.as_str();
     let aweme_id = payload["aweme_id"]
@@ -575,65 +809,118 @@ async fn submit_interaction(session: &mut ChromeSession, plan: &WritePlan) -> Re
         .filter(|id| !id.trim().is_empty())
         .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing aweme_id in plan."))?;
     let cid = value_as_string(payload.pointer("/comment/cid"));
-    if matches!(operation, "video.comment.reply" | "video.comment.like") && cid.trim().is_empty() {
+    if matches!(
+        operation,
+        "video.comment.reply" | "video.comment.like" | "video.comment.delete"
+    ) && cid.trim().is_empty()
+    {
         return Err(DoudouError::new(
             "INVALID_PLAN",
             "Missing comment.cid in plan.",
         ));
     }
     let text = payload["text"].as_str().unwrap_or("");
-    let (path, form, target) = match operation {
-        "video.comment.create" | "video.comment.reply" => {
-            if text.trim().is_empty() {
-                return Err(DoudouError::new(
-                    "INVALID_PLAN",
-                    "Missing comment text in plan.",
-                ));
-            }
-            let reply_id = value_as_string(payload.pointer("/comment/reply_id"));
-            let mut target = json!({"aweme_id": aweme_id, "text": text});
-            let (root, parent) = if operation == "video.comment.reply" {
-                let (root, parent) = reply_target(&cid, &reply_id);
-                target["comment_id"] = json!(root);
-                if let Some(parent) = parent {
-                    target["reply_to_reply_id"] = json!(parent);
-                }
-                (Some(root), parent)
-            } else {
-                (None, None)
-            };
-            (
-                web_path("comment_publish").unwrap_or("/aweme/v1/web/comment/publish/"),
-                build_comment_publish_form(aweme_id, text, root, parent),
-                target,
-            )
-        }
-        "video.comment.like" => {
-            if payload
-                .pointer("/comment/user_digged")
-                .and_then(Value::as_bool)
-                .or_else(|| payload["already_liked"].as_bool())
-                == Some(true)
-            {
-                return Ok(json!({
-                    "status": "already_liked", "plan_id": plan.plan_id, "dom_operations": 0,
-                    "protocol_direct": true,
-                    "verification": {"passed": true, "already_liked": true, "source": "confirmed_plan"}
-                }));
-            }
-            (
-                web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg/"),
-                build_comment_digg_form(aweme_id, &cid, true),
-                json!({"aweme_id": aweme_id, "comment_id": cid, "digg_type": "1"}),
-            )
-        }
-        _ => {
+    let image_path = payload["image_path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let image_format_hint = payload
+        .pointer("/image_fingerprint/format")
+        .and_then(Value::as_str)
+        .unwrap_or("png")
+        .to_owned();
+
+    // Verify image fingerprint before starting any network write.
+    if let Some(path) = image_path.as_deref() {
+        let current_fp = fingerprint_comment_image(path, false)?;
+        let expected_sha = payload.pointer("/image_fingerprint/sha256");
+        let expected_size = payload.pointer("/image_fingerprint/size_bytes");
+        if expected_sha != Some(&current_fp["sha256"])
+            || expected_size != Some(&current_fp["size_bytes"])
+        {
             return Err(DoudouError::new(
-                "INVALID_PLAN",
-                "Unsupported video interaction.",
+                "PLAN_DRIFTED",
+                "Comment image changed after preview. Create a new plan.",
             ));
         }
-    };
+    }
+
+    // Handle Creator Studio comment delete+block separately (lives on creator.douyin.com).
+    if operation == "video.comment.delete" && payload["block"].as_bool() == Some(true) {
+        let path = web_path("creator_comment_multi_delete")
+            .unwrap_or("/aweme/janus/creator/comment/aweme/v1/web/comment/multi_delete/");
+        session
+            .ensure_origin(
+                "https://creator.douyin.com/",
+                "https://creator.douyin.com/creator-micro/interactive/comment",
+            )
+            .await?;
+        let base_url = format!("https://creator.douyin.com{path}");
+        let csrf = session.fetch_csrf_token(&base_url).await?;
+        let post_url = format!("{base_url}?aid=2906&channel_id=618&device_platform=webapp");
+        let body = json!({ "cids": cid, "need_block": true }).to_string();
+        let response = session
+            .post_json_with_csrf(&post_url, &body, &csrf)
+            .await
+            .map_err(DoudouError::mark_write_started)?;
+        let parsed = parse_page_write_response(
+            response.body_text.as_deref().unwrap_or("").as_bytes(),
+            response.status,
+            operation,
+        )
+        .map_err(DoudouError::mark_write_started)?;
+        if parsed
+            .get("status_code")
+            .or_else(|| parsed.get("statusCode"))
+            .and_then(Value::as_i64)
+            != Some(0)
+        {
+            return Err(DoudouError::new(
+                "WRITE_RESULT_UNKNOWN",
+                "The delete+block response did not confirm business status zero.",
+            )
+            .mark_write_started());
+        }
+        return Ok(json!({
+            "status": "deleted",
+            "blocked": true,
+            "plan_id": plan.plan_id,
+            "target": { "aweme_id": aweme_id, "comment_id": cid, "block": true },
+            "dom_operations": 0,
+            "protocol_direct": true,
+            "verification": {
+                "passed": true,
+                "network_business_status": 0,
+                "authoritative": true,
+                "source": "protocol_write_response"
+            }
+        }));
+    }
+
+    if operation == "video.comment.like"
+        && payload
+            .pointer("/comment/user_digged")
+            .and_then(Value::as_bool)
+            .or_else(|| payload["already_liked"].as_bool())
+            == Some(true)
+    {
+        return Ok(json!({
+            "status": "already_liked", "plan_id": plan.plan_id, "dom_operations": 0,
+            "protocol_direct": true,
+            "verification": {"passed": true, "already_liked": true, "source": "confirmed_plan"}
+        }));
+    }
+
+    if matches!(operation, "video.comment.create" | "video.comment.reply")
+        && text.trim().is_empty()
+        && image_path.is_none()
+    {
+        return Err(DoudouError::new(
+            "INVALID_PLAN",
+            "Missing comment text or image_path in plan.",
+        ));
+    }
 
     session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let video_url = format!("https://www.douyin.com/video/{aweme_id}");
@@ -650,6 +937,76 @@ async fn submit_interaction(session: &mut ChromeSession, plan: &WritePlan) -> Re
             "Navigation did not reach the confirmed video.",
         ));
     }
+
+    let uploaded_image = if let Some(path) = image_path.as_deref() {
+        Some(upload_comment_image(session, path, &image_format_hint, endpoints_override).await?)
+    } else {
+        None
+    };
+
+    let (path, form, target) = match operation {
+        "video.comment.create" | "video.comment.reply" => {
+            let reply_id = value_as_string(payload.pointer("/comment/reply_id"));
+            let mut target = json!({"aweme_id": aweme_id, "text": text});
+            if let Some(img) = &uploaded_image {
+                target["image_uri"] = json!(img.uri);
+            }
+            let (root, parent) = if operation == "video.comment.reply" {
+                let (root, parent) = reply_target(&cid, &reply_id);
+                target["comment_id"] = json!(root);
+                if let Some(parent) = parent {
+                    target["reply_to_reply_id"] = json!(parent);
+                }
+                (Some(root), parent)
+            } else {
+                (None, None)
+            };
+            (
+                web_path("comment_publish").unwrap_or("/aweme/v1/web/comment/publish/"),
+                build_comment_publish_form_with_image(
+                    aweme_id,
+                    text,
+                    root,
+                    parent,
+                    uploaded_image.as_ref(),
+                ),
+                target,
+            )
+        }
+        "video.comment.like" => (
+            web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg/"),
+            build_comment_digg_form(aweme_id, &cid, true),
+            json!({"aweme_id": aweme_id, "comment_id": cid, "digg_type": "1"}),
+        ),
+        "video.comment.delete" => (
+            web_path("comment_delete").unwrap_or("/aweme/v1/web/comment/delete/"),
+            build_comment_delete_form(&cid),
+            json!({"aweme_id": aweme_id, "comment_id": cid, "block": false}),
+        ),
+        "video.digg" => {
+            let like = payload["like"].as_bool().unwrap_or(true);
+            (
+                web_path("video_digg").unwrap_or("/aweme/v1/web/commit/item/digg/"),
+                build_video_digg_form(aweme_id, like),
+                json!({"aweme_id": aweme_id, "like": like}),
+            )
+        }
+        "video.favorite" => {
+            let collect = payload["collect"].as_bool().unwrap_or(true);
+            (
+                web_path("video_collect").unwrap_or("/aweme/v1/web/aweme/collect/"),
+                build_video_collect_form(aweme_id, collect),
+                json!({"aweme_id": aweme_id, "collect": collect}),
+            )
+        }
+        _ => {
+            return Err(DoudouError::new(
+                "INVALID_PLAN",
+                "Unsupported video interaction.",
+            ));
+        }
+    };
+
     let url = build_web_api_url(path, &[]);
     let csrf = session
         .fetch_csrf_token(&format!("https://www.douyin.com{path}"))
@@ -682,30 +1039,60 @@ async fn submit_interaction(session: &mut ChromeSession, plan: &WritePlan) -> Re
         "plan_id": plan.plan_id, "target": target, "dom_operations": 0, "protocol_direct": true,
         "verification": {"passed": true, "network_business_status": 0}
     });
-    if operation == "video.comment.like" {
-        result["status"] = json!("liked");
-        result["verification"]["authoritative"] = json!(true);
-        result["verification"]["source"] = json!("protocol_write_response");
-    } else {
-        let comment = response_comment(&parsed);
-        let cid = value_as_string(comment.and_then(|c| c.get("cid")));
-        let actual_text = comment
-            .and_then(|c| c.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if cid.trim().is_empty() || !comment_text_matches(actual_text, text) {
-            return Err(DoudouError::new(
-                "WRITE_RESULT_UNKNOWN",
-                "The write response did not contain the confirmed comment.",
-            )
-            .mark_write_started());
+    match operation {
+        "video.comment.like" => {
+            result["status"] = json!("liked");
+            result["verification"]["authoritative"] = json!(true);
+            result["verification"]["source"] = json!("protocol_write_response");
         }
-        result["created_comment"] = json!({"cid": cid, "text": actual_text});
-        result["status"] = json!(if operation == "video.comment.create" {
-            "created"
-        } else {
-            "replied"
-        });
+        "video.comment.delete" => {
+            result["status"] = json!("deleted");
+            result["blocked"] = json!(false);
+            result["verification"]["authoritative"] = json!(true);
+            result["verification"]["source"] = json!("protocol_write_response");
+        }
+        "video.digg" => {
+            let like = payload["like"].as_bool().unwrap_or(true);
+            result["status"] = json!(if like { "digged" } else { "undigged" });
+            result["verification"]["authoritative"] = json!(true);
+            result["verification"]["source"] = json!("protocol_write_response");
+        }
+        "video.favorite" => {
+            let collect = payload["collect"].as_bool().unwrap_or(true);
+            result["status"] = json!(if collect { "favorited" } else { "unfavorited" });
+            result["verification"]["authoritative"] = json!(true);
+            result["verification"]["source"] = json!("protocol_write_response");
+        }
+        _ => {
+            let comment = response_comment(&parsed);
+            let cid = value_as_string(comment.and_then(|c| c.get("cid")));
+            let actual_text = comment
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if cid.trim().is_empty()
+                || !comment_text_matches_with_image(actual_text, text, uploaded_image.is_some())
+            {
+                return Err(DoudouError::new(
+                    "WRITE_RESULT_UNKNOWN",
+                    "The write response did not contain the confirmed comment.",
+                )
+                .mark_write_started());
+            }
+            let mut created = json!({"cid": cid, "text": actual_text});
+            if let Some(img) = &uploaded_image {
+                created["image_uri"] = json!(img.uri);
+                created["image_width"] = json!(img.width);
+                created["image_height"] = json!(img.height);
+                created["image_format"] = json!(img.format);
+            }
+            result["created_comment"] = created;
+            result["status"] = json!(if operation == "video.comment.create" {
+                "created"
+            } else {
+                "replied"
+            });
+        }
     }
     Ok(result)
 }
@@ -719,6 +1106,20 @@ pub async fn execute_interaction(
     operation: &str,
     params: &Value,
 ) -> Result<Value> {
+    execute_interaction_with_endpoints(session, home, data_root, profile, operation, params, None)
+        .await
+}
+
+/// Execute a confirmed video interaction write plan with optional custom `ImageX` upload endpoints.
+pub async fn execute_interaction_with_endpoints(
+    session: &Arc<AsyncMutex<ChromeSession>>,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    operation: &str,
+    params: &Value,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<Value> {
     let plan_id = params
         .get("plan_id")
         .and_then(Value::as_str)
@@ -731,7 +1132,7 @@ pub async fn execute_interaction(
         plan_id,
         |plan| async move {
             let mut session = session.lock().await;
-            submit_interaction(&mut session, &plan).await
+            submit_interaction(&mut session, &plan, endpoints_override).await
         },
         |plan, result| async move {
             stored_protocol_recheck(home, data_root, profile, operation, &plan, &result)
@@ -1110,5 +1511,303 @@ mod tests {
             verify_interaction_readback("video.comment.reply", &payload, &result, &wrong_parent);
         assert_eq!(bad["passed"], false);
         assert_eq!(bad["reply_to_reply_match"], false);
+    }
+
+    #[tokio::test]
+    async fn comment_with_image_uploads_via_imagex_and_detects_plan_drift() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("home");
+        let root = dir.path().join("data");
+        create_profile(&home, &root, "work", None).unwrap();
+        let img_path = dir.path().join("talent.png");
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nfake-png-content").unwrap();
+
+        // 1. Pure-image comment preview succeeds without text and fingerprints the image
+        let planned = plan_comment(
+            &home,
+            &root,
+            "work",
+            &json!({
+                "sec_uid": "MS4w_test",
+                "aweme_id": "7721101384430439689",
+                "text": "",
+                "image_path": img_path.display().to_string(),
+            }),
+        )
+        .unwrap();
+        let plan_id = planned["plan"]["plan_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            planned["plan"]["payload"]["image_fingerprint"]["format"],
+            "png"
+        );
+
+        // Mock ImageX server (ApplyImageUpload -> TOS upload -> CommitImageUpload)
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let base = format!("http://{host}");
+        let server = tokio::spawn(async move {
+            for step in [
+                "ApplyImageUpload",
+                "/upload/v1/comment-img",
+                "CommitImageUpload",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                assert!(headers.lines().next().unwrap().contains(step), "{headers}");
+                let lower = headers.to_ascii_lowercase();
+                let len: usize = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                let reply = match step {
+                    "ApplyImageUpload" => json!({
+                        "Result": {
+                            "UploadAddress": {
+                                "UploadHosts": [host],
+                                "SessionKey": "img-session",
+                                "StoreInfos": [{ "StoreUri": "comment-img", "Auth": "img-auth" }]
+                            }
+                        }
+                    }),
+                    "CommitImageUpload" => json!({
+                        "Result": {
+                            "Results": [{ "Uri": "tos-cn-i-comment/abc123", "Width": 640, "Height": 480, "Format": "png" }]
+                        }
+                    }),
+                    _ => json!({ "code": 2000 }),
+                }
+                .to_string();
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let paths = profile_paths(&home, &root, "work").unwrap();
+        let fake = FakeBrowserSession::authenticated(paths);
+        let page = Arc::clone(fake.fake_page());
+        page.set_url("https://www.douyin.com/video/7721101384430439689");
+        page.push_fetch_result(
+            "comment/upload/auth",
+            Ok(response(
+                &json!({
+                    "status_code": 0,
+                    "access_key": "ak",
+                    "secret_key": "sk",
+                    "session_token": "st",
+                    "service_id": "p14lwwcsbr",
+                    "upload_domain": "imagex.bytedanceapi.com"
+                })
+                .to_string(),
+            )),
+        );
+        page.push_fetch_result(
+            "im/user/info",
+            Ok(response(&json!({"uid": "77"}).to_string())),
+        );
+        let mut head = response("");
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,csrf-img".into());
+        page.push_fetch_result("comment/publish", Ok(head));
+        page.push_fetch_result(
+            "comment/publish",
+            Ok(response(
+                &json!({
+                    "status_code": 0,
+                    "comment": { "cid": "9001", "text": "[图片]" }
+                })
+                .to_string(),
+            )),
+        );
+        let session = Arc::new(AsyncMutex::new(fake.into_chrome_session()));
+        let endpoints = VodUploadEndpoints {
+            vod_base: base.clone(),
+            imagex_base: base,
+            tos_scheme_override: Some("http".into()),
+            ..Default::default()
+        };
+        let res = execute_interaction_with_endpoints(
+            &session,
+            &home,
+            &root,
+            "work",
+            "video.comment.create",
+            &json!({ "plan_id": plan_id }),
+            Some(&endpoints),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(res["status"], "created");
+        assert_eq!(res["created_comment"]["cid"], "9001");
+        assert_eq!(
+            res["created_comment"]["image_uri"],
+            "tos-cn-i-comment/abc123"
+        );
+        assert_eq!(res["created_comment"]["image_width"], 640);
+        assert_eq!(res["created_comment"]["image_height"], 480);
+        assert_eq!(res["created_comment"]["image_format"], "png");
+
+        let post = page
+            .fetches()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .unwrap();
+        let post_bytes = STANDARD
+            .decode(post.body_base64.as_deref().unwrap())
+            .unwrap();
+        let fields = doudou_protocol::request_fields(&post.url, &post_bytes);
+        assert_eq!(fields["image_uri_list"], "tos-cn-i-comment/abc123");
+        assert_eq!(fields["image_widths"], "640");
+        assert_eq!(fields["image_heights"], "480");
+        assert_eq!(fields["image_formats"], "png");
+
+        // 2. Modified image after preview fails closed with PLAN_DRIFTED before any network call
+        let drifted_plan = plan_comment(
+            &home,
+            &root,
+            "work",
+            &json!({
+                "sec_uid": "MS4w_test",
+                "aweme_id": "7721101384430439689",
+                "text": "hi",
+                "image_path": img_path.display().to_string(),
+            }),
+        )
+        .unwrap();
+        std::fs::write(&img_path, b"\x89PNG\r\n\x1a\nmutated-bytes").unwrap();
+        let err = execute_interaction(
+            &session,
+            &home,
+            &root,
+            "work",
+            "video.comment.create",
+            &json!({ "plan_id": drifted_plan["plan"]["plan_id"] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "PLAN_DRIFTED");
+        assert!(!err.is_write_started());
+    }
+
+    #[tokio::test]
+    async fn comment_delete_video_digg_and_favorite_send_verified_forms() {
+        // 1. Main-site comment delete
+        let del = Interaction::new(
+            "video.comment.delete",
+            json!({ "aweme_id": "55", "comment": { "cid": "c99" }, "block": false }),
+        );
+        del.page.set_url("https://www.douyin.com/video/55");
+        del.csrf();
+        del.page
+            .push_fetch_result("/comment/", Ok(response(r#"{"status_code":0}"#)));
+        let res = del.execute().await.unwrap();
+        assert_eq!(res["status"], "deleted");
+        assert_eq!(res["blocked"], false);
+        let post = del
+            .page
+            .fetches()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .unwrap();
+        let fields = doudou_protocol::request_fields(
+            &post.url,
+            &STANDARD.decode(post.body_base64.unwrap()).unwrap(),
+        );
+        assert_eq!(fields["cid"], "c99");
+        assert_eq!(fields["channel_id"], "0");
+
+        // 2. Creator Studio comment delete + block
+        let del_block = Interaction::new(
+            "video.comment.delete",
+            json!({ "aweme_id": "55", "comment": { "cid": "c99" }, "block": true }),
+        );
+        del_block
+            .page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        let mut head = response("");
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,creator-csrf".into());
+        del_block.page.push_fetch_result("multi_delete", Ok(head));
+        del_block
+            .page
+            .push_fetch_result("multi_delete", Ok(response(r#"{"status_code":0}"#)));
+        let res = del_block.execute().await.unwrap();
+        assert_eq!(res["status"], "deleted");
+        assert_eq!(res["blocked"], true);
+
+        // 3. Video digg (unlike)
+        let digg = Interaction::new("video.digg", json!({ "aweme_id": "55", "like": false }));
+        digg.page.set_url("https://www.douyin.com/video/55");
+        let mut head = response("");
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,digg-csrf".into());
+        digg.page.push_fetch_result("item/digg", Ok(head));
+        digg.page.push_fetch_result(
+            "item/digg",
+            Ok(response(r#"{"status_code":0,"is_digg":0}"#)),
+        );
+        let res = digg.execute().await.unwrap();
+        assert_eq!(res["status"], "undigged");
+        let post = digg
+            .page
+            .fetches()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .unwrap();
+        let fields = doudou_protocol::request_fields(
+            &post.url,
+            &STANDARD.decode(post.body_base64.unwrap()).unwrap(),
+        );
+        assert_eq!(fields["aweme_id"], "55");
+        assert_eq!(fields["type"], "0");
+
+        // 4. Video favorite (collect)
+        let fav = Interaction::new(
+            "video.favorite",
+            json!({ "aweme_id": "55", "collect": true }),
+        );
+        fav.page.set_url("https://www.douyin.com/video/55");
+        let mut head = response("");
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,fav-csrf".into());
+        fav.page.push_fetch_result("aweme/collect", Ok(head));
+        fav.page
+            .push_fetch_result("aweme/collect", Ok(response(r#"{"status_code":0}"#)));
+        let res = fav.execute().await.unwrap();
+        assert_eq!(res["status"], "favorited");
+        let post = fav
+            .page
+            .fetches()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .unwrap();
+        let fields = doudou_protocol::request_fields(
+            &post.url,
+            &STANDARD.decode(post.body_base64.unwrap()).unwrap(),
+        );
+        assert_eq!(fields["aweme_id"], "55");
+        assert_eq!(fields["action"], "1");
     }
 }

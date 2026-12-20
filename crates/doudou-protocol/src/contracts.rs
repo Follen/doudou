@@ -13,20 +13,31 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "creator_video_enable" => Some("/web/api/media/video/enable/"),
         "creator_video_transend" => Some("/web/api/media/video/transend/"),
         "creator_aweme_create_v2" => Some("/web/api/media/aweme/create_v2/"),
+        "creator_aweme_delete" => Some("/web/api/media/aweme/delete/"),
         "creator_work_list" => Some("/janus/douyin/creator/pc/work_list"),
+        "creator_mix_list" => Some("/web/api/mix/list/"),
+        "creator_game_search" => Some("/webcast/gamecp/mount_page/search"),
+        "creator_game_list" => Some("/webcast/gamecp/mount_page/game_list"),
+        "creator_poi_search" => Some("/aweme/v1/poi/search/"),
         "creator_comment_select" => {
             Some("/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/select/")
         }
         "creator_comment_reply" => {
             Some("/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/reply/")
         }
+        "creator_comment_multi_delete" => {
+            Some("/aweme/janus/creator/comment/aweme/v1/web/comment/multi_delete/")
+        }
         "creator_item_info" => Some("/web/api/media/item/info/"),
         "creator_hashtag_sug" => Some("/aweme/v1/search/challengesug/"),
         "video_list" => Some("/aweme/v1/web/aweme/post/"),
         "video_detail" => Some("/aweme/v1/web/aweme/detail/"),
+        "video_digg" => Some("/aweme/v1/web/commit/item/digg/"),
+        "video_collect" => Some("/aweme/v1/web/aweme/collect/"),
         "comment_root" => Some("/aweme/v1/web/comment/list/"),
         "comment_reply" => Some("/aweme/v1/web/comment/list/reply/"),
         "comment_publish" => Some("/aweme/v1/web/comment/publish/"),
+        "comment_upload_auth" => Some("/aweme/v1/web/comment/upload/auth/"),
         "comment_digg" => Some("/aweme/v1/web/comment/digg/"),
         "comment_delete" => Some("/aweme/v1/web/comment/delete/"),
         "user_info" => Some("/aweme/v1/web/im/user/info/"),

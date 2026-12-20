@@ -28,6 +28,15 @@ pub fn parse_secsdk_csrf_token(header_value: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Uploaded image metadata attached to a Douyin web comment publish form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommentImageAttachment {
+    pub uri: String,
+    pub width: u64,
+    pub height: u64,
+    pub format: String,
+}
+
 /// Build a top-level comment or a reply to a root or nested comment.
 pub fn build_comment_publish_form(
     aweme_id: &str,
@@ -35,26 +44,69 @@ pub fn build_comment_publish_form(
     reply_id: Option<&str>,
     reply_to_reply_id: Option<&str>,
 ) -> Vec<(String, String)> {
+    build_comment_publish_form_with_image(aweme_id, text, reply_id, reply_to_reply_id, None)
+}
+
+/// Build a top-level comment or reply form with an optional uploaded comment image.
+pub fn build_comment_publish_form_with_image(
+    aweme_id: &str,
+    text: &str,
+    reply_id: Option<&str>,
+    reply_to_reply_id: Option<&str>,
+    image: Option<&CommentImageAttachment>,
+) -> Vec<(String, String)> {
     let mut fields = vec![
-        ("aweme_id", aweme_id),
-        ("text", text),
-        ("comment_send_celltime", "2340"),
-        ("comment_video_celltime", "5120"),
-        ("one_level_comment_rank", "-1"),
-        ("paste_edit_method", "non_paste"),
+        ("aweme_id".to_owned(), aweme_id.to_owned()),
+        ("text".to_owned(), text.to_owned()),
+        ("comment_send_celltime".to_owned(), "2340".to_owned()),
+        ("comment_video_celltime".to_owned(), "5120".to_owned()),
+        ("one_level_comment_rank".to_owned(), "-1".to_owned()),
+        ("paste_edit_method".to_owned(), "non_paste".to_owned()),
     ];
     for (key, id) in [
         ("reply_id", reply_id),
         ("reply_to_reply_id", reply_to_reply_id),
     ] {
         if let Some(id) = id.filter(|s| !s.is_empty()) {
-            fields.push((key, id));
+            fields.push((key.to_owned(), id.to_owned()));
         }
     }
+    if let Some(img) = image {
+        fields.push(("image_uri_list".to_owned(), img.uri.clone()));
+        fields.push(("image_widths".to_owned(), img.width.to_string()));
+        fields.push(("image_heights".to_owned(), img.height.to_string()));
+        fields.push(("image_formats".to_owned(), img.format.clone()));
+    }
     fields
-        .into_iter()
+}
+
+/// Build a main-site comment delete form (`POST /aweme/v1/web/comment/delete/`).
+pub fn build_comment_delete_form(cid: &str) -> Vec<(String, String)> {
+    [("cid", cid), ("channel_id", "0"), ("app_name", "aweme")]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .collect()
+        .into()
+}
+
+/// Build a video digg (like/unlike) form (`POST /aweme/v1/web/commit/item/digg/`).
+pub fn build_video_digg_form(aweme_id: &str, like: bool) -> Vec<(String, String)> {
+    [
+        ("aweme_id", aweme_id),
+        ("type", if like { "1" } else { "0" }),
+        ("item_type", "0"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into()
+}
+
+/// Build a video collect (favorite/unfavorite) form (`POST /aweme/v1/web/aweme/collect/`).
+pub fn build_video_collect_form(aweme_id: &str, collect: bool) -> Vec<(String, String)> {
+    [
+        ("aweme_id", aweme_id),
+        ("action", if collect { "1" } else { "0" }),
+        ("aweme_type", "0"),
+    ]
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .into()
 }
 
 /// Build a like or unlike form for one comment.

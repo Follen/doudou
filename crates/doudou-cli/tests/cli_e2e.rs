@@ -1096,3 +1096,108 @@ fn bit_style_root_help_cjk_search_tree_errors_and_grouped_help_work() {
         "`doudou --home --data-root` must fail parsing with exit code 2, not print root help"
     );
 }
+
+#[test]
+fn new_video_and_comment_capabilities_are_discoverable_and_preview_safely() {
+    // 1. CJK intent search discovers new commands & capabilities
+    for (query, expected) in [
+        ("评论发图", "video comment"),
+        ("游戏标签", "video games"),
+        ("合集列表", "video mixes"),
+        ("删除评论", "video comment-delete"),
+        ("收藏视频", "video favorite"),
+        ("删除作品", "video delete"),
+    ] {
+        let res = run_doudou(&["cli", "search", query, "--json"]);
+        assert!(res.status.success(), "search `{query}` failed");
+        let doc: Value = serde_json::from_slice(&res.stdout).expect("valid search JSON");
+        let paths: Vec<&str> = doc["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(|m| m["path"].as_str())
+            .collect();
+        assert!(
+            paths.contains(&expected),
+            "query `{query}` should match `{expected}`, got {paths:?}"
+        );
+    }
+
+    // 2. Schema exposes new publish and comment flags
+    let pub_schema = run_doudou(&["cli", "schema", "video", "publish"]);
+    assert!(pub_schema.status.success());
+    let pub_doc: Value = serde_json::from_slice(&pub_schema.stdout).unwrap();
+    let pub_flags: Vec<&str> = pub_doc["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["long"].as_str())
+        .collect();
+    for flag in ["mix-name", "game", "anchor-json", "poi-query"] {
+        assert!(
+            pub_flags.contains(&flag),
+            "`video publish` schema missing --{flag}: {pub_flags:?}"
+        );
+    }
+
+    let cmt_schema = run_doudou(&["cli", "schema", "video", "comment"]);
+    assert!(cmt_schema.status.success());
+    let cmt_doc: Value = serde_json::from_slice(&cmt_schema.stdout).unwrap();
+    let cmt_flags: Vec<&str> = cmt_doc["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["long"].as_str())
+        .collect();
+    assert!(
+        cmt_flags.contains(&"image"),
+        "`video comment` schema missing --image: {cmt_flags:?}"
+    );
+
+    // 3. Offline preview locks `--anchor-json` and `video delete` plan
+    let dir = TempDir::new().unwrap();
+    let home = dir.path().join("home");
+    let data = dir.path().join("data");
+    create_profile(&home, &data, "work", None).unwrap();
+    let clip = dir.path().join("clip.mp4");
+    fs::write(&clip, b"video").unwrap();
+    let anchor_json = r#"{"id":"cgm-dcb2fc8e1b2b2811","type":13017,"content":"{\"type\":13017}","name":"魔兽世界","source":9}"#;
+    let out = Command::new(doudou_bin())
+        .args(home_data_args(&home, &data))
+        .args([
+            "video",
+            "publish",
+            "--profile",
+            "work",
+            "--file",
+            clip.to_str().unwrap(),
+            "--anchor-json",
+            anchor_json,
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let event = parse_ndjson(&out.stdout).pop().unwrap();
+    assert_eq!(
+        event["result"]["plan"]["payload"]["anchor"]["id"],
+        "cgm-dcb2fc8e1b2b2811"
+    );
+    assert_eq!(event["result"]["plan"]["payload"]["anchor"]["type"], 13017);
+
+    let del_out = Command::new(doudou_bin())
+        .args(home_data_args(&home, &data))
+        .args([
+            "video",
+            "delete",
+            "--profile",
+            "work",
+            "--aweme-id",
+            "7721101384430439689",
+        ])
+        .output()
+        .unwrap();
+    assert!(del_out.status.success());
+    let del_event = parse_ndjson(&del_out.stdout).pop().unwrap();
+    assert_eq!(del_event["result"]["status"], "confirmation_required");
+    assert_eq!(del_event["result"]["plan"]["operation"], "video.delete");
+}

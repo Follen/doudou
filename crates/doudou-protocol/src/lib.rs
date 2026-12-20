@@ -38,9 +38,11 @@ pub use web::{
     normalize_video_detail, parse_render_data, resolve_comment_parents,
 };
 pub use write_responses::{
-    WEB_COMMON_QUERY, build_comment_digg_form, build_comment_publish_form, build_web_api_url,
-    parse_page_write_response, parse_secsdk_csrf_token, request_fields, response_comment,
-    validate_comment_request, validate_comment_request_with_parent,
+    CommentImageAttachment, WEB_COMMON_QUERY, build_comment_delete_form, build_comment_digg_form,
+    build_comment_publish_form, build_comment_publish_form_with_image, build_video_collect_form,
+    build_video_digg_form, build_web_api_url, parse_page_write_response, parse_secsdk_csrf_token,
+    request_fields, response_comment, validate_comment_request,
+    validate_comment_request_with_parent,
 };
 
 #[cfg(test)]

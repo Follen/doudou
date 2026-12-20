@@ -232,6 +232,92 @@ pub struct ImageXCommitResult {
     pub uri: String,
     pub width: Option<u64>,
     pub height: Option<u64>,
+    pub format: Option<String>,
+}
+
+/// STS credentials and `ImageX` service target returned by `/aweme/v1/web/comment/upload/auth/`.
+pub struct CommentUploadAuth {
+    pub sts: StsCredentials,
+    pub service_id: String,
+    pub upload_domain: String,
+}
+
+impl std::fmt::Debug for CommentUploadAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommentUploadAuth")
+            .field("sts", &"<redacted>")
+            .field("service_id", &self.service_id)
+            .field("upload_domain", &self.upload_domain)
+            .finish()
+    }
+}
+
+/// Parse `/aweme/v1/web/comment/upload/auth/` into `ImageX` STS credentials and service config.
+pub fn parse_comment_upload_auth(body: &Value) -> Result<CommentUploadAuth> {
+    let invalid = || {
+        DoudouError::new(
+            "UPLOAD_FAILED",
+            "Missing or invalid comment image upload credentials.",
+        )
+    };
+    let data = body.get("data").filter(|v| v.is_object()).unwrap_or(body);
+    if body
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+    {
+        return Err(invalid());
+    }
+    let access_key_id = data
+        .get("access_key")
+        .or_else(|| data.get("AccessKeyID"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?
+        .to_owned();
+    let secret_access_key = data
+        .get("secret_key")
+        .or_else(|| data.get("SecretAccessKey"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?
+        .to_owned();
+    let session_token = data
+        .get("session_token")
+        .or_else(|| data.get("SessionToken"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(invalid)?
+        .to_owned();
+    let service_id = data
+        .get("service_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("p14lwwcsbr")
+        .to_owned();
+    let upload_domain = data
+        .get("upload_domain")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("imagex.bytedanceapi.com")
+        .to_owned();
+    Ok(CommentUploadAuth {
+        sts: StsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            expired_time: data
+                .get("expired_time")
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            current_time: data
+                .get("current_time")
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+        },
+        service_id,
+        upload_domain,
+    })
 }
 fn upload_error() -> DoudouError {
     DoudouError::new(
@@ -477,10 +563,17 @@ pub async fn upload_image_to_imagex(
             .or_else(|| result["PluginResult"][0][plugin_key].as_u64())
             .or_else(|| result["PluginResult"][0]["ImageInfo"][key].as_u64())
     };
+    let format = item["Format"]
+        .as_str()
+        .or_else(|| result["PluginResult"][0]["ImageFormat"].as_str())
+        .or_else(|| result["PluginResult"][0]["ImageInfo"]["Format"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
     Ok(ImageXCommitResult {
         uri: required(&item["Uri"])?.into(),
         width: dimension("Width", "ImageWidth"),
         height: dimension("Height", "ImageHeight"),
+        format,
     })
 }
 
@@ -540,10 +633,22 @@ pub struct PoiTag {
     pub id: String,
     pub name: String,
 }
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MixTag {
     pub mix_id: String,
     pub mix_order: u64,
+}
+/// Anchor attachment (e.g. game handle `type = 13017`) serialized into `create_v2`'s `item.anchor`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct AnchorTag {
+    pub id: String,
+    #[serde(rename = "type", alias = "anchor_type")]
+    pub anchor_type: i64,
+    pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<i64>,
 }
 #[derive(Default, Serialize)]
 pub struct SyncConfig {
@@ -564,6 +669,7 @@ pub struct CreateV2PayloadInput {
     pub cover: CoverConfig,
     pub poi: Option<PoiTag>,
     pub mix: Option<MixTag>,
+    pub anchor: Option<AnchorTag>,
     pub chapters: Vec<ChapterItem>,
     pub sync: SyncConfig,
     pub music_id: String,
@@ -676,13 +782,36 @@ pub fn build_create_v2_body(input: &CreateV2PayloadInput) -> Value {
     if !input.sync.limit_client_keys.is_empty() {
         sync["limit_client_keys"] = json!(input.sync.limit_client_keys);
     }
+    let anchor = if let Some(tag) = &input.anchor {
+        let mut inner = Map::new();
+        inner.insert("id".to_owned(), json!(tag.id));
+        inner.insert("type".to_owned(), json!(tag.anchor_type));
+        inner.insert("content".to_owned(), json!(tag.content));
+        if let Some(name) = tag.name.as_deref().filter(|s| !s.is_empty())
+            && tag.anchor_type == 13001
+        {
+            inner.insert("name".to_owned(), json!(name));
+        }
+        let mut wrapper = Map::new();
+        if tag.anchor_type == 13010 {
+            inner.insert("source".to_owned(), json!(tag.source.unwrap_or(1)));
+            wrapper.insert("anchor_business_type".to_owned(), json!(tag.anchor_type));
+            wrapper.insert("anchor_content".to_owned(), json!(tag.content));
+        } else if let Some(source) = tag.source {
+            inner.insert("source".to_owned(), json!(source));
+        }
+        wrapper.insert("anchor".to_owned(), json!(Value::Object(inner).to_string()));
+        Value::Object(wrapper)
+    } else {
+        json!({})
+    };
     let mut item = json!({
         "common": common,
         "cover": cover,
         "mix": input.mix.as_ref().map_or_else(|| json!({}), |mix| json!(mix)),
         "selected_member": { "is_selected_member_video": false },
         "chapter": chapter,
-        "anchor": {},
+        "anchor": anchor,
         "sync": sync,
         "open_platform": {},
         "assistant": { "is_preview": 0, "is_post_assistant": 0 }
@@ -947,6 +1076,307 @@ pub fn parse_creator_comments_response(
     })
 }
 
+/// Parse Creator Studio's `/web/api/mix/list/` response into normalized mix entries.
+pub fn parse_creator_mix_list_response(body: &[u8]) -> Result<Value> {
+    let invalid = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator mix list is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let status_code = root
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid)?;
+    if status_code == 8 {
+        return Err(DoudouError::new(
+            "CREATOR_AUTH_UNAVAILABLE",
+            "Creator Studio session is not logged in.",
+        ));
+    }
+    if status_code != 0 {
+        return Err(DoudouError::new(
+            "CREATOR_MIX_LIST_FAILED",
+            root.get("status_msg")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Creator Studio rejected the mix list query."),
+        )
+        .with_details(json!({ "status_code": status_code })));
+    }
+    let raw_list = match root.get("mix_list") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(_) => return Err(invalid()),
+    };
+    let mixes: Vec<Value> = raw_list
+        .iter()
+        .filter_map(|item| {
+            let mix_id = creator_id(&item["mix_id"])?;
+            let mix_name = item["mix_name"].as_str().unwrap_or("").trim();
+            let episode_count = item
+                .pointer("/statis/updated_to_episode")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            Some(json!({
+                "mix_id": mix_id,
+                "mix_name": mix_name,
+                "desc": item["desc"].as_str().unwrap_or(""),
+                "status": item.pointer("/status/status").cloned().unwrap_or(Value::Null),
+                "episode_count": episode_count,
+                "next_mix_order": episode_count,
+                "play_vv": item.pointer("/statis/play_vv").and_then(Value::as_u64).unwrap_or(0),
+                "collect_vv": item.pointer("/statis/collect_vv").and_then(Value::as_u64).unwrap_or(0),
+                "cover_url": crate::web::first_url(item.get("cover_url")),
+                "create_time": item.get("create_time").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+    let has_more = matches!(root.get("has_more"), Some(Value::Bool(true)))
+        || root.get("has_more").and_then(Value::as_i64) == Some(1);
+    Ok(json!({
+        "mixes": mixes,
+        "count": mixes.len(),
+        "total": root.get("total").and_then(Value::as_u64).unwrap_or(mixes.len() as u64),
+        "cursor": root.get("cursor").cloned().unwrap_or(json!(0)),
+        "has_more": has_more,
+    }))
+}
+
+/// Parse Creator Studio's `/webcast/gamecp/mount_page/search` or `game_list` response into attachable game anchors.
+pub fn parse_creator_game_search_response(body: &[u8]) -> Result<Value> {
+    let invalid = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator game anchor response is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if let Some(code) = root.get("status_code").and_then(Value::as_i64)
+        && code != 0
+    {
+        if code == 8 {
+            return Err(DoudouError::new(
+                "CREATOR_AUTH_UNAVAILABLE",
+                "Creator Studio session is not logged in.",
+            ));
+        }
+        return Err(DoudouError::new(
+            "CREATOR_GAME_SEARCH_FAILED",
+            root.pointer("/data/prompts")
+                .or_else(|| root.get("status_msg"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Creator Studio rejected the game anchor query."),
+        )
+        .with_details(json!({ "status_code": code })));
+    }
+    let data = root.get("data").filter(|v| v.is_object()).unwrap_or(&root);
+    let raw_games = data
+        .get("mount_games")
+        .or_else(|| data.get("games"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let mut games = Vec::with_capacity(raw_games.len());
+    for entry in raw_games {
+        let info = entry.get("game_info").unwrap_or(entry);
+        let name = info["name"].as_str().unwrap_or("").trim();
+        let svp_raw = info["short_video_point"].as_str().unwrap_or("");
+        let svp: Value = serde_json::from_str(svp_raw).unwrap_or(Value::Null);
+        let anchor_id = svp["anchor_id"]
+            .as_str()
+            .or_else(|| info["id"].as_str())
+            .unwrap_or("")
+            .trim();
+        let anchor_type = svp["anchor_business_type"].as_i64().unwrap_or(13017);
+        let anchor_title = svp["anchor_title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(name)
+            .trim();
+        let anchor_content = svp["anchor_content"].as_str().unwrap_or("").trim();
+        let source = svp["source"].as_i64();
+        if anchor_id.is_empty() && anchor_title.is_empty() {
+            continue;
+        }
+        let anchor = AnchorTag {
+            id: anchor_id.to_owned(),
+            anchor_type,
+            content: anchor_content.to_owned(),
+            name: Some(anchor_title.to_owned()),
+            source,
+        };
+        games.push(json!({
+            "name": if name.is_empty() { anchor_title } else { name },
+            "anchor_id": anchor_id,
+            "anchor_type": anchor_type,
+            "anchor_title": anchor_title,
+            "game_platform": info.get("game_platform").cloned().unwrap_or(Value::Null),
+            "icon": info.get("icon").cloned().unwrap_or(Value::Null),
+            "anchor": anchor,
+        }));
+    }
+    Ok(json!({
+        "games": games,
+        "count": games.len(),
+        "has_more": data.get("has_more").and_then(Value::as_bool).unwrap_or(false),
+    }))
+}
+
+/// Parse Creator Studio's `/aweme/v1/poi/search/` response into normalized POI entries.
+pub fn parse_creator_poi_search_response(body: &[u8]) -> Result<Value> {
+    let invalid = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator POI search response is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let status_code = root
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid)?;
+    if status_code != 0 {
+        return Err(DoudouError::new(
+            "CREATOR_POI_SEARCH_FAILED",
+            root.get("status_msg")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Creator Studio rejected the POI search."),
+        )
+        .with_details(json!({ "status_code": status_code })));
+    }
+    let raw_list = match root.get("poi_list") {
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(Value::Null) | None => &[],
+        Some(_) => return Err(invalid()),
+    };
+    let pois: Vec<Value> = raw_list
+        .iter()
+        .filter_map(|item| {
+            let poi_id = creator_id(&item["poi_id"])?;
+            let poi_name = item["poi_name"].as_str().unwrap_or("").trim();
+            let addr = item.get("address_info");
+            Some(json!({
+                "poi_id": poi_id,
+                "poi_name": poi_name,
+                "city": addr.and_then(|a| a.get("city")).cloned().unwrap_or(Value::Null),
+                "province": addr.and_then(|a| a.get("province")).cloned().unwrap_or(Value::Null),
+                "address": addr.and_then(|a| a.get("simple_addr")).or_else(|| addr.and_then(|a| a.get("address"))).cloned().unwrap_or(Value::Null),
+                "type_name": item.get("type_name").cloned().unwrap_or(Value::Null),
+                "user_count": item.get("user_count").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+    let has_more = matches!(root.get("has_more"), Some(Value::Bool(true)))
+        || root.get("has_more").and_then(Value::as_i64) == Some(1);
+    Ok(json!({
+        "pois": pois,
+        "count": pois.len(),
+        "page": root.get("page").cloned().unwrap_or(json!(1)),
+        "has_more": has_more,
+    }))
+}
+
+/// Parse Creator Studio's `/aweme/v1/search/challengesug/` response into normalized hashtags.
+pub fn parse_creator_hashtag_search_response(body: &[u8]) -> Result<Value> {
+    let invalid = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator hashtag suggestion response is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if root
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0)
+    {
+        return Err(invalid());
+    }
+    let list = root
+        .get("challenge_list")
+        .or_else(|| root.get("sug_list"))
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let tags: Vec<Value> = list
+        .iter()
+        .filter_map(|item| {
+            let name = item["cha_name"]
+                .as_str()
+                .or_else(|| item["content"].as_str())?
+                .trim();
+            if name.is_empty() {
+                return None;
+            }
+            let cid = creator_id(&item["cid"]).or_else(|| creator_id(&item["id"]));
+            Some(json!({
+                "name": name,
+                "cid": cid,
+                "view_count": item.get("view_count").cloned().unwrap_or(Value::Null),
+                "user_count": item.get("user_count").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+    Ok(json!({
+        "tags": tags,
+        "count": tags.len(),
+    }))
+}
+
+/// Parse Creator Studio's `/web/api/media/item/info/` response into structured work detail.
+pub fn parse_creator_item_info_response(body: &[u8]) -> Result<Value> {
+    let invalid = || {
+        DoudouError::new(
+            "PROTOCOL_SCHEMA_DRIFTED",
+            "Creator item detail is unavailable or malformed.",
+        )
+    };
+    let root: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let status_code = root
+        .get("status_code")
+        .and_then(Value::as_i64)
+        .ok_or_else(invalid)?;
+    if status_code == 8 {
+        return Err(DoudouError::new(
+            "CREATOR_AUTH_UNAVAILABLE",
+            "Creator Studio session is not logged in.",
+        ));
+    }
+    if status_code != 0 {
+        return Err(DoudouError::new(
+            "CREATOR_ITEM_INFO_FAILED",
+            root.get("status_msg")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Creator Studio rejected the item detail query."),
+        )
+        .with_details(json!({ "status_code": status_code })));
+    }
+    let aweme = root
+        .get("aweme")
+        .filter(|v| v.is_object())
+        .ok_or_else(invalid)?;
+    let aweme_id = creator_id(&aweme["aweme_id"])
+        .or_else(|| creator_id(&aweme["item_id"]))
+        .unwrap_or_default();
+    Ok(json!({
+        "aweme_id": aweme_id,
+        "item_title": aweme.get("item_title").cloned().unwrap_or(Value::Null),
+        "caption": aweme.get("caption").cloned().unwrap_or(Value::Null),
+        "desc": aweme.get("desc").cloned().unwrap_or(Value::Null),
+        "create_time": aweme.get("create_time").cloned().unwrap_or(Value::Null),
+        "status": aweme.get("status").cloned().unwrap_or(Value::Null),
+        "statistics": aweme.get("statistics").cloned().unwrap_or(Value::Null),
+        "mix_info": aweme.get("mix_info").cloned().unwrap_or(Value::Null),
+        "anchor_info": aweme.get("anchor_info").cloned().unwrap_or(Value::Null),
+        "video_control": aweme.get("video_control").cloned().unwrap_or(Value::Null),
+        "cover_url": crate::web::first_url(aweme.get("Cover").or_else(|| aweme.pointer("/video/cover"))),
+        "raw": aweme,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,5 +1539,82 @@ mod tests {
             parse_creator_comments_response(br#"{"status_code":5,"status_msg":"invalid"}"#, "99")
                 .unwrap_err();
         assert_eq!(biz.code, "CREATOR_COMMENTS_FAILED");
+    }
+
+    #[test]
+    fn game_anchor_serializes_into_create_v2_item_anchor() {
+        let input = CreateV2PayloadInput {
+            video_id: "vid-1".into(),
+            anchor: Some(AnchorTag {
+                id: "cgm-dcb2fc8e1b2b2811".into(),
+                anchor_type: 13017,
+                content: r#"{"anchor_title":"魔兽世界","type":13017}"#.into(),
+                name: Some("魔兽世界".into()),
+                source: Some(9),
+            }),
+            ..Default::default()
+        };
+        let body = build_create_v2_body(&input);
+        let anchor_str = body["item"]["anchor"]["anchor"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(anchor_str).unwrap();
+        assert_eq!(parsed["id"], "cgm-dcb2fc8e1b2b2811");
+        assert_eq!(parsed["type"], 13017);
+        assert_eq!(parsed["source"], 9);
+        assert_eq!(
+            parsed["content"],
+            r#"{"anchor_title":"魔兽世界","type":13017}"#
+        );
+    }
+
+    #[test]
+    fn parse_mix_game_poi_hashtag_and_comment_upload_auth_contracts() {
+        let mixes = parse_creator_mix_list_response(
+            r#"{"status_code":0,"cursor":100,"has_more":false,"total":1,"mix_list":[{"mix_id":"7720671173280794666","mix_name":"魔兽攻略","desc":"合集简介","statis":{"updated_to_episode":12,"play_vv":500,"collect_vv":9},"status":{"status":2}}]}"#.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(mixes["count"], 1);
+        assert_eq!(mixes["mixes"][0]["mix_id"], "7720671173280794666");
+        assert_eq!(mixes["mixes"][0]["mix_name"], "魔兽攻略");
+        assert_eq!(mixes["mixes"][0]["episode_count"], 12);
+        assert_eq!(mixes["mixes"][0]["next_mix_order"], 12);
+
+        let games = parse_creator_game_search_response(
+            r#"{"data":{"mount_games":[{"game_info":{"name":"魔兽世界","game_platform":5,"short_video_point":"{\"anchor_business_type\":13017,\"anchor_title\":\"魔兽世界\",\"source\":9,\"anchor_id\":\"cgm-dcb2fc8e1b2b2811\",\"anchor_content\":\"{\\\"type\\\":13017}\"}"}}]}}"#.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(games["count"], 1);
+        assert_eq!(games["games"][0]["name"], "魔兽世界");
+        assert_eq!(games["games"][0]["anchor_id"], "cgm-dcb2fc8e1b2b2811");
+        assert_eq!(games["games"][0]["anchor"]["type"], 13017);
+        assert_eq!(games["games"][0]["anchor"]["source"], 9);
+
+        let pois = parse_creator_poi_search_response(
+            r#"{"status_code":0,"page":1,"has_more":true,"poi_list":[{"poi_id":"6762786594052147212","poi_name":"北京航空航天大学","address_info":{"city":"北京市","simple_addr":"学院路37号"}}]}"#.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(pois["count"], 1);
+        assert_eq!(pois["pois"][0]["poi_id"], "6762786594052147212");
+        assert_eq!(pois["pois"][0]["poi_name"], "北京航空航天大学");
+
+        let tags = parse_creator_hashtag_search_response(
+            r#"{"status_code":0,"challenge_list":[{"cid":"1637231816730628","cha_name":"魔兽世界","view_count":999}]}"#.as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(tags["count"], 1);
+        assert_eq!(tags["tags"][0]["name"], "魔兽世界");
+        assert_eq!(tags["tags"][0]["cid"], "1637231816730628");
+
+        let auth = parse_comment_upload_auth(&json!({
+            "status_code": 0,
+            "access_key": "ak",
+            "secret_key": "sk",
+            "session_token": "st",
+            "service_id": "p14lwwcsbr",
+            "upload_domain": "imagex.bytedanceapi.com"
+        }))
+        .unwrap();
+        assert_eq!(auth.sts.access_key_id, "ak");
+        assert_eq!(auth.service_id, "p14lwwcsbr");
+        assert_eq!(auth.upload_domain, "imagex.bytedanceapi.com");
     }
 }

@@ -124,8 +124,33 @@ impl BrokerHandler for DefaultBrokerHandler {
             "video.publish.execute" => {
                 video::execute_publish(session, home, data_root, profile_name, params).await?
             }
+            "video.delete.preview" => video::plan_delete_work(
+                home,
+                data_root,
+                profile_name,
+                params.get("payload").unwrap_or(params),
+            )?,
+            "video.delete.execute" => {
+                video::execute_delete_work(session, home, data_root, profile_name, params).await?
+            }
             "video.works.list" => {
                 video::list_creator_works(session, home, data_root, profile_name, params).await?
+            }
+            "video.mixes.list" => {
+                video::list_creator_mixes(session, home, data_root, profile_name, params).await?
+            }
+            "video.games.search" => {
+                video::search_creator_games(session, home, data_root, profile_name, params).await?
+            }
+            "video.pois.search" => {
+                video::search_creator_pois(session, home, data_root, profile_name, params).await?
+            }
+            "video.tags.search" => {
+                video::search_creator_hashtags(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "video.item.info" => {
+                video::get_creator_item_info(session, home, data_root, profile_name, params).await?
             }
             "video.comments.list" => {
                 video::list_creator_comments(session, home, data_root, profile_name, params).await?

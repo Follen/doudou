@@ -284,7 +284,36 @@ pub fn normalize_comment(raw: &Value, aweme_id: &str) -> Value {
         Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
         _ => false,
     };
-    json!({
+    let images: Vec<Value> = raw
+        .get("image_list")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let origin = item.get("origin_url");
+                    let medium = item.get("medium_url");
+                    let origin_url = first_url(origin);
+                    let medium_url = first_url(medium);
+                    let uri = origin
+                        .and_then(|v| v.get("uri"))
+                        .or_else(|| medium.and_then(|v| v.get("uri")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if origin_url.is_none() && medium_url.is_none() && uri.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "uri": uri,
+                        "origin_url": origin_url,
+                        "medium_url": medium_url,
+                        "width": origin.and_then(|v| v.get("width")).cloned().unwrap_or(Value::Null),
+                        "height": origin.and_then(|v| v.get("height")).cloned().unwrap_or(Value::Null),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut record = json!({
         "schema": "doudou.comment.v1",
         "aweme_id": aweme_id,
         "cid": cid,
@@ -297,7 +326,13 @@ pub fn normalize_comment(raw: &Value, aweme_id: &str) -> Value {
         "reply_to_reply_id": direct_parent,
         "parent_resolved": direct_parent.is_none(),
         "user": normalize_identity(raw.get("user"), "comment"),
-    })
+    });
+    if !images.is_empty()
+        && let Some(obj) = record.as_object_mut()
+    {
+        obj.insert("images".to_owned(), Value::Array(images));
+    }
+    record
 }
 
 /// Recompute `parent_resolved` flags across a collected set of comments.

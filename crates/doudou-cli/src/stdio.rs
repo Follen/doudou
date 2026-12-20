@@ -63,9 +63,14 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
         ),
         Commands::Video { command } => matches!(
             command,
-            VideoCommand::Collect { .. }
-                | VideoCommand::Works { .. }
-                | VideoCommand::Comments { .. }
+            VideoCommand::Collect(_)
+                | VideoCommand::Works(_)
+                | VideoCommand::Mixes(_)
+                | VideoCommand::Games(_)
+                | VideoCommand::Pois(_)
+                | VideoCommand::Tags(_)
+                | VideoCommand::ItemInfo(_)
+                | VideoCommand::Comments(_)
         ),
         Commands::Chat { command } => matches!(command, ChatCommand::Diagnose(_)),
         Commands::Protocol { .. } | Commands::Stdio => false,

@@ -1176,6 +1176,7 @@ pub struct PublishArgs {
     #[arg(
         long = "poi-id",
         value_name = "POI_ID",
+        conflicts_with = "poi_query",
         help_heading = "Location, Mix & Advanced",
         help = "Tagged location POI ID / 定位 POI ID"
     )]
@@ -1190,24 +1191,64 @@ pub struct PublishArgs {
     )]
     pub poi_name: Option<String>,
 
+    /// Search and auto-attach a location POI by keyword at preview time.
+    #[arg(
+        long = "poi-query",
+        value_name = "KEYWORDS",
+        conflicts_with = "poi_id",
+        help_heading = "Location, Mix & Advanced",
+        help = "Search and attach a location POI by keyword / 按关键词搜索并挂载定位"
+    )]
+    pub poi_query: Option<String>,
+
     /// Creator mix / playlist identifier.
     #[arg(
         long = "mix-id",
         value_name = "MIX_ID",
+        conflicts_with = "mix_name",
         help_heading = "Location, Mix & Advanced",
         help = "Creator playlist (mix) ID / 合集 ID"
     )]
     pub mix_id: Option<String>,
 
-    /// Position index inside the creator mix / playlist.
+    /// Creator mix / playlist name (auto-resolved to `mix_id` and default order at preview time).
+    #[arg(
+        long = "mix-name",
+        value_name = "NAME",
+        conflicts_with = "mix_id",
+        help_heading = "Location, Mix & Advanced",
+        help = "Creator playlist (mix) name (auto-resolves mix_id and next order) / 按合集名称直接选择合集（预览时自动解析 ID 与默认集数序号）"
+    )]
+    pub mix_name: Option<String>,
+
+    /// Position index inside the creator mix / playlist (defaults to next slot for `--mix-name`, or 0 for `--mix-id`).
     #[arg(
         long = "mix-order",
-        default_value_t = 0,
         value_name = "N",
         help_heading = "Location, Mix & Advanced",
-        help = "Position index inside the playlist / 合集内排序序号"
+        help = "Position index inside the playlist / 合集内排序序号（省略时 --mix-name 自动追加到末尾）"
     )]
-    pub mix_order: u64,
+    pub mix_order: Option<u64>,
+
+    /// Game tag / anchor name (e.g. `魔兽世界`), resolved via Creator Studio game search at preview time.
+    #[arg(
+        long,
+        value_name = "GAME_NAME",
+        conflicts_with = "anchor_json",
+        help_heading = "Location, Mix & Advanced",
+        help = "Attach a game anchor tag by name (e.g. --game 魔兽世界) / 挂载游戏标签（如 --game 魔兽世界，预览时自动搜索匹配）"
+    )]
+    pub game: Option<String>,
+
+    /// Raw anchor JSON object or `@path` (`{"id":"...","type":13017,"content":"..."}`).
+    #[arg(
+        long = "anchor-json",
+        value_name = "JSON|@PATH",
+        conflicts_with = "game",
+        help_heading = "Location, Mix & Advanced",
+        help = "Explicit anchor tag JSON object or @path / 显式传入锚点标签 JSON 或 @文件路径"
+    )]
+    pub anchor_json: Option<String>,
 
     /// Trending hotspot title linked to the video.
     #[arg(
@@ -1274,12 +1315,404 @@ pub struct PublishArgs {
     pub plan_id: Option<String>,
 }
 
+/// Arguments for `doudou video comments`.
+#[derive(Debug, Args)]
+pub struct VideoCommentsArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(
+        long,
+        value_name = "NAME",
+        help_heading = "Target",
+        help = "Profile signed in to Creator Studio / 已登录创作者中心的 Profile 名称"
+    )]
+    pub profile: String,
+    /// Optional single work `aweme_id`; omit to scan across all works with comments.
+    #[arg(
+        long = "aweme-id",
+        value_name = "AWEME_ID",
+        help_heading = "Target",
+        help = "Single work aweme_id (omit to scan across all commented works) / 指定作品 ID（省略则跨全账号有评论作品拉取）"
+    )]
+    pub aweme_id: Option<String>,
+    /// Comment status filter (`all`, `unreplied`, `question`, `disturb`).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CreatorCommentFilter::All,
+        help_heading = "Filter & Sort",
+        help = "Comment status filter / 评论状态筛选（all/unreplied/question/disturb）"
+    )]
+    pub filter: CreatorCommentFilter,
+    /// Commenter audience filter (`all`, `fans`, `friend`, `following`, `long`).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CreatorCommentCrowd::All,
+        help_heading = "Filter & Sort",
+        help = "Commenter audience filter / 评论人群筛选（all/fans/friend/following/long）"
+    )]
+    pub crowd: CreatorCommentCrowd,
+    /// Sort order (`latest`, `oldest`, `hot`, `smart`).
+    #[arg(
+        long,
+        value_enum,
+        default_value_t = CreatorCommentSort::Latest,
+        help_heading = "Filter & Sort",
+        help = "Sort order / 排序方式（latest/oldest/hot/smart）"
+    )]
+    pub sort: CreatorCommentSort,
+    /// Optional server-side keyword filter.
+    #[arg(
+        long,
+        default_value = "",
+        value_name = "TEXT",
+        help_heading = "Filter & Sort",
+        help = "Keyword filter matched by Creator Studio / 按关键词筛选评论"
+    )]
+    pub keyword: String,
+    /// Fetch nested reply threads for comments with replies.
+    #[arg(
+        long = "include-replies",
+        help_heading = "Pagination & Depth",
+        help = "Also fetch nested replies via Creator Studio reply API / 同时拉取楼中楼二级回复"
+    )]
+    pub include_replies: bool,
+    /// Comments per page per work (1..=50).
+    #[arg(
+        long,
+        default_value_t = 20,
+        value_name = "N",
+        help_heading = "Pagination & Depth",
+        help = "Comments per page (1..=50) / 每页拉取条数（1..=50）"
+    )]
+    pub count: u64,
+    /// Starting cursor when querying a single `--aweme-id`.
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_name = "CURSOR",
+        help_heading = "Pagination & Depth",
+        help = "Starting cursor (single-work mode) / 起始游标（单作品模式）"
+    )]
+    pub cursor: u64,
+    /// Max comment pages to fetch per work (default: 1 in all-works mode, 5 in single-work mode).
+    #[arg(
+        long = "max-pages",
+        value_name = "N",
+        help_heading = "Pagination & Depth",
+        help = "Max comment pages per work (1..=50) / 每个作品最多翻页数（1..=50）"
+    )]
+    pub max_pages: Option<u64>,
+    /// Max commented works to scan when `--aweme-id` is omitted (1..=100).
+    #[arg(
+        long = "max-works",
+        default_value_t = 20,
+        value_name = "N",
+        help_heading = "Pagination & Depth",
+        help = "Max works with comments to scan in all-works mode (1..=100) / 全账号模式最多扫描的有评论作品数"
+    )]
+    pub max_works: u64,
+    /// Max reply pages per comment thread when `--include-replies` is enabled (1..=20).
+    #[arg(
+        long = "max-reply-pages",
+        default_value_t = 3,
+        value_name = "N",
+        help_heading = "Pagination & Depth",
+        help = "Max reply pages per thread when --include-replies is set / 每条主评论最多拉取的回复页数"
+    )]
+    pub max_reply_pages: u64,
+}
+
+/// Arguments for `doudou video collect`.
+#[derive(Debug, Args)]
+pub struct VideoCollectArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Author `sec_uid` from `identity resolve`.
+    #[arg(long = "sec-uid", value_name = "SEC_UID")]
+    pub sec_uid: String,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: String,
+    /// Maximum comment/reply pages to fetch.
+    #[arg(long = "max-pages", default_value_t = 1000, value_name = "N")]
+    pub max_pages: usize,
+    /// Stop early when reaching already-stored comments and skip unchanged reply threads.
+    #[arg(
+        long,
+        help = "Incremental refresh: stop early on known comments and skip already-complete reply threads / 增量采集（遇到已入库评论提前停止并跳过未变化楼中楼）"
+    )]
+    pub incremental: bool,
+    /// Skip downloading the video cover image (`cover.bin`).
+    #[arg(
+        long = "skip-cover",
+        help = "Skip downloading cover image bytes / 跳过封面图片下载以提速"
+    )]
+    pub skip_cover: bool,
+}
+
+/// Arguments for `doudou video comment`.
+#[derive(Debug, Args)]
+pub struct VideoCommentArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Author `sec_uid`.
+    #[arg(long = "sec-uid", value_name = "SEC_UID")]
+    pub sec_uid: Option<String>,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Comment text body (optional when `--image` is provided).
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+    /// Local image file path to attach to the comment (jpg/png/webp/gif; supports pure-image or text+image comments).
+    #[arg(long, value_name = "PATH")]
+    pub image: Option<PathBuf>,
+    /// Execute a previously created comment write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video reply`.
+#[derive(Debug, Args)]
+pub struct VideoReplyArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Author `sec_uid`.
+    #[arg(long = "sec-uid", value_name = "SEC_UID")]
+    pub sec_uid: Option<String>,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Reply text body (optional when `--image` is provided).
+    #[arg(long, value_name = "TEXT")]
+    pub text: Option<String>,
+    /// Local image file path to attach to the reply (jpg/png/webp/gif; supports pure-image or text+image replies).
+    #[arg(long, value_name = "PATH")]
+    pub image: Option<PathBuf>,
+    /// Target comment `cid` from collected video comments.
+    #[arg(long = "comment-id", value_name = "CID")]
+    pub comment_id: Option<String>,
+    /// Optional expected comment text used to detect drift before confirmation.
+    #[arg(long = "comment-text", value_name = "TEXT")]
+    pub comment_text: Option<String>,
+    /// Execute a previously created reply write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video like`.
+#[derive(Debug, Args)]
+pub struct VideoLikeArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Author `sec_uid`.
+    #[arg(long = "sec-uid", value_name = "SEC_UID")]
+    pub sec_uid: Option<String>,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Target comment `cid` from collected video comments.
+    #[arg(long = "comment-id", value_name = "CID")]
+    pub comment_id: Option<String>,
+    /// Optional expected comment text used to detect drift before confirmation.
+    #[arg(long = "comment-text", value_name = "TEXT")]
+    pub comment_text: Option<String>,
+    /// Optional expected digg count used to detect drift before confirmation.
+    #[arg(long = "digg-count", value_name = "N")]
+    pub digg_count: Option<u64>,
+    /// Assert that the comment was already liked in the collected snapshot.
+    #[arg(long = "already-liked")]
+    pub already_liked: bool,
+    /// Execute a previously created like write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video comment-delete`.
+#[derive(Debug, Args)]
+pub struct VideoCommentDeleteArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Target comment `cid` to delete.
+    #[arg(long = "comment-id", value_name = "CID")]
+    pub comment_id: Option<String>,
+    /// Also block the commenter via Creator Studio comment management.
+    #[arg(long)]
+    pub block: bool,
+    /// Execute a previously created delete plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video digg`.
+#[derive(Debug, Args)]
+pub struct VideoDiggArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Cancel an existing like instead of liking.
+    #[arg(long)]
+    pub unlike: bool,
+    /// Execute a previously created digg plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video favorite`.
+#[derive(Debug, Args)]
+pub struct VideoFavoriteArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target video `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Remove from favorites instead of favoriting.
+    #[arg(long)]
+    pub unfavorite: bool,
+    /// Execute a previously created favorite plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video delete`.
+#[derive(Debug, Args)]
+pub struct VideoDeleteArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target work `aweme_id` (required on preview).
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: Option<String>,
+    /// Execute a previously created delete plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video works` / `mixes` / `games` / `pois` / `tags` / `item-info`.
+#[derive(Debug, Args)]
+pub struct VideoWorksArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Creator Studio work status filter (0 = all works).
+    #[arg(long, default_value_t = 0, value_name = "STATUS")]
+    pub status: u64,
+    /// Number of works per page.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub count: u64,
+    /// Previous page's `max_cursor`, or 0 for the first page.
+    #[arg(long, default_value_t = 0, value_name = "CURSOR")]
+    pub cursor: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct VideoMixesArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Mix status filter (2 = active/published mixes).
+    #[arg(long, default_value_t = 2, value_name = "STATUS")]
+    pub status: u64,
+    /// Number of mixes per page.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub count: u64,
+    /// Previous page's cursor, or 0 for the first page.
+    #[arg(long, default_value_t = 0, value_name = "CURSOR")]
+    pub cursor: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct VideoGamesArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Optional game name keyword (e.g. `魔兽世界`); omit to browse recommended games.
+    #[arg(long, default_value = "", value_name = "KEYWORD")]
+    pub query: String,
+    /// Maximum number of games to return (1..=50).
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub limit: u64,
+    /// Starting offset when browsing without `--query`.
+    #[arg(long, default_value_t = 0, value_name = "OFFSET")]
+    pub offset: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct VideoPoisArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Location search keyword.
+    #[arg(long, value_name = "KEYWORDS")]
+    pub query: String,
+    /// Results per page (1..=50).
+    #[arg(long, default_value_t = 10, value_name = "N")]
+    pub count: u64,
+    /// 1-based result page.
+    #[arg(long, default_value_t = 1, value_name = "PAGE")]
+    pub page: u64,
+}
+
+#[derive(Debug, Args)]
+pub struct VideoTagsArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Hashtag search keyword (leading `#` stripped automatically).
+    #[arg(long, value_name = "KEYWORD")]
+    pub query: String,
+}
+
+#[derive(Debug, Args)]
+pub struct VideoItemInfoArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target work `aweme_id`.
+    #[arg(long = "aweme-id", value_name = "AWEME_ID")]
+    pub aweme_id: String,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum VideoCommand {
     /// Preview or confirm publishing a video via Creator Studio (two-phase write, defaults to private).
     #[command(
-        long_about = "Publish a local video via Douyin Creator Studio using two-phase write safety.\n\nPhase 1 (preview, omit --confirm): hashes the video and optional covers locally, validates metadata, and saves a single-use plan (no upload or publish occurs).\nPhase 2 (execute, pass --confirm --plan-id <id>): re-verifies file hashes, uploads media via VOD/ImageX, enables transcoding, and submits create_v2 once.\nOn WRITE_RESULT_UNKNOWN, never auto-retry; inspect with `doudou video works --profile <name>`.",
-        after_help = "EXAMPLES:\n  doudou video publish --profile work --file movie.mp4 --title \"测试标题\" --tags 旅行,美食          # 第一步：生成预览计划（默认私密）\n  doudou video publish --profile work --file movie.mp4 --cover cover.jpg --visibility public        # 带封面与可见范围预览\n  doudou video publish --profile work --file movie.mp4 --schedule-at 2026-12-20T18:00:00+08:00      # 定时发布预览\n  doudou video publish --profile work --confirm --plan-id plan-...                                  # 第二步：用户确认后执行一次\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_ALREADY_USED, PLAN_DRIFTED, VIDEO_FILE_NOT_FOUND, VIDEO_FILE_TOO_LARGE, IMAGE_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
+        long_about = "Publish a local video via Douyin Creator Studio using two-phase write safety.\n\nPhase 1 (preview, omit --confirm): hashes the video and optional covers locally, validates metadata, resolves optional --mix-name / --game / --poi-query, and saves a single-use plan (no upload or publish occurs).\nPhase 2 (execute, pass --confirm --plan-id <id>): re-verifies file hashes, uploads media via VOD/ImageX, enables transcoding, and submits create_v2 once.\nOn WRITE_RESULT_UNKNOWN, never auto-retry; inspect with `doudou video works --profile <name>`.",
+        after_help = "EXAMPLES:\n  doudou video publish --profile work --file movie.mp4 --title \"测试标题\" --tags 旅行,美食          # 第一步：生成预览计划（默认私密）\n  doudou video publish --profile work --file movie.mp4 --mix-name \"副本攻略\" --game \"魔兽世界\"      # 直选合集并挂载游戏标签预览\n  doudou video publish --profile work --file movie.mp4 --cover cover.jpg --visibility public        # 带封面与可见范围预览\n  doudou video publish --profile work --confirm --plan-id plan-...                                  # 第二步：用户确认后执行一次\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_ALREADY_USED, PLAN_DRIFTED, VIDEO_FILE_NOT_FOUND, VIDEO_FILE_TOO_LARGE, IMAGE_NOT_FOUND, MIX_NOT_FOUND, MIX_AMBIGUOUS, GAME_ANCHOR_NOT_FOUND, GAME_ANCHOR_AMBIGUOUS, POI_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
     )]
     Publish {
         #[command(flatten)]
@@ -1290,276 +1723,90 @@ pub enum VideoCommand {
         long_about = "Read a page of works from Douyin Creator Studio (`/janus/douyin/creator/pc/work_list`), including private, scheduled, reviewing, and published videos. Use this to verify publication state after `video publish` or on `WRITE_RESULT_UNKNOWN`.",
         after_help = "EXAMPLES:\n  doudou video works --profile work                       # 查看最新 20 条创作者作品\n  doudou video works --profile work --count 50 --cursor 0 # 指定分页数量与游标\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, PROTOCOL_SCHEMA_DRIFTED"
     )]
-    Works {
-        /// Profile signed in to Creator Studio.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
-        /// Creator Studio work status filter (0 = all works).
-        #[arg(long, default_value_t = 0, value_name = "STATUS")]
-        status: u64,
-        /// Number of works per page.
-        #[arg(long, default_value_t = 20, value_name = "N")]
-        count: u64,
-        /// Previous page's `max_cursor`, or 0 for the first page.
-        #[arg(long, default_value_t = 0, value_name = "CURSOR")]
-        cursor: u64,
-    },
+    Works(Box<VideoWorksArgs>),
     /// Fast Creator Studio comments query across all works or one work (supports unreplied/sort/replies).
     #[command(
         long_about = "Fast read-only query against Douyin Creator Studio's comment management APIs (`creator.douyin.com`) without visiting main-site `/video/<id>` pages.\n\nOmit `--aweme-id` to scan all recent works that have comments (skipping zero-comment works) and return a unified globally sorted comment feed in seconds. Pass `--filter unreplied` to pull only comments awaiting your reply, and `--include-replies` to attach nested reply threads.",
         after_help = "EXAMPLES:\n  doudou video comments --profile work                                           # 秒级拉取全账号有评论作品的最新评论\n  doudou video comments --profile work --filter unreplied --include-replies      # 仅拉取全部待回复评论及楼中楼回复\n  doudou video comments --profile work --aweme-id 7300000000000000000 --sort hot # 查看单个作品的热门评论\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_COMMENTS_FAILED, PROTOCOL_SCHEMA_DRIFTED, INVALID_PARAMS"
     )]
-    Comments {
-        /// Profile signed in to Creator Studio.
-        #[arg(
-            long,
-            value_name = "NAME",
-            help_heading = "Target",
-            help = "Profile signed in to Creator Studio / 已登录创作者中心的 Profile 名称"
-        )]
-        profile: String,
-        /// Optional single work `aweme_id`; omit to scan across all works with comments.
-        #[arg(
-            long = "aweme-id",
-            value_name = "AWEME_ID",
-            help_heading = "Target",
-            help = "Single work aweme_id (omit to scan across all commented works) / 指定作品 ID（省略则跨全账号有评论作品拉取）"
-        )]
-        aweme_id: Option<String>,
-        /// Comment status filter (`all`, `unreplied`, `question`, `disturb`).
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = CreatorCommentFilter::All,
-            help_heading = "Filter & Sort",
-            help = "Comment status filter / 评论状态筛选（all/unreplied/question/disturb）"
-        )]
-        filter: CreatorCommentFilter,
-        /// Commenter audience filter (`all`, `fans`, `friend`, `following`, `long`).
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = CreatorCommentCrowd::All,
-            help_heading = "Filter & Sort",
-            help = "Commenter audience filter / 评论人群筛选（all/fans/friend/following/long）"
-        )]
-        crowd: CreatorCommentCrowd,
-        /// Sort order (`latest`, `oldest`, `hot`, `smart`).
-        #[arg(
-            long,
-            value_enum,
-            default_value_t = CreatorCommentSort::Latest,
-            help_heading = "Filter & Sort",
-            help = "Sort order / 排序方式（latest/oldest/hot/smart）"
-        )]
-        sort: CreatorCommentSort,
-        /// Optional server-side keyword filter.
-        #[arg(
-            long,
-            default_value = "",
-            value_name = "TEXT",
-            help_heading = "Filter & Sort",
-            help = "Keyword filter matched by Creator Studio / 按关键词筛选评论"
-        )]
-        keyword: String,
-        /// Fetch nested reply threads for comments with replies.
-        #[arg(
-            long = "include-replies",
-            help_heading = "Pagination & Depth",
-            help = "Also fetch nested replies via Creator Studio reply API / 同时拉取楼中楼二级回复"
-        )]
-        include_replies: bool,
-        /// Comments per page per work (1..=50).
-        #[arg(
-            long,
-            default_value_t = 20,
-            value_name = "N",
-            help_heading = "Pagination & Depth",
-            help = "Comments per page (1..=50) / 每页拉取条数（1..=50）"
-        )]
-        count: u64,
-        /// Starting cursor when querying a single `--aweme-id`.
-        #[arg(
-            long,
-            default_value_t = 0,
-            value_name = "CURSOR",
-            help_heading = "Pagination & Depth",
-            help = "Starting cursor (single-work mode) / 起始游标（单作品模式）"
-        )]
-        cursor: u64,
-        /// Max comment pages to fetch per work (default: 1 in all-works mode, 5 in single-work mode).
-        #[arg(
-            long = "max-pages",
-            value_name = "N",
-            help_heading = "Pagination & Depth",
-            help = "Max comment pages per work (1..=50) / 每个作品最多翻页数（1..=50）"
-        )]
-        max_pages: Option<u64>,
-        /// Max commented works to scan when `--aweme-id` is omitted (1..=100).
-        #[arg(
-            long = "max-works",
-            default_value_t = 20,
-            value_name = "N",
-            help_heading = "Pagination & Depth",
-            help = "Max works with comments to scan in all-works mode (1..=100) / 全账号模式最多扫描的有评论作品数"
-        )]
-        max_works: u64,
-        /// Max reply pages per comment thread when `--include-replies` is enabled (1..=20).
-        #[arg(
-            long = "max-reply-pages",
-            default_value_t = 3,
-            value_name = "N",
-            help_heading = "Pagination & Depth",
-            help = "Max reply pages per thread when --include-replies is set / 每条主评论最多拉取的回复页数"
-        )]
-        max_reply_pages: u64,
-    },
+    Comments(Box<VideoCommentsArgs>),
     /// Collect a video's detail, optional cover image, and complete comment/reply tree.
     #[command(
         long_about = "Collect a video's detail metadata, optional cover image, and full root + nested reply comment tree into local storage with resumable checkpoints.\n\nReuses an active `www.douyin.com` page via direct in-page fetch without full page reloads when possible. Pass `--incremental` to stop early on already-collected history and skip complete reply threads; pass `--skip-cover` to skip downloading `cover.bin`.",
         after_help = "EXAMPLES:\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000\n  doudou video collect --profile work --sec-uid MS4w... --aweme-id 7300000000000000000 --incremental --skip-cover"
     )]
-    Collect {
-        /// Profile name.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
-
-        /// Author `sec_uid` from `identity resolve`.
-        #[arg(long = "sec-uid", value_name = "SEC_UID")]
-        sec_uid: String,
-
-        /// Target video `aweme_id`.
-        #[arg(long = "aweme-id", value_name = "AWEME_ID")]
-        aweme_id: String,
-
-        /// Maximum comment/reply pages to fetch.
-        #[arg(long = "max-pages", default_value_t = 1000, value_name = "N")]
-        max_pages: usize,
-
-        /// Stop early when reaching already-stored comments and skip unchanged reply threads.
-        #[arg(
-            long,
-            help = "Incremental refresh: stop early on known comments and skip already-complete reply threads / 增量采集（遇到已入库评论提前停止并跳过未变化楼中楼）"
-        )]
-        incremental: bool,
-
-        /// Skip downloading the video cover image (`cover.bin`).
-        #[arg(
-            long = "skip-cover",
-            help = "Skip downloading cover image bytes / 跳过封面图片下载以提速"
-        )]
-        skip_cover: bool,
-    },
-
-    /// Preview or confirm posting a top-level comment on a video.
+    Collect(Box<VideoCollectArgs>),
+    /// List Creator Studio mixes / playlists (read-only query for `--mix-id` / `--mix-name`).
     #[command(
-        after_help = "EXAMPLES:\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --text \"Great video!\"\n  doudou video comment --profile work --confirm --plan-id plan-..."
+        long_about = "Read the signed-in creator's mixes/playlists from Douyin Creator Studio (`/web/api/mix/list/`), including mix_id, mix_name, episode count, and play/collect metrics.",
+        after_help = "EXAMPLES:\n  doudou video mixes --profile work\n  doudou video mixes --profile work --count 50 --status 2\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, PROTOCOL_SCHEMA_DRIFTED"
     )]
-    Comment {
-        /// Profile name.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
-
-        /// Author `sec_uid`.
-        #[arg(long = "sec-uid", value_name = "SEC_UID")]
-        sec_uid: Option<String>,
-
-        /// Target video `aweme_id`.
-        #[arg(long = "aweme-id", value_name = "AWEME_ID")]
-        aweme_id: Option<String>,
-
-        /// Comment text body.
-        #[arg(long, value_name = "TEXT")]
-        text: Option<String>,
-
-        /// Execute a previously created comment write plan once (requires --plan-id).
-        #[arg(long)]
-        confirm: bool,
-
-        /// Single-use write plan ID returned by the preview step.
-        #[arg(long = "plan-id", value_name = "ID")]
-        plan_id: Option<String>,
-    },
-
-    /// Preview or confirm replying to an existing collected video comment.
+    Mixes(Box<VideoMixesArgs>),
+    /// Search or browse attachable Creator Studio game anchor tags (type `13017`, e.g. `魔兽世界`).
     #[command(
-        after_help = "EXAMPLES:\n  doudou video reply --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400... --text \"Thanks!\"\n  doudou video reply --profile work --confirm --plan-id plan-..."
+        visible_alias = "anchors",
+        long_about = "Search or browse attachable Creator Studio game anchor tags (`/webcast/gamecp/mount_page/search` and `game_list`). Pass `--query` (e.g. `魔兽世界`) to search by game name, or omit `--query` to list recommended games. Returned `anchor` objects can be passed to `video publish --game <name>` or `--anchor-json`.",
+        after_help = "EXAMPLES:\n  doudou video games --profile work --query \"魔兽世界\"\n  doudou video games --profile work --limit 20\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_GAME_SEARCH_FAILED, PROTOCOL_SCHEMA_DRIFTED"
     )]
-    Reply {
-        /// Profile name.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
-
-        /// Author `sec_uid`.
-        #[arg(long = "sec-uid", value_name = "SEC_UID")]
-        sec_uid: Option<String>,
-
-        /// Target video `aweme_id`.
-        #[arg(long = "aweme-id", value_name = "AWEME_ID")]
-        aweme_id: Option<String>,
-
-        /// Reply text body.
-        #[arg(long, value_name = "TEXT")]
-        text: Option<String>,
-
-        /// Target comment `cid` from collected video comments.
-        #[arg(long = "comment-id", value_name = "CID")]
-        comment_id: Option<String>,
-
-        /// Optional expected comment text used to detect drift before confirmation.
-        #[arg(long = "comment-text", value_name = "TEXT")]
-        comment_text: Option<String>,
-
-        /// Execute a previously created reply write plan once (requires --plan-id).
-        #[arg(long)]
-        confirm: bool,
-
-        /// Single-use write plan ID returned by the preview step.
-        #[arg(long = "plan-id", value_name = "ID")]
-        plan_id: Option<String>,
-    },
-
+    Games(Box<VideoGamesArgs>),
+    /// Search Creator Studio location POIs for video publishing (`--poi-id` / `--poi-query`).
+    #[command(
+        long_about = "Search Douyin location POIs (`/aweme/v1/poi/search/`) to inspect `poi_id`, `poi_name`, and address metadata before publishing.",
+        after_help = "EXAMPLES:\n  doudou video pois --profile work --query \"北京\"\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_POI_SEARCH_FAILED, INVALID_PARAMS, PROTOCOL_SCHEMA_DRIFTED"
+    )]
+    Pois(Box<VideoPoisArgs>),
+    /// Search Creator Studio hashtag suggestions and view counts.
+    #[command(
+        visible_alias = "hashtags",
+        long_about = "Query Douyin hashtag suggestions (`/aweme/v1/search/challengesug/`) to discover canonical hashtag names and `cid` values before publishing.",
+        after_help = "EXAMPLES:\n  doudou video tags --profile work --query \"魔兽世界\"\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, INVALID_PARAMS, PROTOCOL_SCHEMA_DRIFTED"
+    )]
+    Tags(Box<VideoTagsArgs>),
+    /// Fetch detailed Creator Studio metadata for a single work (including mix and anchor info).
+    #[command(
+        name = "item-info",
+        long_about = "Read a single Creator Studio work's full metadata (`/web/api/media/item/info/`), including attached `mix_info`, `anchor_info`, `statistics`, `status`, and `video_control`.",
+        after_help = "EXAMPLES:\n  doudou video item-info --profile work --aweme-id 7300000000000000000\n\nERROR CODES: VIDEO_TARGET_REQUIRED, CREATOR_AUTH_UNAVAILABLE, CREATOR_ITEM_INFO_FAILED, PROTOCOL_SCHEMA_DRIFTED"
+    )]
+    ItemInfo(Box<VideoItemInfoArgs>),
+    /// Preview or confirm deleting a Creator Studio work (two-phase write).
+    #[command(
+        long_about = "Delete a published or private work in Creator Studio (`/web/api/media/aweme/delete/`) using two-phase write confirmation with post-delete readback via `video works`.",
+        after_help = "EXAMPLES:\n  doudou video delete --profile work --aweme-id 7300000000000000000\n  doudou video delete --profile work --confirm --plan-id plan-...\n\nERROR CODES: VIDEO_TARGET_REQUIRED, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
+    )]
+    Delete(Box<VideoDeleteArgs>),
+    /// Preview or confirm posting a top-level comment (text, image, or text+image) on a video.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --text \"Great video!\"\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --image ./pic.png\n  doudou video comment --profile work --sec-uid MS4w... --aweme-id 7300... --text \"看图\" --image ./pic.png\n  doudou video comment --profile work --confirm --plan-id plan-..."
+    )]
+    Comment(Box<VideoCommentArgs>),
+    /// Preview or confirm replying (text, image, or text+image) to an existing collected video comment.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou video reply --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400... --text \"Thanks!\"\n  doudou video reply --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400... --image ./pic.png\n  doudou video reply --profile work --confirm --plan-id plan-..."
+    )]
+    Reply(Box<VideoReplyArgs>),
+    /// Preview or confirm deleting a video comment (optionally also blocking the commenter in Creator Studio).
+    #[command(
+        name = "comment-delete",
+        after_help = "EXAMPLES:\n  doudou video comment-delete --profile work --aweme-id 7300... --comment-id 7400...\n  doudou video comment-delete --profile work --aweme-id 7300... --comment-id 7400... --block\n  doudou video comment-delete --profile work --confirm --plan-id plan-..."
+    )]
+    CommentDelete(Box<VideoCommentDeleteArgs>),
+    /// Preview or confirm liking or unliking a video (two-phase write).
+    #[command(
+        after_help = "EXAMPLES:\n  doudou video digg --profile work --aweme-id 7300...\n  doudou video digg --profile work --aweme-id 7300... --unlike\n  doudou video digg --profile work --confirm --plan-id plan-..."
+    )]
+    Digg(Box<VideoDiggArgs>),
+    /// Preview or confirm favoriting (bookmarking) or unfavoriting a video (two-phase write).
+    #[command(
+        visible_alias = "bookmark",
+        after_help = "EXAMPLES:\n  doudou video favorite --profile work --aweme-id 7300...\n  doudou video favorite --profile work --aweme-id 7300... --unfavorite\n  doudou video favorite --profile work --confirm --plan-id plan-..."
+    )]
+    Favorite(Box<VideoFavoriteArgs>),
     /// Preview or confirm liking a collected video comment (verified by protocol read-back).
     #[command(
         after_help = "EXAMPLES:\n  doudou video like --profile work --sec-uid MS4w... --aweme-id 7300... --comment-id 7400...\n  doudou video like --profile work --confirm --plan-id plan-..."
     )]
-    Like {
-        /// Profile name.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
-
-        /// Author `sec_uid`.
-        #[arg(long = "sec-uid", value_name = "SEC_UID")]
-        sec_uid: Option<String>,
-
-        /// Target video `aweme_id`.
-        #[arg(long = "aweme-id", value_name = "AWEME_ID")]
-        aweme_id: Option<String>,
-
-        /// Target comment `cid` from collected video comments.
-        #[arg(long = "comment-id", value_name = "CID")]
-        comment_id: Option<String>,
-
-        /// Optional expected comment text used to detect drift before confirmation.
-        #[arg(long = "comment-text", value_name = "TEXT")]
-        comment_text: Option<String>,
-
-        /// Optional expected digg count used to detect drift before confirmation.
-        #[arg(long = "digg-count", value_name = "N")]
-        digg_count: Option<u64>,
-
-        /// Assert that the comment was already liked in the collected snapshot.
-        #[arg(long = "already-liked")]
-        already_liked: bool,
-
-        /// Execute a previously created like write plan once (requires --plan-id).
-        #[arg(long)]
-        confirm: bool,
-
-        /// Single-use write plan ID returned by the preview step.
-        #[arg(long = "plan-id", value_name = "ID")]
-        plan_id: Option<String>,
-    },
+    Like(Box<VideoLikeArgs>),
 }
 
 /// Arguments for `doudou page-doctor` / `ui-probe` / `diagnose`.

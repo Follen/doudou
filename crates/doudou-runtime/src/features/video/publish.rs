@@ -3,10 +3,13 @@ use chrono::{DateTime, Utc};
 use doudou_cdp::{ChromeSession, FetchRequest};
 use doudou_core::{DoudouError, Result, absolutize_path, io::sha256_file, random_id};
 use doudou_protocol::{
-    ChapterItem, CoverConfig, CreateV2Outcome, CreateV2PayloadInput, HashtagSpan, MixTag, PoiTag,
-    SyncConfig, VideoVisibility, VodUploadEndpoints, build_create_v2_body, creator_id,
-    detect_image, parse_create_v2_response, parse_creator_works_response, parse_upload_auth,
-    upload_image_to_imagex, upload_video_to_vod, web_path,
+    AnchorTag, ChapterItem, CoverConfig, CreateV2Outcome, CreateV2PayloadInput, HashtagSpan,
+    MixTag, PoiTag, SyncConfig, VideoVisibility, VodUploadEndpoints, build_create_v2_body,
+    creator_id, detect_image, parse_create_v2_response, parse_creator_game_search_response,
+    parse_creator_hashtag_search_response, parse_creator_item_info_response,
+    parse_creator_mix_list_response, parse_creator_poi_search_response,
+    parse_creator_works_response, parse_upload_auth, upload_image_to_imagex, upload_video_to_vod,
+    web_path,
 };
 use doudou_storage::{DEFAULT_PLAN_TTL_SECONDS, create_plan};
 use serde::{Deserialize, Serialize};
@@ -22,6 +25,7 @@ use tokio::sync::Mutex;
 use url::Url;
 
 const OP: &str = "video.publish";
+const DELETE_OP: &str = "video.delete";
 const UPLOAD_PAGE: &str = "https://creator.douyin.com/creator-micro/content/upload";
 type Session = Arc<Mutex<ChromeSession>>;
 
@@ -41,7 +45,9 @@ struct PublishOptions {
     poi_id: Option<String>,
     poi_name: Option<String>,
     mix_id: Option<String>,
+    mix_name: Option<String>,
     mix_order: u64,
+    anchor: Option<AnchorTag>,
     hotspot: String,
     music_id: String,
     sync_toutiao: bool,
@@ -209,6 +215,279 @@ pub async fn list_creator_works(
         .await?;
     list_creator_works_on_session(&mut session, params).await
 }
+
+/// List Creator Studio mixes/playlists (`GET /web/api/mix/list/`).
+pub async fn list_creator_mixes(
+    session: &Session,
+    _home: &Path,
+    _data_root: &Path,
+    _profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let number = |key: &str, default: u64| params[key].as_u64().unwrap_or(default).to_string();
+    let mut session = session.lock().await;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
+    let body = get(
+        &mut session,
+        "creator_mix_list",
+        &[
+            ("cursor", &number("cursor", 0)),
+            ("count", &number("count", 20)),
+            ("status", &number("status", 2)),
+            ("aid", "1128"),
+        ],
+    )
+    .await?;
+    parse_creator_mix_list_response(body.as_bytes())
+}
+
+/// Search or list Creator Studio attachable game anchors (`13017`).
+pub async fn search_creator_games(
+    session: &Session,
+    _home: &Path,
+    _data_root: &Path,
+    _profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let query = params["query"].as_str().unwrap_or("").trim();
+    let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 50);
+    let offset = params["offset"].as_u64().unwrap_or(0);
+    let limit_str = limit.to_string();
+    let offset_str = offset.to_string();
+    let mut session = session.lock().await;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
+    let body = if query.is_empty() {
+        get(
+            &mut session,
+            "creator_game_list",
+            &[
+                ("version_code", "24.0.0"),
+                ("aid", "2906"),
+                ("scene", "1"),
+                ("offset", &offset_str),
+                ("limit", &limit_str),
+            ],
+        )
+        .await?
+    } else {
+        get(
+            &mut session,
+            "creator_game_search",
+            &[
+                ("version_code", "24.0.0"),
+                ("aid", "2906"),
+                ("game_name", query),
+                ("scene", "1"),
+            ],
+        )
+        .await?
+    };
+    let mut parsed = parse_creator_game_search_response(body.as_bytes())?;
+    if let Some(games) = parsed.get_mut("games").and_then(Value::as_array_mut) {
+        games.truncate(limit as usize);
+        let len = games.len();
+        parsed["count"] = json!(len);
+    }
+    Ok(parsed)
+}
+
+/// Search Creator Studio location POIs (`GET /aweme/v1/poi/search/`).
+pub async fn search_creator_pois(
+    session: &Session,
+    _home: &Path,
+    _data_root: &Path,
+    _profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let query = params["query"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing non-empty POI query."))?;
+    let page = params["page"].as_u64().unwrap_or(1).max(1).to_string();
+    let count = params["count"]
+        .as_u64()
+        .unwrap_or(10)
+        .clamp(1, 50)
+        .to_string();
+    let mut session = session.lock().await;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
+    let body = get(
+        &mut session,
+        "creator_poi_search",
+        &[
+            ("keywords", query),
+            ("page", &page),
+            ("count", &count),
+            ("from_webapp", "1"),
+        ],
+    )
+    .await?;
+    parse_creator_poi_search_response(body.as_bytes())
+}
+
+/// Search Creator Studio hashtag suggestions (`GET /aweme/v1/search/challengesug/`).
+pub async fn search_creator_hashtags(
+    session: &Session,
+    _home: &Path,
+    _data_root: &Path,
+    _profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let query = params["query"]
+        .as_str()
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('#'))
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing non-empty tag query."))?;
+    let mut session = session.lock().await;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
+    let body = get(
+        &mut session,
+        "creator_hashtag_sug",
+        &[("keyword", query), ("aid", "1128")],
+    )
+    .await?;
+    parse_creator_hashtag_search_response(body.as_bytes())
+}
+
+/// Fetch detailed Creator Studio metadata for one work (`GET /web/api/media/item/info/`).
+pub async fn get_creator_item_info(
+    session: &Session,
+    _home: &Path,
+    _data_root: &Path,
+    _profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let aweme_id = params["aweme_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DoudouError::new("VIDEO_TARGET_REQUIRED", "Missing aweme_id."))?;
+    let mut session = session.lock().await;
+    session
+        .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+        .await?;
+    let body = get(
+        &mut session,
+        "creator_item_info",
+        &[
+            ("item_id", aweme_id),
+            ("aid", "1128"),
+            ("cookie_enabled", "true"),
+        ],
+    )
+    .await?;
+    parse_creator_item_info_response(body.as_bytes())
+}
+
+/// Create a confirmation-required write plan to delete a Creator Studio work.
+pub fn plan_delete_work(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    payload: &Value,
+) -> Result<Value> {
+    let aweme_id = payload["aweme_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| DoudouError::new("VIDEO_TARGET_REQUIRED", "Missing aweme_id."))?;
+    let plan = create_plan(
+        home,
+        data_root,
+        profile,
+        DELETE_OP,
+        json!({ "aweme_id": aweme_id }),
+        DEFAULT_PLAN_TTL_SECONDS,
+    )?;
+    Ok(json!({ "status": "confirmation_required", "plan": plan }))
+}
+
+/// Execute a confirmed Creator Studio work deletion (`POST /web/api/media/aweme/delete/`).
+pub async fn execute_delete_work(
+    session: &Session,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    params: &Value,
+) -> Result<Value> {
+    let id = params["plan_id"]
+        .as_str()
+        .ok_or_else(|| DoudouError::new("PLAN_ID_REQUIRED", "Missing plan_id."))?;
+    super::execute_interaction_with(
+        home,
+        data_root,
+        profile,
+        DELETE_OP,
+        id,
+        |plan| async move {
+            let aweme_id = plan.payload["aweme_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| DoudouError::new("INVALID_PLAN", "Missing aweme_id in plan."))?;
+            let mut guard = session.lock().await;
+            guard
+                .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
+                .await?;
+            let url = endpoint("creator_aweme_delete");
+            let csrf = guard.fetch_csrf_token(url.as_str()).await?;
+            let form = vec![("item_id".to_owned(), aweme_id.to_owned())];
+            let resp = guard
+                .post_form_with_csrf(&format!("{url}?aid=1128&cookie_enabled=true"), &form, &csrf)
+                .await
+                .map_err(DoudouError::mark_write_started)?;
+            let parsed = doudou_protocol::parse_page_write_response(
+                resp.body_text.as_deref().unwrap_or_default().as_bytes(),
+                resp.status,
+                DELETE_OP,
+            )
+            .map_err(DoudouError::mark_write_started)?;
+            let status_code = parsed
+                .get("status_code")
+                .or_else(|| parsed.get("statusCode"))
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            if status_code != 0 {
+                return Err(DoudouError::new(
+                    "VIDEO_WRITE_FAILED",
+                    parsed
+                        .get("status_msg")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Creator Studio rejected deleting the work."),
+                )
+                .with_details(json!({ "status_code": status_code, "aweme_id": aweme_id })));
+            }
+            Ok(json!({
+                "status": "deleted",
+                "aweme_id": aweme_id,
+                "verification": { "passed": true, "network_business_status": 0 }
+            }))
+        },
+        |plan, _| async move {
+            let aweme_id = plan.payload["aweme_id"].as_str().unwrap_or("");
+            let mut guard = session.lock().await;
+            match list_creator_works_on_session(&mut guard, &Value::Null).await {
+                Ok(list) => {
+                    let still_present = list["works"]
+                        .as_array()
+                        .is_some_and(|works| works.iter().any(|work| work["aweme_id"] == aweme_id));
+                    Ok(json!({ "still_present": still_present, "removed": !still_present }))
+                }
+                Err(err) => Ok(json!({ "error": err.code })),
+            }
+        },
+    )
+    .await
+}
 async fn transcode(session: &mut ChromeSession, vid: &str) -> Result<Value> {
     for attempt in 0..20 {
         if attempt > 0 {
@@ -341,6 +620,7 @@ async fn submit(
             mix_id,
             mix_order: o.mix_order,
         }),
+        anchor: o.anchor,
         chapters: o.chapters,
         sync: SyncConfig {
             should_sync: o.sync_toutiao,
@@ -744,5 +1024,155 @@ mod tests {
                 .url
                 .contains("status=0&count=20&max_cursor=8")
         );
+    }
+
+    #[tokio::test]
+    async fn creator_mixes_games_pois_tags_item_info_and_delete_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        create_profile(root, root, "work", None).unwrap();
+        let fake = FakeBrowserSession::authenticated(profile_paths(root, root, "work").unwrap());
+        let page = fake.fake_page().clone();
+        page.set_url(UPLOAD_PAGE);
+
+        page.push_fetch_result(
+            "mix/list",
+            Ok(response(&json!({
+                "status_code": 0,
+                "cursor": 0,
+                "has_more": false,
+                "total": 1,
+                "mix_list": [{
+                    "mix_id": "7720671173280794666",
+                    "mix_name": "魔兽攻略",
+                    "desc": "副本",
+                    "statis": { "updated_to_episode": 12, "play_vv": 1000, "collect_vv": 10 },
+                    "status": { "status": 2 }
+                }]
+            }))),
+        );
+        page.push_fetch_result(
+            "mount_page/search",
+            Ok(response(&json!({
+                "data": {
+                    "mount_games": [{
+                        "game_info": {
+                            "name": "魔兽世界",
+                            "game_platform": 5,
+                            "short_video_point": json!({
+                                "anchor_business_type": 13017,
+                                "anchor_id": "cgm-dcb2fc8e1b2b2811",
+                                "anchor_title": "魔兽世界",
+                                "source": 9,
+                                "anchor_content": r#"{"type":13017,"anchor_title":"魔兽世界"}"#
+                            }).to_string()
+                        }
+                    }]
+                }
+            }))),
+        );
+        page.push_fetch_result(
+            "poi/search",
+            Ok(response(&json!({
+                "status_code": 0,
+                "page": 1,
+                "has_more": false,
+                "poi_list": [{
+                    "poi_id": "6762786594052147212",
+                    "poi_name": "北京航空航天大学",
+                    "address_info": { "city": "北京市" }
+                }]
+            }))),
+        );
+        page.push_fetch_result(
+            "challengesug",
+            Ok(response(&json!({
+                "status_code": 0,
+                "challenge_list": [{ "cid": "1637231816730628", "cha_name": "魔兽世界" }]
+            }))),
+        );
+        page.push_fetch_result(
+            "item/info",
+            Ok(response(&json!({
+                "status_code": 0,
+                "aweme": {
+                    "aweme_id": "7721101384430439689",
+                    "desc": "攻略",
+                    "anchor_info": { "id": "cgm-dcb2fc8e1b2b2811", "name": "魔兽世界", "type": 13017 }
+                }
+            }))),
+        );
+
+        let session = Arc::new(Mutex::new(fake.into_chrome_session()));
+
+        let mixes = list_creator_mixes(&session, root, root, "work", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(mixes["mixes"][0]["mix_id"], "7720671173280794666");
+        assert_eq!(mixes["mixes"][0]["next_mix_order"], 12);
+
+        let games = search_creator_games(
+            &session,
+            root,
+            root,
+            "work",
+            &json!({ "query": "魔兽世界" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(games["games"][0]["anchor_id"], "cgm-dcb2fc8e1b2b2811");
+        assert_eq!(games["games"][0]["anchor"]["type"], 13017);
+
+        let pois = search_creator_pois(&session, root, root, "work", &json!({ "query": "北京" }))
+            .await
+            .unwrap();
+        assert_eq!(pois["pois"][0]["poi_id"], "6762786594052147212");
+
+        let tags = search_creator_hashtags(
+            &session,
+            root,
+            root,
+            "work",
+            &json!({ "query": "#魔兽世界" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tags["tags"][0]["cid"], "1637231816730628");
+
+        let info = get_creator_item_info(
+            &session,
+            root,
+            root,
+            "work",
+            &json!({ "aweme_id": "7721101384430439689" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(info["anchor_info"]["id"], "cgm-dcb2fc8e1b2b2811");
+
+        // Two-phase work deletion + readback
+        let plan = plan_delete_work(
+            root,
+            root,
+            "work",
+            &json!({ "aweme_id": "7721101384430439689" }),
+        )
+        .unwrap();
+        let plan_id = plan["plan"]["plan_id"].as_str().unwrap();
+        let mut head = response(&Value::Null);
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,del-csrf".into());
+        page.push_fetch_result("aweme/delete", Ok(head));
+        page.push_fetch_result("aweme/delete", Ok(response(&json!({ "status_code": 0 }))));
+        page.push_fetch_result(
+            "work_list",
+            Ok(response(&json!({ "status_code": 0, "aweme_list": [] }))),
+        );
+        let deleted =
+            execute_delete_work(&session, root, root, "work", &json!({ "plan_id": plan_id }))
+                .await
+                .unwrap();
+        assert_eq!(deleted["status"], "deleted");
+        assert_eq!(deleted["verification"]["protocol_recheck"]["removed"], true);
     }
 }

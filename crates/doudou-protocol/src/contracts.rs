@@ -25,6 +25,8 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "creator_comment_reply" => {
             Some("/web/api/third_party/aweme/api/comment/read/aweme/v1/web/comment/list/reply/")
         }
+        "creator_comment_publish" => Some("/aweme/janus/creator/comment/aweme/v1/comment/publish/"),
+        "creator_comment_digg" => Some("/aweme/janus/creator/comment/aweme/v1/web/comment/digg/"),
         "creator_comment_multi_delete" => {
             Some("/aweme/janus/creator/comment/aweme/v1/web/comment/multi_delete/")
         }
@@ -32,14 +34,14 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "creator_hashtag_sug" => Some("/aweme/v1/search/challengesug/"),
         "video_list" => Some("/aweme/v1/web/aweme/post/"),
         "video_detail" => Some("/aweme/v1/web/aweme/detail/"),
-        "video_digg" => Some("/aweme/v1/web/commit/item/digg/"),
+        "video_digg" => Some("/aweme/v1/web/commit/item/digg"),
         "video_collect" => Some("/aweme/v1/web/aweme/collect/"),
         "comment_root" => Some("/aweme/v1/web/comment/list/"),
         "comment_reply" => Some("/aweme/v1/web/comment/list/reply/"),
-        "comment_publish" => Some("/aweme/v1/web/comment/publish/"),
+        "comment_publish" => Some("/aweme/v1/web/comment/publish"),
         "comment_upload_auth" => Some("/aweme/v1/web/comment/upload/auth/"),
-        "comment_digg" => Some("/aweme/v1/web/comment/digg/"),
-        "comment_delete" => Some("/aweme/v1/web/comment/delete/"),
+        "comment_digg" => Some("/aweme/v1/web/comment/digg"),
+        "comment_delete" => Some("/aweme/v1/web/comment/delete"),
         "user_info" => Some("/aweme/v1/web/im/user/info/"),
         _ => None,
     }

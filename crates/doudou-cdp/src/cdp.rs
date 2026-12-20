@@ -395,6 +395,21 @@ impl FetchRequest {
     }
 }
 
+/// Return `true` when `headers` indicate a UTF-8 text request body (`form`, `json`, or `text/*`)
+/// that should be passed as a JavaScript `string` to `fetch()` so in-page security SDK interceptors
+/// (such as Douyin's `bdms`/`secsdk` body hashers) receive the same body representation as `axios`.
+pub(crate) fn is_text_content_type(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("application/json")
+                || ct.starts_with("text/")
+        })
+}
+
 /// Result returned by in-page `fetch()`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchResponse {
@@ -1710,11 +1725,13 @@ impl CdpPageOps for CdpPage {
     }
 
     async fn fetch_in_page(&self, request: &FetchRequest) -> Result<FetchResponse> {
+        let text_body = is_text_content_type(&request.headers);
         let payload = serde_json::to_string(&json!({
             "url": request.url,
             "method": request.method,
             "headers": request.headers,
             "bodyBase64": request.body_base64,
+            "textBody": text_body,
             "timeoutMs": request.timeout_ms,
             "wantText": matches!(request.response_kind, FetchResponseKind::Text | FetchResponseKind::Both),
             "wantBase64": matches!(request.response_kind, FetchResponseKind::Binary | FetchResponseKind::Both),
@@ -1746,7 +1763,7 @@ impl CdpPageOps for CdpPage {
       const raw = atob(req.bodyBase64);
       const bytes = new Uint8Array(raw.length);
       for (let i = 0; i < raw.length; i += 1) bytes[i] = raw.charCodeAt(i);
-      init.body = bytes;
+      init.body = req.textBody ? new TextDecoder('utf-8').decode(bytes) : bytes;
     }}
     const resp = await fetch(req.url, init);
     const headers = {{}};
@@ -2529,6 +2546,15 @@ mod tests {
         let form = form.with_header("Accept", "text/plain");
         assert_eq!(form.headers.len(), 2);
         assert_eq!(form.headers["accept"], "text/plain");
+        assert!(is_text_content_type(&form.headers));
+        let json_req = FetchRequest::post_bytes("https://example.org/j", "application/json", b"{}");
+        assert!(is_text_content_type(&json_req.headers));
+        let proto_req = FetchRequest::post_bytes(
+            "https://example.org/pb",
+            "application/x-protobuf",
+            &[1, 2, 3],
+        );
+        assert!(!is_text_content_type(&proto_req.headers));
     }
 
     /// Spawn a local mock CDP WebSocket server that records every received method and responds

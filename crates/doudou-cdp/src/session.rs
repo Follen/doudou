@@ -314,6 +314,7 @@ pub struct ChromeSession {
     context_generation: u64,
     navigation_generation: u64,
     pointer_primed_generation: Option<u64>,
+    web_write_ready_generation: Option<u64>,
     verified_session_generation: Option<u64>,
     mode_transition_count: u64,
     last_transition: Option<ModeTransition>,
@@ -349,6 +350,7 @@ impl ChromeSession {
             context_generation: 0,
             navigation_generation: 0,
             pointer_primed_generation: None,
+            web_write_ready_generation: None,
             verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
@@ -371,6 +373,7 @@ impl ChromeSession {
             context_generation: 1,
             navigation_generation: 0,
             pointer_primed_generation: None,
+            web_write_ready_generation: None,
             verified_session_generation: None,
             mode_transition_count: 0,
             last_transition: None,
@@ -538,6 +541,7 @@ impl ChromeSession {
             .await?;
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         self.pointer_primed_generation = None;
+        self.web_write_ready_generation = None;
         let title = page.title().await.unwrap_or_default();
         Ok(NavigationResult { url, title })
     }
@@ -575,6 +579,38 @@ impl ChromeSession {
             }
         }
         self.pointer_primed_generation = Some(self.navigation_generation);
+        Ok(())
+    }
+
+    /// Wait for the active Douyin web document to finish loading (`document.readyState === 'complete'`
+    /// observed in the isolated world) so async security SDKs (`SecureSDK` / `bd-ticket-guard` and
+    /// `bdms`) finish installing their request hooks, and prime native pointer telemetry once per
+    /// navigation before issuing any Web API write handshake or POST.
+    pub async fn ensure_web_write_ready(&mut self) -> Result<()> {
+        if self.web_write_ready_generation == Some(self.navigation_generation) {
+            return self.ensure_pointer_telemetry().await;
+        }
+        if !self.fake_backend {
+            let page = self.ensure_page().await?;
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                let complete = page
+                    .eval_json("document.readyState === 'complete'", EvalWorld::Isolated)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if complete {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            // Brief settle after `load` so async `SecureSDK` (`bd-ticket-guard`) finishes wrapping
+            // `window.fetch` / `XMLHttpRequest` before the first CSRF HEAD and write POST.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        self.ensure_pointer_telemetry().await?;
+        self.web_write_ready_generation = Some(self.navigation_generation);
         Ok(())
     }
 
@@ -962,6 +998,15 @@ impl ChromeSession {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("x-ware-csrf-token"))
             .map_or("", |(_, v)| v.as_str());
+        let csrf_status = raw_header
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 16 && s.is_ascii());
+        let has_logid = resp
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("x-tt-logid") && !v.trim().is_empty());
         let token = raw_header
             .split(',')
             .nth(1)
@@ -976,6 +1021,8 @@ impl ChromeSession {
             .with_details(json!({
                 "url": endpoint_url,
                 "http_status": resp.status,
+                "csrf_status": csrf_status,
+                "has_logid": has_logid,
             }))),
         }
     }
@@ -994,6 +1041,7 @@ impl ChromeSession {
         self.submit_once(&request).await
     }
 
+    /// Send an in-page JSON `POST` carrying `x-secsdk-csrf-token` exactly once without retries.
     pub async fn post_json_with_csrf(
         &mut self,
         url: &str,
@@ -1004,6 +1052,16 @@ impl ChromeSession {
             .with_response_kind(crate::cdp::FetchResponseKind::Text)
             .with_header("accept", "application/json, text/plain, */*")
             .with_header("x-secsdk-csrf-token", csrf_token)
+            .with_no_redirect();
+        self.submit_once(&request).await
+    }
+
+    /// Send an in-page JSON `POST` once without retries using the active page's authenticated
+    /// session cookies (used for Creator Studio Janus comment endpoints where `HEAD` is 404).
+    pub async fn post_json_once(&mut self, url: &str, body_json: &str) -> Result<FetchResponse> {
+        let request = FetchRequest::post_bytes(url, "application/json", body_json.as_bytes())
+            .with_response_kind(crate::cdp::FetchResponseKind::Text)
+            .with_header("accept", "application/json, text/plain, */*")
             .with_no_redirect();
         self.submit_once(&request).await
     }
@@ -1199,6 +1257,7 @@ impl ChromeSession {
     async fn close_browser_only(&mut self) -> Result<()> {
         self.verified_session_generation = None;
         self.pointer_primed_generation = None;
+        self.web_write_ready_generation = None;
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         if let Some(page) = self.page.take() {
             let _ = page.close().await;

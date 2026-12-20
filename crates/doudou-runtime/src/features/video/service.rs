@@ -10,18 +10,20 @@ use std::sync::{Arc, LazyLock};
 use doudou_cdp::{AuthPolicy, ChromeSession, FetchRequest};
 use doudou_core::{DoudouError, IdentityCache, Result, absolutize_path, io::sha256_file};
 use doudou_protocol::{
-    CommentImageAttachment, VodUploadEndpoints, build_comment_delete_form, build_comment_digg_form,
-    build_comment_publish_form_with_image, build_video_collect_form, build_video_digg_form,
-    build_web_api_url, detect_image, parse_comment_upload_auth, parse_page_write_response,
-    response_comment, upload_image_to_imagex, web_path,
+    CommentImageAttachment, PageWriteResponseContext, VodUploadEndpoints,
+    build_comment_delete_form, build_comment_digg_form, build_comment_publish_form_with_image,
+    build_video_collect_form, build_video_digg_form, build_web_api_url, detect_image,
+    parse_comment_upload_auth, parse_page_write_response_with_context, response_comment,
+    upload_image_to_imagex, web_path,
 };
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, WritePlan, complete_plan,
     confirm_plan, create_plan, load_plan, read_video_comments, write_receipt,
 };
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::Mutex as AsyncMutex;
+use url::Url;
 
 use crate::features::chat::service::PlanExecutionGuard;
 use crate::reads::video::{
@@ -797,6 +799,233 @@ async fn upload_comment_image(
     })
 }
 
+/// Read-only Creator Studio ownership probe: returns the signed-in creator's `sec_uid`
+/// when the active page is on `https://creator.douyin.com/` and `creator_user_info` succeeds.
+async fn creator_session_sec_uid(session: &mut ChromeSession) -> Option<String> {
+    let path = web_path("creator_user_info").unwrap_or("/web/api/media/user/info/");
+    let url = format!("https://creator.douyin.com{path}?device_platform=web");
+    let resp = session
+        .page_fetch(&FetchRequest::get_text(&url))
+        .await
+        .ok()?;
+    let body = resp.body_text.filter(|_| resp.ok)?;
+    let parsed: Value = serde_json::from_str(&body).ok()?;
+    let status_code = parsed
+        .get("status_code")
+        .or_else(|| parsed.get("statusCode"))
+        .and_then(Value::as_i64);
+    if status_code.is_some_and(|code| code != 0) {
+        return None;
+    }
+    [
+        "/sec_uid",
+        "/user/sec_uid",
+        "/data/sec_uid",
+        "/data/user/sec_uid",
+        "/user_info/sec_uid",
+        "/user_profile/sec_uid",
+    ]
+    .iter()
+    .find_map(|ptr| {
+        parsed
+            .pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn finalize_comment_write_result(
+    plan_id: &str,
+    operation: &str,
+    target: &Value,
+    text: &str,
+    uploaded_image: Option<&CommentImageAttachment>,
+    parsed: &Map<String, Value>,
+    write_origin: &str,
+) -> Result<Value> {
+    if parsed
+        .get("status_code")
+        .or_else(|| parsed.get("statusCode"))
+        .and_then(Value::as_i64)
+        != Some(0)
+    {
+        return Err(DoudouError::new(
+            "WRITE_RESULT_UNKNOWN",
+            "The write response did not confirm business status zero.",
+        )
+        .mark_write_started());
+    }
+    let mut result = json!({
+        "plan_id": plan_id,
+        "target": target,
+        "dom_operations": 0,
+        "protocol_direct": true,
+        "write_origin": write_origin,
+        "verification": {"passed": true, "network_business_status": 0}
+    });
+    if operation == "video.comment.like" {
+        result["status"] = json!("liked");
+        result["verification"]["authoritative"] = json!(true);
+        result["verification"]["source"] = json!("protocol_write_response");
+        return Ok(result);
+    }
+    let comment = response_comment(parsed);
+    let cid = value_as_string(comment.and_then(|c| c.get("cid")));
+    let actual_text = comment
+        .and_then(|c| c.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if cid.trim().is_empty()
+        || !comment_text_matches_with_image(actual_text, text, uploaded_image.is_some())
+    {
+        return Err(DoudouError::new(
+            "WRITE_RESULT_UNKNOWN",
+            "The write response did not contain the confirmed comment.",
+        )
+        .mark_write_started());
+    }
+    let mut created = json!({"cid": cid, "text": actual_text});
+    if let Some(img) = uploaded_image {
+        created["image_uri"] = json!(img.uri);
+        created["image_width"] = json!(img.width);
+        created["image_height"] = json!(img.height);
+        created["image_format"] = json!(img.format);
+    }
+    result["created_comment"] = created;
+    result["status"] = json!(if operation == "video.comment.create" {
+        "created"
+    } else {
+        "replied"
+    });
+    Ok(result)
+}
+
+async fn submit_creator_comment_interaction(
+    session: &mut ChromeSession,
+    plan: &WritePlan,
+    aweme_id: &str,
+    cid: &str,
+    text: &str,
+) -> Result<Value> {
+    let operation = plan.operation.as_str();
+    session.ensure_web_write_ready().await?;
+
+    let (path, mut query_pairs, body, target) = match operation {
+        "video.comment.create" | "video.comment.reply" => {
+            let reply_id = value_as_string(plan.payload.pointer("/comment/reply_id"));
+            let mut target = json!({"aweme_id": aweme_id, "text": text});
+            let (root, parent) = if operation == "video.comment.reply" {
+                let (root, parent) = reply_target(cid, &reply_id);
+                target["comment_id"] = json!(root);
+                if let Some(parent) = parent {
+                    target["reply_to_reply_id"] = json!(parent);
+                }
+                (Some(root), parent)
+            } else {
+                (None, None)
+            };
+            let mut query = vec![
+                ("aweme_id".to_owned(), aweme_id.to_owned()),
+                ("text".to_owned(), text.to_owned()),
+                ("channel_id".to_owned(), "618".to_owned()),
+            ];
+            let mut body_obj = Map::new();
+            body_obj.insert("aweme_id".to_owned(), json!(aweme_id));
+            body_obj.insert("text".to_owned(), json!(text));
+            body_obj.insert("channel_id".to_owned(), json!(618));
+            if let Some(root_id) = root {
+                query.push(("reply_id".to_owned(), root_id.to_owned()));
+                body_obj.insert("reply_id".to_owned(), json!(root_id));
+            }
+            if let Some(parent_id) = parent {
+                query.push(("reply_to_reply_id".to_owned(), parent_id.to_owned()));
+                body_obj.insert("reply_to_reply_id".to_owned(), json!(parent_id));
+            }
+            (
+                web_path("creator_comment_publish")
+                    .unwrap_or("/aweme/janus/creator/comment/aweme/v1/comment/publish/"),
+                query,
+                Value::Object(body_obj).to_string(),
+                target,
+            )
+        }
+        "video.comment.like" => {
+            let query = vec![
+                ("cid".to_owned(), cid.to_owned()),
+                ("aweme_id".to_owned(), aweme_id.to_owned()),
+                ("digg_type".to_owned(), "1".to_owned()),
+                ("channel_id".to_owned(), "618".to_owned()),
+            ];
+            let body = json!({
+                "cid": cid,
+                "aweme_id": aweme_id,
+                "digg_type": 1,
+                "channel_id": 618,
+            })
+            .to_string();
+            (
+                web_path("creator_comment_digg")
+                    .unwrap_or("/aweme/janus/creator/comment/aweme/v1/web/comment/digg/"),
+                query,
+                body,
+                json!({"aweme_id": aweme_id, "comment_id": cid, "digg_type": "1"}),
+            )
+        }
+        _ => {
+            return Err(DoudouError::new(
+                "INVALID_PLAN",
+                "Unsupported Creator Studio comment interaction.",
+            ));
+        }
+    };
+
+    query_pairs.push(("aid".to_owned(), "2906".to_owned()));
+    query_pairs.push(("device_platform".to_owned(), "webapp".to_owned()));
+    let mut url =
+        Url::parse(&format!("https://creator.douyin.com{path}")).expect("valid creator url");
+    {
+        let mut ser = url.query_pairs_mut();
+        for (k, v) in &query_pairs {
+            ser.append_pair(k, v);
+        }
+    }
+
+    // Irreversible once-only POST on Creator Studio: never fall back to main site after dispatch.
+    let response = session
+        .post_json_once(url.as_str(), &body)
+        .await
+        .map_err(DoudouError::mark_write_started)?;
+    let parsed = parse_page_write_response_with_context(
+        response.body_text.as_deref().unwrap_or("").as_bytes(),
+        response.status,
+        operation,
+        PageWriteResponseContext {
+            endpoint_path: Some(path),
+            response_headers: Some(&response.headers),
+        },
+    )
+    .map_err(DoudouError::mark_write_started)?;
+
+    finalize_comment_write_result(
+        &plan.plan_id,
+        operation,
+        &target,
+        text,
+        None,
+        &parsed,
+        "creator_studio",
+    )
+}
+
+struct WebInteractionSpec<'a> {
+    path: &'a str,
+    extra_query: &'a [(&'a str, &'a str)],
+    form: Vec<(String, String)>,
+    target: Value,
+}
+
 async fn submit_interaction(
     session: &mut ChromeSession,
     plan: &WritePlan,
@@ -864,10 +1093,14 @@ async fn submit_interaction(
             .post_json_with_csrf(&post_url, &body, &csrf)
             .await
             .map_err(DoudouError::mark_write_started)?;
-        let parsed = parse_page_write_response(
+        let parsed = parse_page_write_response_with_context(
             response.body_text.as_deref().unwrap_or("").as_bytes(),
             response.status,
             operation,
+            PageWriteResponseContext {
+                endpoint_path: Some(path),
+                response_headers: Some(&response.headers),
+            },
         )
         .map_err(DoudouError::mark_write_started)?;
         if parsed
@@ -922,6 +1155,30 @@ async fn submit_interaction(
         ));
     }
 
+    // Fast creator-owned comment write path: when already on Creator Studio and the active
+    // creator session owns the target `sec_uid` (verified read-only via `creator_user_info`),
+    // submit text comment create/reply/like directly through Creator Studio's Janus API.
+    if matches!(
+        operation,
+        "video.comment.create" | "video.comment.reply" | "video.comment.like"
+    ) && image_path.is_none()
+    {
+        let plan_sec_uid = payload["sec_uid"].as_str().unwrap_or("").trim();
+        if !plan_sec_uid.is_empty()
+            && session
+                .ensure_page()
+                .await?
+                .current_url()
+                .await?
+                .starts_with("https://creator.douyin.com/")
+            && creator_session_sec_uid(session)
+                .await
+                .is_some_and(|creator_uid| creator_uid == plan_sec_uid)
+        {
+            return submit_creator_comment_interaction(session, plan, aweme_id, &cid, text).await;
+        }
+    }
+
     session.ensure_authenticated(AuthPolicy::FailFast).await?;
     let video_url = format!("https://www.douyin.com/video/{aweme_id}");
     let on_video = |url: &str| {
@@ -937,6 +1194,7 @@ async fn submit_interaction(
             "Navigation did not reach the confirmed video.",
         ));
     }
+    session.ensure_web_write_ready().await?;
 
     let uploaded_image = if let Some(path) = image_path.as_deref() {
         Some(upload_comment_image(session, path, &image_format_hint, endpoints_override).await?)
@@ -944,7 +1202,7 @@ async fn submit_interaction(
         None
     };
 
-    let (path, form, target) = match operation {
+    let spec = match operation {
         "video.comment.create" | "video.comment.reply" => {
             let reply_id = value_as_string(payload.pointer("/comment/reply_id"));
             let mut target = json!({"aweme_id": aweme_id, "text": text});
@@ -961,9 +1219,10 @@ async fn submit_interaction(
             } else {
                 (None, None)
             };
-            (
-                web_path("comment_publish").unwrap_or("/aweme/v1/web/comment/publish/"),
-                build_comment_publish_form_with_image(
+            WebInteractionSpec {
+                path: web_path("comment_publish").unwrap_or("/aweme/v1/web/comment/publish"),
+                extra_query: &[("app_name", "aweme"), ("update_version_code", "170400")],
+                form: build_comment_publish_form_with_image(
                     aweme_id,
                     text,
                     root,
@@ -971,33 +1230,37 @@ async fn submit_interaction(
                     uploaded_image.as_ref(),
                 ),
                 target,
-            )
+            }
         }
-        "video.comment.like" => (
-            web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg/"),
-            build_comment_digg_form(aweme_id, &cid, true),
-            json!({"aweme_id": aweme_id, "comment_id": cid, "digg_type": "1"}),
-        ),
-        "video.comment.delete" => (
-            web_path("comment_delete").unwrap_or("/aweme/v1/web/comment/delete/"),
-            build_comment_delete_form(&cid),
-            json!({"aweme_id": aweme_id, "comment_id": cid, "block": false}),
-        ),
+        "video.comment.like" => WebInteractionSpec {
+            path: web_path("comment_digg").unwrap_or("/aweme/v1/web/comment/digg"),
+            extra_query: &[("app_name", "aweme"), ("update_version_code", "170400")],
+            form: build_comment_digg_form(aweme_id, &cid, true),
+            target: json!({"aweme_id": aweme_id, "comment_id": cid, "digg_type": "1"}),
+        },
+        "video.comment.delete" => WebInteractionSpec {
+            path: web_path("comment_delete").unwrap_or("/aweme/v1/web/comment/delete"),
+            extra_query: &[("app_name", "aweme"), ("update_version_code", "170400")],
+            form: build_comment_delete_form(&cid),
+            target: json!({"aweme_id": aweme_id, "comment_id": cid, "block": false}),
+        },
         "video.digg" => {
             let like = payload["like"].as_bool().unwrap_or(true);
-            (
-                web_path("video_digg").unwrap_or("/aweme/v1/web/commit/item/digg/"),
-                build_video_digg_form(aweme_id, like),
-                json!({"aweme_id": aweme_id, "like": like}),
-            )
+            WebInteractionSpec {
+                path: web_path("video_digg").unwrap_or("/aweme/v1/web/commit/item/digg"),
+                extra_query: &[],
+                form: build_video_digg_form(aweme_id, like),
+                target: json!({"aweme_id": aweme_id, "like": like}),
+            }
         }
         "video.favorite" => {
             let collect = payload["collect"].as_bool().unwrap_or(true);
-            (
-                web_path("video_collect").unwrap_or("/aweme/v1/web/aweme/collect/"),
-                build_video_collect_form(aweme_id, collect),
-                json!({"aweme_id": aweme_id, "collect": collect}),
-            )
+            WebInteractionSpec {
+                path: web_path("video_collect").unwrap_or("/aweme/v1/web/aweme/collect/"),
+                extra_query: &[],
+                form: build_video_collect_form(aweme_id, collect),
+                target: json!({"aweme_id": aweme_id, "collect": collect}),
+            }
         }
         _ => {
             return Err(DoudouError::new(
@@ -1006,8 +1269,14 @@ async fn submit_interaction(
             ));
         }
     };
+    let WebInteractionSpec {
+        path,
+        extra_query,
+        form,
+        target,
+    } = spec;
 
-    let url = build_web_api_url(path, &[]);
+    let url = build_web_api_url(path, extra_query);
     let csrf = session
         .fetch_csrf_token(&format!("https://www.douyin.com{path}"))
         .await?;
@@ -1017,12 +1286,30 @@ async fn submit_interaction(
         .post_form_with_csrf(&url, &form, &csrf)
         .await
         .map_err(DoudouError::mark_write_started)?;
-    let parsed = parse_page_write_response(
+    let parsed = parse_page_write_response_with_context(
         response.body_text.as_deref().unwrap_or("").as_bytes(),
         response.status,
         operation,
+        PageWriteResponseContext {
+            endpoint_path: Some(path),
+            response_headers: Some(&response.headers),
+        },
     )
     .map_err(DoudouError::mark_write_started)?;
+    if matches!(
+        operation,
+        "video.comment.create" | "video.comment.reply" | "video.comment.like"
+    ) {
+        return finalize_comment_write_result(
+            &plan.plan_id,
+            operation,
+            &target,
+            text,
+            uploaded_image.as_ref(),
+            &parsed,
+            "www",
+        );
+    }
     if parsed
         .get("status_code")
         .or_else(|| parsed.get("statusCode"))
@@ -1037,14 +1324,10 @@ async fn submit_interaction(
     }
     let mut result = json!({
         "plan_id": plan.plan_id, "target": target, "dom_operations": 0, "protocol_direct": true,
+        "write_origin": "www",
         "verification": {"passed": true, "network_business_status": 0}
     });
     match operation {
-        "video.comment.like" => {
-            result["status"] = json!("liked");
-            result["verification"]["authoritative"] = json!(true);
-            result["verification"]["source"] = json!("protocol_write_response");
-        }
         "video.comment.delete" => {
             result["status"] = json!("deleted");
             result["blocked"] = json!(false);
@@ -1063,36 +1346,7 @@ async fn submit_interaction(
             result["verification"]["authoritative"] = json!(true);
             result["verification"]["source"] = json!("protocol_write_response");
         }
-        _ => {
-            let comment = response_comment(&parsed);
-            let cid = value_as_string(comment.and_then(|c| c.get("cid")));
-            let actual_text = comment
-                .and_then(|c| c.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if cid.trim().is_empty()
-                || !comment_text_matches_with_image(actual_text, text, uploaded_image.is_some())
-            {
-                return Err(DoudouError::new(
-                    "WRITE_RESULT_UNKNOWN",
-                    "The write response did not contain the confirmed comment.",
-                )
-                .mark_write_started());
-            }
-            let mut created = json!({"cid": cid, "text": actual_text});
-            if let Some(img) = &uploaded_image {
-                created["image_uri"] = json!(img.uri);
-                created["image_width"] = json!(img.width);
-                created["image_height"] = json!(img.height);
-                created["image_format"] = json!(img.format);
-            }
-            result["created_comment"] = created;
-            result["status"] = json!(if operation == "video.comment.create" {
-                "created"
-            } else {
-                "replied"
-            });
-        }
+        _ => unreachable!("comment create/reply/like finalized above"),
     }
     Ok(result)
 }
@@ -1329,7 +1583,7 @@ mod tests {
             assert_eq!(head.method, "HEAD");
             assert_eq!(
                 head.url,
-                format!("https://www.douyin.com/aweme/v1/web/comment/{path}/")
+                format!("https://www.douyin.com/aweme/v1/web/comment/{path}")
             );
             assert_eq!(post.method, "POST");
             assert!(post.url.starts_with(&format!("{}?", head.url)));
@@ -1339,6 +1593,8 @@ mod tests {
                 .unwrap();
             let fields = doudou_protocol::request_fields(&post.url, &bytes);
             assert_eq!(fields["aweme_id"], "22");
+            assert_eq!(fields["app_name"], "aweme");
+            assert_eq!(fields["update_version_code"], "170400");
             if on_video {
                 assert_eq!(result["verification"]["authoritative"], true);
                 assert_eq!(result["verification"]["source"], "protocol_write_response");
@@ -1347,6 +1603,7 @@ mod tests {
             } else {
                 assert_eq!(result["created_comment"], created);
                 assert_eq!(fields["text"], text);
+                assert_eq!(fields["text_extra"], "[]");
                 let expected_root = reply_id.map(|id| if id == "0" { "12" } else { id });
                 assert_eq!(fields.get("reply_id").map(String::as_str), expected_root);
                 assert_eq!(
@@ -1809,5 +2066,206 @@ mod tests {
         );
         assert_eq!(fields["aweme_id"], "55");
         assert_eq!(fields["action"], "1");
+    }
+
+    #[tokio::test]
+    async fn empty_200_reply_reports_endpoint_and_logid_diagnostics_without_retry() {
+        let run = Interaction::new(
+            "video.comment.reply",
+            json!({
+                "sec_uid": "MS4w_owner",
+                "aweme_id": "7721101384430439689",
+                "text": "谢谢支持",
+                "comment": { "cid": "7721225521723573029", "reply_id": "0" }
+            }),
+        );
+        run.page
+            .set_url("https://www.douyin.com/video/7721101384430439689");
+        run.csrf();
+        run.page
+            .push_fetch_result("/comment/publish", Ok(response("")));
+
+        let err = run.execute().await.unwrap_err();
+        assert_eq!(err.code, "WRITE_RESULT_UNKNOWN");
+        assert!(err.is_write_started());
+        assert_eq!(run.status(), PlanStatus::Unknown);
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["http_status"], 200);
+        assert_eq!(details["response_bytes"], 0);
+        assert_eq!(details["endpoint_path"], "/aweme/v1/web/comment/publish");
+        assert_eq!(details["has_logid"], false);
+        assert_eq!(
+            details["empty_2xx_hint"],
+            "edge_or_signature_rejection_no_backend_logid"
+        );
+        assert_eq!(run.page.fetches().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn creator_owned_reply_and_like_use_creator_studio_janus_when_on_creator_origin() {
+        // 1. Creator-owned nested reply on creator.douyin.com skips www navigation
+        let run = Interaction::new(
+            "video.comment.reply",
+            json!({
+                "sec_uid": "MS4w_self",
+                "aweme_id": "7721101384430439689",
+                "text": "25敏更稳",
+                "comment": { "cid": "c-child", "reply_id": "c-root" }
+            }),
+        );
+        run.page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        run.page.push_fetch_result(
+            "/web/api/media/user/info/",
+            Ok(response(
+                &json!({ "status_code": 0, "user_profile": { "sec_uid": "MS4w_self" } })
+                    .to_string(),
+            )),
+        );
+        run.page.push_fetch_result(
+            "/aweme/janus/creator/comment/aweme/v1/comment/publish/",
+            Ok(response(
+                &json!({
+                    "status_code": 0,
+                    "comment": { "cid": "c-new", "text": "25敏更稳" }
+                })
+                .to_string(),
+            )),
+        );
+
+        let res = run.execute().await.unwrap();
+        assert_eq!(res["status"], "replied");
+        assert_eq!(res["write_origin"], "creator_studio");
+        assert_eq!(res["created_comment"]["cid"], "c-new");
+        assert_eq!(run.status(), PlanStatus::Sent);
+        assert_eq!(run.page.navigations(), Vec::<String>::new());
+
+        let fetches = run.page.fetches();
+        assert_eq!(fetches.len(), 2);
+        assert_eq!(fetches[0].method, "GET");
+        assert_eq!(fetches[1].method, "POST");
+        assert!(fetches[1].no_redirect);
+        let post_bytes = STANDARD
+            .decode(fetches[1].body_base64.as_deref().unwrap())
+            .unwrap();
+        let fields = doudou_protocol::request_fields(&fetches[1].url, &post_bytes);
+        assert_eq!(fields["aid"], "2906");
+        assert_eq!(fields["device_platform"], "webapp");
+        assert_eq!(fields["channel_id"], "618");
+        assert_eq!(fields["aweme_id"], "7721101384430439689");
+        assert_eq!(fields["reply_id"], "c-root");
+        assert_eq!(fields["reply_to_reply_id"], "c-child");
+        assert_eq!(fields["text"], "25敏更稳");
+
+        // 2. Creator-owned comment like on creator.douyin.com
+        let like_run = Interaction::new(
+            "video.comment.like",
+            json!({
+                "sec_uid": "MS4w_self",
+                "aweme_id": "7721101384430439689",
+                "comment": { "cid": "c-root" }
+            }),
+        );
+        like_run
+            .page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        like_run.page.push_fetch_result(
+            "/web/api/media/user/info/",
+            Ok(response(
+                &json!({ "status_code": 0, "user_profile": { "sec_uid": "MS4w_self" } })
+                    .to_string(),
+            )),
+        );
+        like_run.page.push_fetch_result(
+            "/aweme/janus/creator/comment/aweme/v1/web/comment/digg/",
+            Ok(response(&json!({ "status_code": 0 }).to_string())),
+        );
+        let like_res = like_run.execute().await.unwrap();
+        assert_eq!(like_res["status"], "liked");
+        assert_eq!(like_res["write_origin"], "creator_studio");
+        assert_eq!(like_run.page.navigations(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn creator_studio_falls_back_to_www_only_before_post_and_never_after_post() {
+        // 1. Different author sec_uid on creator.douyin.com routes to www.douyin.com (zero creator POST)
+        let other = Interaction::new(
+            "video.comment.reply",
+            json!({
+                "sec_uid": "MS4w_other_author",
+                "aweme_id": "22",
+                "text": "hello",
+                "comment": { "cid": "12", "reply_id": "0" }
+            }),
+        );
+        other
+            .page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        other.page.push_fetch_result(
+            "/web/api/media/user/info/",
+            Ok(response(
+                &json!({ "status_code": 0, "user_profile": { "sec_uid": "MS4w_self" } })
+                    .to_string(),
+            )),
+        );
+        other.csrf();
+        other.page.push_fetch_result(
+            "/comment/",
+            Ok(response(
+                &json!({ "status_code": 0, "comment": { "cid": "99", "text": "hello" } })
+                    .to_string(),
+            )),
+        );
+        let res = other.execute().await.unwrap();
+        assert_eq!(res["status"], "replied");
+        assert_eq!(res["write_origin"], "www");
+        assert_eq!(
+            other
+                .page
+                .fetches()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+
+        // 2. Once Creator Studio POST is dispatched, an empty 200 NEVER falls back to www.douyin.com
+        let unknown = Interaction::new(
+            "video.comment.reply",
+            json!({
+                "sec_uid": "MS4w_self",
+                "aweme_id": "22",
+                "text": "hello",
+                "comment": { "cid": "12", "reply_id": "0" }
+            }),
+        );
+        unknown
+            .page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        unknown.page.push_fetch_result(
+            "/web/api/media/user/info/",
+            Ok(response(
+                &json!({ "status_code": 0, "user_profile": { "sec_uid": "MS4w_self" } })
+                    .to_string(),
+            )),
+        );
+        unknown.page.push_fetch_result(
+            "/aweme/janus/creator/comment/aweme/v1/comment/publish/",
+            Ok(response("")),
+        );
+        let err = unknown.execute().await.unwrap_err();
+        assert_eq!(err.code, "WRITE_RESULT_UNKNOWN");
+        assert!(err.is_write_started());
+        assert_eq!(unknown.status(), PlanStatus::Unknown);
+        assert_eq!(
+            unknown
+                .page
+                .fetches()
+                .iter()
+                .filter(|r| r.method == "POST")
+                .count(),
+            1
+        );
+        assert_eq!(unknown.page.navigations(), Vec::<String>::new());
     }
 }

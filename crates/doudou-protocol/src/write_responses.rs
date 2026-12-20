@@ -58,6 +58,7 @@ pub fn build_comment_publish_form_with_image(
     let mut fields = vec![
         ("aweme_id".to_owned(), aweme_id.to_owned()),
         ("text".to_owned(), text.to_owned()),
+        ("text_extra".to_owned(), "[]".to_owned()),
         ("comment_send_celltime".to_owned(), "2340".to_owned()),
         ("comment_video_celltime".to_owned(), "5120".to_owned()),
         ("one_level_comment_rank".to_owned(), "-1".to_owned()),
@@ -80,14 +81,14 @@ pub fn build_comment_publish_form_with_image(
     fields
 }
 
-/// Build a main-site comment delete form (`POST /aweme/v1/web/comment/delete/`).
+/// Build a main-site comment delete form (`POST /aweme/v1/web/comment/delete`).
 pub fn build_comment_delete_form(cid: &str) -> Vec<(String, String)> {
     [("cid", cid), ("channel_id", "0"), ("app_name", "aweme")]
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .into()
 }
 
-/// Build a video digg (like/unlike) form (`POST /aweme/v1/web/commit/item/digg/`).
+/// Build a video digg (like/unlike) form (`POST /aweme/v1/web/commit/item/digg`).
 pub fn build_video_digg_form(aweme_id: &str, like: bool) -> Vec<(String, String)> {
     [
         ("aweme_id", aweme_id),
@@ -269,11 +270,46 @@ pub fn validate_comment_request_with_parent(
     Ok(verified)
 }
 
+/// Optional redacted response context used to enrich page-write diagnostics without
+/// ever exposing cookies, CSRF tokens, `sec_uid`, or raw gateway header values.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PageWriteResponseContext<'a> {
+    /// Sanitized request endpoint path (no query string).
+    pub endpoint_path: Option<&'a str>,
+    /// Lowercased response headers returned by the in-page fetch transport.
+    pub response_headers: Option<&'a BTreeMap<String, String>>,
+}
+
+fn header_ci<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.trim())
+        .filter(|v| !v.is_empty())
+}
+
 /// Classify a captured page-generated write response body and HTTP status.
 pub fn parse_page_write_response(
     body: &[u8],
     http_status: u16,
     operation: &str,
+) -> Result<Map<String, Value>> {
+    parse_page_write_response_with_context(
+        body,
+        http_status,
+        operation,
+        PageWriteResponseContext::default(),
+    )
+}
+
+/// Classify a captured page-generated write response body, HTTP status, and optional
+/// redacted response context (endpoint path, response content-type, `x-tt-logid` presence,
+/// and `x-tt-verify-passport-decision` presence).
+pub fn parse_page_write_response_with_context(
+    body: &[u8],
+    http_status: u16,
+    operation: &str,
+    context: PageWriteResponseContext<'_>,
 ) -> Result<Map<String, Value>> {
     let mut metadata = Map::new();
     metadata.insert("write_started".to_owned(), json!(true));
@@ -282,12 +318,51 @@ pub fn parse_page_write_response(
     metadata.insert("response_bytes".to_owned(), json!(body.len()));
     metadata.insert("response_sha256".to_owned(), json!(sha256_bytes(body)));
 
-    if body.is_empty() {
+    if let Some(path) = context.endpoint_path.filter(|p| !p.is_empty()) {
+        let sanitized_path = path.split(['?', '#']).next().unwrap_or(path);
+        metadata.insert("endpoint_path".to_owned(), json!(sanitized_path));
+    }
+
+    let mut has_logid: Option<bool> = None;
+    let mut has_verify_passport = false;
+    if let Some(headers) = context.response_headers {
+        if let Some(ct) = header_ci(headers, "content-type") {
+            metadata.insert("response_content_type".to_owned(), json!(ct));
+        }
+        let logid_present = header_ci(headers, "x-tt-logid").is_some();
+        has_logid = Some(logid_present);
+        metadata.insert("has_logid".to_owned(), json!(logid_present));
+        has_verify_passport = header_ci(headers, "x-tt-verify-passport-decision").is_some();
+        if has_verify_passport {
+            metadata.insert("has_verify_passport_decision".to_owned(), json!(true));
+        }
+    }
+
+    if has_verify_passport {
+        metadata.insert("result_known".to_owned(), json!(true));
+        metadata.insert("gateway_decision".to_owned(), json!("VERIFY_PASSPORT"));
         return Err(DoudouError::new(
-            "WRITE_RESULT_UNKNOWN",
-            "The page write returned an empty response.",
+            "WRITE_VERIFICATION_REQUIRED",
+            "The page write reached secondary passport verification.",
         )
         .with_details(Value::Object(metadata)));
+    }
+
+    if body.is_empty() {
+        let message = if (200..300).contains(&http_status) {
+            let hint = if has_logid == Some(false) {
+                "edge_or_signature_rejection_no_backend_logid"
+            } else {
+                "empty_2xx_body_verify_via_readonly_check"
+            };
+            metadata.insert("empty_2xx_hint".to_owned(), json!(hint));
+            "The page write returned an empty HTTP 2xx response (0 bytes), which typically indicates an edge, signature, or session rejection without a receipt; run a read-only check before creating a new plan."
+        } else {
+            "The page write returned an empty response."
+        };
+        return Err(
+            DoudouError::new("WRITE_RESULT_UNKNOWN", message).with_details(Value::Object(metadata))
+        );
     }
     let parsed: Value = serde_json::from_slice(body).map_err(|_| {
         DoudouError::new(
@@ -335,6 +410,15 @@ pub fn parse_page_write_response(
             "status_code".to_owned(),
             status_code.cloned().unwrap_or(Value::Null),
         );
+        if let Some(msg) = obj
+            .get("status_msg")
+            .or_else(|| obj.get("statusMsg"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            metadata.insert("status_msg".to_owned(), json!(msg));
+        }
         return Err(DoudouError::new(
             "VIDEO_WRITE_FAILED",
             "The page write returned a business error.",
@@ -378,11 +462,31 @@ mod tests {
     #[test]
     fn web_url_preserves_common_query_and_encodes_extra_pairs() {
         let path = web_path("comment_delete").unwrap();
-        assert_eq!(path, "/aweme/v1/web/comment/delete/");
+        assert_eq!(path, "/aweme/v1/web/comment/delete");
+        assert_eq!(
+            web_path("comment_publish").unwrap(),
+            "/aweme/v1/web/comment/publish"
+        );
+        assert_eq!(
+            web_path("comment_digg").unwrap(),
+            "/aweme/v1/web/comment/digg"
+        );
+        assert_eq!(
+            web_path("video_digg").unwrap(),
+            "/aweme/v1/web/commit/item/digg"
+        );
+        assert_eq!(
+            web_path("creator_comment_publish").unwrap(),
+            "/aweme/janus/creator/comment/aweme/v1/comment/publish/"
+        );
+        assert_eq!(
+            web_path("creator_comment_digg").unwrap(),
+            "/aweme/janus/creator/comment/aweme/v1/web/comment/digg/"
+        );
         let base = build_web_api_url(path, &[]);
         assert_eq!(
             base,
-            "https://www.douyin.com/aweme/v1/web/comment/delete/?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC"
+            "https://www.douyin.com/aweme/v1/web/comment/delete?device_platform=webapp&aid=6383&channel=channel_pc_web&pc_client_type=1&version_code=170400&version_name=17.4.0&cookie_enabled=true&platform=PC"
         );
         let url = build_web_api_url(path, &[("a&b", "中 +%"), ("a&b", "")]);
         assert_eq!(url, format!("{base}&a%26b=%E4%B8%AD+%2B%25&a%26b="));
@@ -407,6 +511,7 @@ mod tests {
         ] {
             let form = build_comment_publish_form("123", text, root, parent);
             let fields = decode_form("comment_publish", &form);
+            assert_eq!(fields["text_extra"], "[]");
             assert_eq!(fields["comment_send_celltime"], "2340");
             assert_eq!(fields["comment_video_celltime"], "5120");
             assert_eq!(fields["one_level_comment_rank"], "-1");
@@ -438,5 +543,72 @@ mod tests {
             assert_eq!(verified["comment_id"], "33");
             assert_eq!(verified["digg_type"], expected);
         }
+    }
+
+    #[test]
+    fn empty_200_write_diagnostics_report_logid_and_verify_passport_header() {
+        let headers_no_logid =
+            BTreeMap::from([("content-type".to_owned(), "text/plain".to_owned())]);
+        let err = parse_page_write_response_with_context(
+            b"",
+            200,
+            "video.comment.reply",
+            PageWriteResponseContext {
+                endpoint_path: Some("/aweme/v1/web/comment/publish?msToken=secret"),
+                response_headers: Some(&headers_no_logid),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "WRITE_RESULT_UNKNOWN");
+        assert!(err.message.contains("0 bytes"));
+        let details = err.details.as_ref().unwrap();
+        assert_eq!(details["endpoint_path"], "/aweme/v1/web/comment/publish");
+        assert_eq!(details["has_logid"], false);
+        assert_eq!(details["response_content_type"], "text/plain");
+        assert_eq!(
+            details["empty_2xx_hint"],
+            "edge_or_signature_rejection_no_backend_logid"
+        );
+
+        let headers_with_logid = BTreeMap::from([("x-tt-logid".to_owned(), "log-123".to_owned())]);
+        let err2 = parse_page_write_response_with_context(
+            b"",
+            200,
+            "video.comment.reply",
+            PageWriteResponseContext {
+                endpoint_path: Some("/aweme/v1/web/comment/publish"),
+                response_headers: Some(&headers_with_logid),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err2.code, "WRITE_RESULT_UNKNOWN");
+        let details2 = err2.details.as_ref().unwrap();
+        assert_eq!(details2["has_logid"], true);
+        assert_eq!(
+            details2["empty_2xx_hint"],
+            "empty_2xx_body_verify_via_readonly_check"
+        );
+        // Never leak raw header values in diagnostics
+        assert!(!details2.to_string().contains("log-123"));
+
+        let headers_passport = BTreeMap::from([(
+            "x-tt-verify-passport-decision".to_owned(),
+            r#"{"decision":"verify"}"#.to_owned(),
+        )]);
+        let err3 = parse_page_write_response_with_context(
+            b"",
+            200,
+            "video.comment.reply",
+            PageWriteResponseContext {
+                endpoint_path: Some("/aweme/v1/web/comment/publish"),
+                response_headers: Some(&headers_passport),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err3.code, "WRITE_VERIFICATION_REQUIRED");
+        assert_eq!(
+            err3.details.as_ref().unwrap()["gateway_decision"],
+            "VERIFY_PASSPORT"
+        );
     }
 }

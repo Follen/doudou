@@ -18,13 +18,22 @@ pub const INIT_V2_CMD: u32 = 203;
 pub const SET_PROPERTY_CMD: u32 = 705;
 pub const DEFAULT_LIKE_PROPERTY_KEY: &str = "se:[爱心]";
 
-/// Reference attached to an outgoing text reply (field 11).
+/// Reference attached to an outgoing reply (`SendMessageRequestBody` field 11: `ReferencedMessageInfo`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendMessageReference {
     pub referenced_message_id: u64,
     pub hint: String,
-    pub ref_message_type: u64,
-    pub referenced_message_status: u64,
+    pub root_message_id: Option<u64>,
+    pub root_message_conv_index: Option<u64>,
+    pub ext: Vec<(String, String)>,
+}
+
+/// One `@mention` span inside an outgoing group text message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MentionSpan {
+    pub uid: u64,
+    pub location: usize,
+    pub length: usize,
 }
 
 /// Fields for one text message in an established conversation.
@@ -34,6 +43,56 @@ pub struct SendTextMessageParams<'a> {
     pub conversation_type: u64,
     pub conversation_short_id: u64,
     pub text: &'a str,
+    pub ticket: &'a str,
+    pub client_message_id: &'a str,
+    pub reference: Option<SendMessageReference>,
+}
+
+/// Uploaded encrypted video metadata carried in a `message_type = 30` (`STORY_VIDEO`) payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendVideoPayload<'a> {
+    pub tkey: &'a str,
+    pub skey: &'a str,
+    pub md5: &'a str,
+    pub poster_oid: &'a str,
+    pub poster_skey: &'a str,
+    pub poster_md5: &'a str,
+    pub width: Option<u64>,
+    pub height: Option<u64>,
+    pub check_pics: &'a [String],
+}
+
+/// Fields for one encrypted video message (`message_type = 30`) in an established conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendVideoMessageParams<'a> {
+    pub conversation_id: &'a str,
+    pub conversation_type: u64,
+    pub conversation_short_id: u64,
+    pub video: SendVideoPayload<'a>,
+    pub ticket: &'a str,
+    pub client_message_id: &'a str,
+    pub reference: Option<SendMessageReference>,
+}
+
+/// Uploaded encrypted image metadata carried in a `message_type = 27` IM payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendImagePayload<'a> {
+    pub oid: &'a str,
+    pub skey: &'a str,
+    pub md5: &'a str,
+    pub data_size: u64,
+    pub cover_width: Option<u64>,
+    pub cover_height: Option<u64>,
+    pub awe_type: u64,
+}
+
+/// Fields for one encrypted image message (`message_type = 27`) in an established conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendImageMessageParams<'a> {
+    pub conversation_id: &'a str,
+    pub conversation_type: u64,
+    pub conversation_short_id: u64,
+    pub image: SendImagePayload<'a>,
     pub ticket: &'a str,
     pub client_message_id: &'a str,
     pub reference: Option<SendMessageReference>,
@@ -123,10 +182,11 @@ pub fn stranger_response_body(data: &[u8], command: u32) -> Result<ImResponse> {
     response_body(data, field)
 }
 
-/// Build a standard IM command request envelope from a captured `init_request`.
-pub fn build_command_request(
+/// Build an IM command request envelope where the `RequestBody` field number may differ from `command`.
+pub fn build_command_request_with_body_field(
     init_request: &[u8],
     command: u32,
+    body_field: u32,
     body: &[u8],
     sequence: Option<u64>,
 ) -> Result<Vec<u8>> {
@@ -137,8 +197,25 @@ pub fn build_command_request(
         2,
         varint_field(2, sequence.unwrap_or_else(now_micros)),
     );
-    let inner = encode_fields(&[bytes_field(command, body.to_vec())]);
+    let inner = encode_fields(&[bytes_field(body_field, body.to_vec())]);
     let outer = replace_field(outer, 8, bytes_field(8, inner));
+    Ok(encode_fields(&outer))
+}
+
+/// Build a standard IM command request envelope from a captured `init_request`.
+pub fn build_command_request(
+    init_request: &[u8],
+    command: u32,
+    body: &[u8],
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    build_command_request_with_body_field(init_request, command, command, body, sequence)
+}
+
+/// Set outer `Request.inbox_type` (field `6`) on an encoded IM Protobuf envelope.
+pub fn with_envelope_inbox_type(envelope: &[u8], inbox_type: u64) -> Result<Vec<u8>> {
+    let outer = decode_fields(envelope)?;
+    let outer = replace_field(outer, 6, varint_field(6, inbox_type));
     Ok(encode_fields(&outer))
 }
 
@@ -166,18 +243,25 @@ pub fn build_reference_hint(
     .to_string()
 }
 
-/// Encode a text send or reply in the supplied IM envelope.
-pub fn build_send_text_message_request(
+#[allow(clippy::too_many_arguments)]
+fn build_send_message_request(
     envelope_template: &[u8],
-    params: &SendTextMessageParams<'_>,
+    conversation_id: &str,
+    conversation_type: u64,
+    conversation_short_id: u64,
+    content_json: &str,
+    message_type: u64,
+    ticket: &str,
+    client_message_id: &str,
+    mentioned_users: &[u64],
+    reference: Option<&SendMessageReference>,
     sequence: Option<u64>,
 ) -> Result<Vec<u8>> {
-    let content = json!({"text": params.text, "aweType": 700, "type": 0, "richTextInfos": []});
     let mut fields = vec![
-        string_field(1, params.conversation_id),
-        varint_field(2, params.conversation_type),
-        varint_field(3, params.conversation_short_id),
-        string_field(4, &content.to_string()),
+        string_field(1, conversation_id),
+        varint_field(2, conversation_type),
+        varint_field(3, conversation_short_id),
+        string_field(4, content_json),
         map_entry_field(5, "a:biz", "douyin_web"),
         map_entry_field(5, "a:access", "web_sdk"),
         map_entry_field(5, "a:plv", "0"),
@@ -185,26 +269,187 @@ pub fn build_send_text_message_request(
         map_entry_field(5, "a:msg_scene", "1"),
         map_entry_field(5, "source_aid", "1128"),
         map_entry_field(5, "chat_scene", "normal"),
-        map_entry_field(5, "s:client_message_id", params.client_message_id),
-        varint_field(6, 7),
-        string_field(7, params.ticket),
-        string_field(8, params.client_message_id),
+        map_entry_field(5, "s:client_message_id", client_message_id),
+        varint_field(6, message_type),
+        string_field(7, ticket),
+        string_field(8, client_message_id),
     ];
-    if let Some(reference) = &params.reference {
-        fields.push(bytes_field(
-            11,
-            encode_fields(&[
-                varint_field(1, reference.referenced_message_id),
-                string_field(2, &reference.hint),
-                varint_field(3, reference.ref_message_type),
-                varint_field(4, reference.referenced_message_status),
-            ]),
-        ));
+    for &uid in mentioned_users {
+        fields.push(varint_field(9, uid));
+    }
+    if let Some(reference) = reference {
+        let mut ref_fields = vec![
+            varint_field(1, reference.referenced_message_id),
+            string_field(2, &reference.hint),
+        ];
+        if let Some(root_id) = reference.root_message_id.filter(|&v| v > 0) {
+            ref_fields.push(varint_field(3, root_id));
+        }
+        if let Some(root_idx) = reference.root_message_conv_index.filter(|&v| v > 0) {
+            ref_fields.push(varint_field(4, root_idx));
+        }
+        for (k, v) in &reference.ext {
+            ref_fields.push(map_entry_field(5, k, v));
+        }
+        fields.push(bytes_field(11, encode_fields(&ref_fields)));
     }
     build_command_request(
         envelope_template,
         SEND_MESSAGE_CMD,
         &encode_fields(&fields),
+        sequence,
+    )
+}
+
+/// Encode a text send or reply in the supplied IM envelope.
+pub fn build_send_text_message_request(
+    envelope_template: &[u8],
+    params: &SendTextMessageParams<'_>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    build_send_text_message_with_mentions_request(envelope_template, params, &[], sequence)
+}
+
+/// Encode a text send or reply with optional group `@mention` spans (`mentioned_users` field 9 + `richTextInfos`).
+pub fn build_send_text_message_with_mentions_request(
+    envelope_template: &[u8],
+    params: &SendTextMessageParams<'_>,
+    mentions: &[MentionSpan],
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut mentioned_users = Vec::new();
+    let mut rich_text_infos = Vec::new();
+    for span in mentions {
+        if !mentioned_users.contains(&span.uid) {
+            mentioned_users.push(span.uid);
+        }
+        rich_text_infos.push(json!({
+            "info": {
+                "con_id": params.conversation_id,
+                "uid": span.uid.to_string(),
+            },
+            "infoType": 1,
+            "location": span.location,
+            "length": span.length,
+        }));
+        rich_text_infos.push(json!({
+            "info": {
+                "font_weight": "2",
+            },
+            "infoType": 2,
+            "location": span.location,
+            "length": span.length,
+        }));
+    }
+    let awe_type: u64 = if params.reference.is_some() { 703 } else { 700 };
+    let mut content = json!({
+        "text": params.text,
+        "aweType": awe_type,
+        "type": 0,
+        "richTextInfos": rich_text_infos,
+    });
+    if !mentioned_users.is_empty()
+        && let Some(obj) = content.as_object_mut()
+    {
+        obj.insert("mention_users".to_owned(), json!(mentioned_users));
+    }
+    build_send_message_request(
+        envelope_template,
+        params.conversation_id,
+        params.conversation_type,
+        params.conversation_short_id,
+        &content.to_string(),
+        7,
+        params.ticket,
+        params.client_message_id,
+        &mentioned_users,
+        params.reference.as_ref(),
+        sequence,
+    )
+}
+
+/// Encode an encrypted image send or image reply (`message_type = 27`) in the supplied IM envelope.
+pub fn build_send_image_message_request(
+    envelope_template: &[u8],
+    params: &SendImageMessageParams<'_>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut content = Map::new();
+    content.insert(
+        "resource_url".to_owned(),
+        json!({
+            "oid": params.image.oid,
+            "skey": params.image.skey,
+            "data_size": params.image.data_size,
+            "md5": params.image.md5,
+        }),
+    );
+    if let Some(height) = params.image.cover_height {
+        content.insert("cover_height".to_owned(), json!(height));
+    }
+    if let Some(width) = params.image.cover_width {
+        content.insert("cover_width".to_owned(), json!(width));
+    }
+    content.insert("check_pics".to_owned(), json!([]));
+    content.insert("md5".to_owned(), json!(params.image.md5));
+    content.insert("from_gallery".to_owned(), json!(1));
+    content.insert("aweType".to_owned(), json!(params.image.awe_type));
+    build_send_message_request(
+        envelope_template,
+        params.conversation_id,
+        params.conversation_type,
+        params.conversation_short_id,
+        &Value::Object(content).to_string(),
+        27,
+        params.ticket,
+        params.client_message_id,
+        &[],
+        params.reference.as_ref(),
+        sequence,
+    )
+}
+
+/// Encode an encrypted video send or video reply (`message_type = 30`, `STORY_VIDEO`) in the supplied IM envelope.
+pub fn build_send_video_message_request(
+    envelope_template: &[u8],
+    params: &SendVideoMessageParams<'_>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut content = Map::new();
+    content.insert(
+        "video".to_owned(),
+        json!({
+            "tkey": params.video.tkey,
+            "md5": params.video.md5,
+            "skey": params.video.skey,
+        }),
+    );
+    content.insert(
+        "poster".to_owned(),
+        json!({
+            "oid": params.video.poster_oid,
+            "md5": params.video.poster_md5,
+            "skey": params.video.poster_skey,
+        }),
+    );
+    if let Some(height) = params.video.height {
+        content.insert("height".to_owned(), json!(height));
+    }
+    if let Some(width) = params.video.width {
+        content.insert("width".to_owned(), json!(width));
+    }
+    content.insert("check_pics".to_owned(), json!(params.video.check_pics));
+    build_send_message_request(
+        envelope_template,
+        params.conversation_id,
+        params.conversation_type,
+        params.conversation_short_id,
+        &Value::Object(content).to_string(),
+        30,
+        params.ticket,
+        params.client_message_id,
+        &[],
+        params.reference.as_ref(),
         sequence,
     )
 }
@@ -432,41 +677,71 @@ pub fn parse_stranger_conversations(body: &[u8]) -> Value {
 }
 
 /// Extract normalized message records from a command 1002 stranger messages response.
-pub fn parse_stranger_messages(body: &[u8], conversation_id: Option<&str>) -> Vec<Value> {
-    let Ok(fields) = decode_fields(body) else {
-        return Vec::new();
-    };
+pub fn parse_stranger_messages(data: &[u8], conversation_id: Option<&str>) -> Vec<Value> {
     let mut out = Vec::new();
+    collect_stranger_messages_bounded(data, conversation_id, 0, &mut out);
+    out
+}
+
+fn collect_stranger_messages_bounded(
+    data: &[u8],
+    conversation_id: Option<&str>,
+    depth: usize,
+    out: &mut Vec<Value>,
+) {
+    const MAX_STRANGER_DEPTH: usize = 8;
+    const MAX_STRANGER_NESTED_BYTES: usize = 16 * 1024 * 1024;
+    if depth > MAX_STRANGER_DEPTH || data.len() > MAX_STRANGER_NESTED_BYTES {
+        return;
+    }
+    let Ok(fields) = decode_fields(data) else {
+        return;
+    };
     for field_num in [3u32, 1, 2] {
         for item in get_fields(&fields, field_num, Some(2)) {
             let Some(bytes) = item.as_bytes() else {
                 continue;
             };
-            if let Some(cid) = conversation_id
-                && let Some(msg) = normalize_message(bytes, cid)
-            {
+            if bytes.len() > MAX_STRANGER_NESTED_BYTES {
+                continue;
+            }
+            let matched_msg = match conversation_id {
+                Some(cid) => normalize_message(bytes, cid),
+                None => crate::im::normalize_message_any(bytes),
+            };
+            if let Some(msg) = matched_msg {
                 out.push(msg);
             } else {
-                out.extend(parse_stranger_messages(bytes, conversation_id));
+                collect_stranger_messages_bounded(bytes, conversation_id, depth + 1, out);
             }
         }
     }
-    out
 }
 
 /// Walk an IM init response payload and extract all established direct/group conversations.
 pub fn find_conversations(data: &[u8]) -> Vec<Value> {
     let mut found = BTreeMap::new();
     visit_conversations(data, 0, &mut |fields, id, short_id, kind, _ticket| {
-        let display_name = get_field(fields, 50, Some(2))
+        let core_fields = get_field(fields, 50, Some(2))
             .and_then(Field::as_bytes)
             .and_then(|bytes| decode_fields(bytes).ok())
-            .filter(|core| text_value(get_field(core, 1, Some(2))).as_deref() == Some(&id))
-            .and_then(|core| text_value(get_field(&core, 5, Some(2))));
+            .filter(|core| text_value(get_field(core, 1, Some(2))).as_deref() == Some(&id));
+        let display_name = core_fields
+            .as_deref()
+            .and_then(|core| text_value(get_field(core, 5, Some(2))));
+        let inbox_type = get_field(fields, 9, Some(0))
+            .and_then(Field::as_varint)
+            .or_else(|| {
+                core_fields
+                    .as_deref()
+                    .and_then(|core| get_field(core, 8, Some(0)))
+                    .and_then(Field::as_varint)
+            })
+            .filter(|&v| v > 0);
         let participants = get_field(fields, 6, Some(2))
             .and_then(Field::as_bytes)
             .unwrap_or_default();
-        let record = json!({
+        let mut record = json!({
             "conversation_id": id,
             "conversation_short_id": short_id.to_string(),
             "conversation_type": kind,
@@ -475,6 +750,11 @@ pub fn find_conversations(data: &[u8]) -> Vec<Value> {
             "display_name": display_name.as_ref().unwrap_or(&id),
             "participants": parse_participants_page(participants),
         });
+        if let Some(inbox) = inbox_type
+            && let Some(obj) = record.as_object_mut()
+        {
+            obj.insert("inbox_type".to_owned(), json!(inbox));
+        }
         found.insert(id, record);
     });
     found.into_values().collect()
@@ -656,7 +936,37 @@ fn json_type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Parse the reference attached to a received message or an outgoing reply.
+/// Parse `SendMessageRequestBody` field 11 (`ReferencedMessageInfo`).
+pub fn parse_referenced_message_info(item: Option<&Field>) -> Option<Value> {
+    let field = item?;
+    if field.wire != 2 {
+        return None;
+    }
+    let fields = decode_fields(field.as_bytes()?).ok()?;
+    let raw = text_value(get_field(&fields, 2, Some(2)));
+    let hint = match &raw {
+        Some(text) => {
+            serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.clone()))
+        }
+        None => Value::Null,
+    };
+    let unknown: Vec<Value> = fields
+        .iter()
+        .filter(|f| !(1..=5).contains(&f.number))
+        .map(structured_field)
+        .collect();
+    Some(json!({
+        "referenced_message_id": get_field(&fields, 1, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "hint": hint,
+        "hint_raw": raw,
+        "root_message_id": get_field(&fields, 3, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "root_message_conv_index": get_field(&fields, 4, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "ext": parse_map_entries(&fields, 5),
+        "unknown_fields": unknown,
+    }))
+}
+
+/// Parse the reference attached to a received `MessageBody` (field 18: `ReferenceInfo`).
 pub fn parse_reference_info(item: Option<&Field>) -> Option<Value> {
     let field = item?;
     if field.wire != 2 {
@@ -770,11 +1080,22 @@ pub fn property_has_user(property_list: Option<&Value>, uid: &str) -> bool {
     })
 }
 
-/// Decode one Protobuf IM message belonging to `expected_conversation` into `doudou.message.v2`.
+/// Decode one Protobuf IM `MessageBody` belonging to `expected_conversation` into `doudou.message.v2`.
 pub fn normalize_message(data: &[u8], expected_conversation: &str) -> Option<Value> {
+    normalize_message_inner(data, Some(expected_conversation))
+}
+
+/// Decode one Protobuf IM `MessageBody` regardless of conversation ID into `doudou.message.v2`.
+pub fn normalize_message_any(data: &[u8]) -> Option<Value> {
+    normalize_message_inner(data, None)
+}
+
+fn normalize_message_inner(data: &[u8], expected_conversation: Option<&str>) -> Option<Value> {
     let fields = decode_fields(data).ok()?;
     let conversation_id = text_value(get_field(&fields, 1, Some(2)))?;
-    if conversation_id != expected_conversation {
+    if let Some(expected) = expected_conversation
+        && conversation_id != expected
+    {
         return None;
     }
     let message_id = get_field(&fields, 3, Some(0))?.as_varint()?;
@@ -788,6 +1109,8 @@ pub fn normalize_message(data: &[u8], expected_conversation: &str) -> Option<Val
     let kind = match message_type {
         1001 | 50001 => "system",
         27 => "image",
+        30 => "video",
+        17 | 109 | 501 => "audio",
         7 => "text",
         _ => "unsupported",
     };
@@ -820,6 +1143,10 @@ pub fn normalize_message(data: &[u8], expected_conversation: &str) -> Option<Val
         "schema": "doudou.message.v2",
         "message_id": message_id.to_string(),
         "index_in_conversation": get_field(&fields, 4, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "index_in_conversation_v2": get_field(&fields, 17, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "order_in_conversation": get_field(&fields, 13, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "version": get_field(&fields, 11, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "status": get_field(&fields, 12, Some(0)).and_then(Field::as_varint),
         "conversation_id": conversation_id,
         "conversation_type": get_field(&fields, 2, Some(0)).and_then(Field::as_varint),
         "conversation_short_id": get_field(&fields, 5, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
@@ -921,7 +1248,7 @@ pub fn parse_send_request(data: &[u8]) -> Result<Value> {
         Some(text) => serde_json::from_str::<Value>(&text).unwrap_or(Value::String(text)),
         None => Value::Null,
     };
-    let reference = parse_reference_info(get_field(&fields, 11, Some(2)));
+    let reference = parse_referenced_message_info(get_field(&fields, 11, Some(2)));
     let mentioned: Vec<String> = get_fields(&fields, 9, Some(0))
         .into_iter()
         .filter_map(Field::as_varint)
@@ -960,9 +1287,11 @@ pub fn parse_send_response(data: &[u8]) -> Result<Value> {
         "status_text": resp.status_text,
         "gateway": Value::Null,
         "server_message_id": get_field(&body_fields, 1, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "extra_info": text_value(get_field(&body_fields, 2, Some(2))),
         "business_status": get_field(&body_fields, 3, Some(0)).and_then(Field::as_varint),
         "client_message_id": text_value(get_field(&body_fields, 4, Some(2))),
         "check_code": get_field(&body_fields, 5, Some(0)).and_then(Field::as_varint),
+        "check_message": text_value(get_field(&body_fields, 6, Some(2))),
     }))
 }
 
@@ -1058,8 +1387,9 @@ mod tests {
         params.reference = Some(SendMessageReference {
             referenced_message_id: u64::MAX,
             hint: build_reference_hint(text, quoted, 7, "u", "s", "小李"),
-            ref_message_type: 7,
-            referenced_message_status: 0,
+            root_message_id: Some(9_001),
+            root_message_conv_index: Some(42),
+            ext: vec![("s:ref_is_edited".to_owned(), "0".to_owned())],
         });
         let request = build_send_text_message_request(&template(), &params, Some(42)).unwrap();
         let reply = parse_send_request(&request).unwrap();
@@ -1069,8 +1399,9 @@ mod tests {
             reference["referenced_message_id"],
             reply["referenced_message_id"]
         );
-        assert_eq!(reference["ref_message_type"], 7);
-        assert_eq!(reference["referenced_message_status"], 0);
+        assert_eq!(reference["root_message_id"], "9001");
+        assert_eq!(reference["root_message_conv_index"], "42");
+        assert_eq!(reference["ext"]["s:ref_is_edited"], "0");
         assert_eq!(
             reference["hint"],
             json!({
@@ -1079,6 +1410,68 @@ mod tests {
                 "refmsg_uid": "u", "scene_type": 1, "version": 1,
             })
         );
+    }
+
+    #[test]
+    fn image_and_image_reply_round_trip_through_send_receipt_parser() {
+        let mut params = SendImageMessageParams {
+            conversation_id: "group-chat-1",
+            conversation_type: 2,
+            conversation_short_id: 123_456_789,
+            image: SendImagePayload {
+                oid: "tos-cn-o-00061/abc123",
+                skey: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                md5: "90a7ae7c440191e4848b2576939e5e61",
+                data_size: 982_394,
+                cover_width: Some(2416),
+                cover_height: Some(1800),
+                awe_type: 2702,
+            },
+            ticket: "group-ticket",
+            client_message_id: "img-client-id",
+            reference: None,
+        };
+        let request = build_send_image_message_request(&template(), &params, Some(99)).unwrap();
+        let plain = parse_send_request(&request).unwrap();
+        assert_eq!(plain["conversation_id"], "group-chat-1");
+        assert_eq!(plain["conversation_type"], 2);
+        assert_eq!(plain["message_type"], 27);
+        assert_eq!(plain["client_message_id"], "img-client-id");
+        assert_eq!(
+            plain["content"],
+            json!({
+                "resource_url": {
+                    "oid": "tos-cn-o-00061/abc123",
+                    "skey": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "data_size": 982_394,
+                    "md5": "90a7ae7c440191e4848b2576939e5e61",
+                },
+                "cover_height": 1800,
+                "cover_width": 2416,
+                "check_pics": [],
+                "md5": "90a7ae7c440191e4848b2576939e5e61",
+                "from_gallery": 1,
+                "aweType": 2702,
+            })
+        );
+        assert!(plain["referenced_message_id"].is_null());
+        assert!(plain["reference_info"].is_null());
+
+        params.image.awe_type = 2703;
+        params.reference = Some(SendMessageReference {
+            referenced_message_id: 777_888_999,
+            hint: build_reference_hint("原消息", r#"{"text":"原消息"}"#, 7, "u1", "s1", "玩家"),
+            root_message_id: None,
+            root_message_conv_index: None,
+            ext: Vec::new(),
+        });
+        let reply_req = build_send_image_message_request(&template(), &params, Some(100)).unwrap();
+        let reply = parse_send_request(&reply_req).unwrap();
+        assert_eq!(reply["message_type"], 27);
+        assert_eq!(reply["content"]["aweType"], 2703);
+        assert_eq!(reply["referenced_message_id"], "777888999");
+        assert_eq!(reply["reference_info"]["hint"]["refmsg_uid"], "u1");
+        assert!(reply["reference_info"]["root_message_id"].is_null());
     }
 
     #[test]
@@ -1197,5 +1590,106 @@ mod tests {
         )]));
         let payload = encode_fields(&[bytes_field(1, oversized)]);
         assert!(find_conversation_tickets(&payload).is_empty());
+    }
+
+    #[test]
+    fn normalize_message_any_classifies_video_audio_and_preserves_v2_metadata() {
+        let video_msg = encode_fields(&[
+            string_field(1, "group-99"),
+            varint_field(2, 2),
+            varint_field(3, 8001),
+            varint_field(4, 100),
+            varint_field(5, 999),
+            varint_field(6, 30),
+            varint_field(7, 111),
+            string_field(8, r#"{"video":{"tkey":"v1"}}"#),
+            varint_field(10, 1_700_000_001_000),
+            varint_field(11, 3),
+            varint_field(12, 0),
+            varint_field(13, 100_000),
+            varint_field(17, 105),
+        ]);
+        let parsed_v = normalize_message_any(&video_msg).expect("video message");
+        assert_eq!(parsed_v["type"], "video");
+        assert_eq!(parsed_v["conversation_id"], "group-99");
+        assert_eq!(parsed_v["version"], "3");
+        assert_eq!(parsed_v["status"], 0);
+        assert_eq!(parsed_v["order_in_conversation"], "100000");
+        assert_eq!(parsed_v["index_in_conversation_v2"], "105");
+        assert!(normalize_message(&video_msg, "other-conv").is_none());
+
+        for voice_type in [17, 109, 501] {
+            let audio_msg = encode_fields(&[
+                string_field(1, "direct-1"),
+                varint_field(3, 8002),
+                varint_field(6, voice_type),
+                string_field(8, r#"{"resource_url":{"uri":"tos-audio"}}"#),
+                varint_field(10, 1_700_000_002_000),
+            ]);
+            assert_eq!(
+                normalize_message_any(&audio_msg).unwrap()["type"],
+                "audio",
+                "voice message_type {voice_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn send_response_parses_extra_info_and_check_message() {
+        let body = encode_fields(&[
+            varint_field(1, 0),
+            string_field(2, "extra-diagnostic"),
+            varint_field(3, 4),
+            string_field(4, "cid-1"),
+            varint_field(5, 1001),
+            string_field(6, "blocked by anti-spam"),
+        ]);
+        let resp = encode_fields(&[
+            varint_field(1, u64::from(SEND_MESSAGE_CMD)),
+            varint_field(3, 0),
+            bytes_field(6, encode_fields(&[bytes_field(SEND_MESSAGE_CMD, body)])),
+        ]);
+        let parsed = parse_send_response(&resp).unwrap();
+        assert_eq!(parsed["business_status"], 4);
+        assert_eq!(parsed["extra_info"], "extra-diagnostic");
+        assert_eq!(parsed["check_code"], 1001);
+        assert_eq!(parsed["check_message"], "blocked by anti-spam");
+    }
+
+    #[test]
+    fn parse_stranger_messages_handles_none_filter_bounds_recursion_and_encode_skips_bad_wire() {
+        use crate::protobuf::{Field, FieldValue};
+
+        let msg = encode_fields(&[
+            string_field(1, "0:1:100:200"),
+            varint_field(3, 9001),
+            varint_field(6, 7),
+            string_field(8, r#"{"text":"stranger hi"}"#),
+            varint_field(10, 1_700_000_003_000),
+        ]);
+        let wrapped = encode_fields(&[bytes_field(3, msg.clone())]);
+        let unfiltered = parse_stranger_messages(&wrapped, None);
+        assert_eq!(unfiltered.len(), 1);
+        assert_eq!(unfiltered[0]["conversation_id"], "0:1:100:200");
+        assert_eq!(unfiltered[0]["text"], "stranger hi");
+
+        let mut deep = msg;
+        for _ in 0..48 {
+            deep = encode_fields(&[bytes_field(3, deep)]);
+        }
+        assert_eq!(parse_stranger_messages(&deep, None), Vec::<Value>::new());
+
+        let mixed = encode_fields(&[
+            Field {
+                number: 1,
+                wire: 2,
+                value: FieldValue::Varint(42),
+            },
+            varint_field(2, 99),
+        ]);
+        let decoded = decode_fields(&mixed).expect("valid protobuf without dangling tag");
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].number, 2);
+        assert_eq!(decoded[0].as_varint(), Some(99));
     }
 }

@@ -21,7 +21,7 @@ import {
   resolveDoudouHome,
   resolveSkillDirectory,
 } from "../lib/options.mjs";
-import { compareSemver, runUninstall } from "../lib/managed.mjs";
+import { compareSemver, isValidSemver, runNpmSync, runUninstall } from "../lib/managed.mjs";
 import { ensureSkill, INSTALL_STAMP } from "../lib/skill-installer.mjs";
 
 const packageRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -317,6 +317,10 @@ test("compareSemver orders prereleases below their corresponding stable release"
   assert.ok(compareSemver("1.2.3-rc.1", "1.2.3") < 0);
   assert.ok(compareSemver("1.2.3-rc.10", "1.2.3-rc.2") > 0);
   assert.equal(compareSemver("1.2.3+build.1", "1.2.3+build.2"), 0);
+  assert.equal(isValidSemver("0.5.1"), true);
+  assert.equal(isValidSemver("0.5.1-rc.1+build.2"), true);
+  assert.equal(isValidSemver("0.5.1 & calc.exe"), false);
+  assert.throws(() => runNpmSync(["install", "-g", "@follenfang/doudou@0.5.1&calc"]), /unsafe arguments/);
 });
 
 test("cachedBinaryPath isolates architectures and uninstall cleans target subdirectories", () => {
@@ -570,6 +574,43 @@ test("launcher supports -version flag and attempts Skill install on doctor while
       assert.match(docConflict.stderr, /"event":"warning"/);
       assert.match(docConflict.stderr, /SKILL_INSTALL_FAILED/);
     }
+
+    // Leading `--chrome-flags` must not hide `-version`, `update --help`, or `doctor` command detection
+    const verWithFlags = spawnSync(
+      process.execPath,
+      [
+        path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+        "--skill-dir",
+        path.join(temp, "unused-skill"),
+        "--chrome-flags",
+        "--no-sandbox",
+        "-version",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(verWithFlags.status, 0, verWithFlags.stderr);
+    assert.equal(verWithFlags.stdout.trim(), `doudou ${pkg.version}`);
+
+    const updateHelpWithFlags = spawnSync(
+      process.execPath,
+      [
+        path.join(packageRoot, "npm", "bin", "doudou.mjs"),
+        "--chrome-flags=--no-sandbox",
+        "update",
+        "--help",
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, DOUDOU_HOME: homeDir },
+        windowsHide: true,
+      },
+    );
+    assert.equal(updateHelpWithFlags.status, 0, updateHelpWithFlags.stderr);
+    assert.match(updateHelpWithFlags.stdout, /Usage: doudou update/);
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

@@ -167,10 +167,12 @@ pub fn process_downloaded_image(
             "Image size mismatch.",
         ));
     }
-    let mid = message
+    let raw_mid = message
         .get("message_id")
         .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("image");
+    let mid = doudou_core::safe_segment(raw_mid, 96).unwrap_or_else(|_| "image".to_owned());
     let target = directory.join(format!("{mid}.{extension}"));
     atomic_write_bytes(&target, &clear, None)?;
     Ok(json!({
@@ -187,6 +189,114 @@ pub fn process_downloaded_image(
         "resource_md5_scope": resource_md5_scope,
         "resource_url_sha256": sha256_str(url),
     }))
+}
+
+/// Maximum permitted encrypted media download size (32 MiB) to prevent OOM on untrusted URLs.
+pub const MAX_MEDIA_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+
+/// Validate that a media/cover URL strictly uses `https://` on an official Douyin / `ByteDance`
+/// CDN domain (rejecting raw IP literals, localhost, non-HTTPS schemes, and non-ByteDance hosts).
+pub fn is_allowed_douyin_media_url(raw_url: &str) -> bool {
+    const ALLOWED_SUFFIXES: &[&str] = &[
+        ".byteimg.com",
+        ".byteacctimg.com",
+        ".bytednsdoc.com",
+        ".douyinpic.com",
+        ".douyinvod.com",
+        ".douyincdn.com",
+        ".douyinstatic.com",
+        ".iesdouyin.com",
+        ".ibytedtos.com",
+        ".bytedance.com",
+        ".douyin.com",
+        ".amemv.com",
+        ".pstatp.com",
+        ".snssdk.com",
+        ".toutiaoimg.com",
+        ".bdurl.net",
+        ".bytegoofy.com",
+        ".zjcdn.com",
+        ".ttwstatic.com",
+    ];
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower == "douyin.com"
+        || ALLOWED_SUFFIXES
+            .iter()
+            .any(|suffix| lower.ends_with(suffix) || lower == suffix.trim_start_matches('.'))
+}
+
+async fn read_bounded_response_bytes(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !resp.status().is_success() {
+        return None;
+    }
+    let declared_len = resp.content_length();
+    let has_content_encoding = resp
+        .headers()
+        .contains_key(reqwest::header::CONTENT_ENCODING);
+    if let Some(len) = declared_len
+        && len > max_bytes as u64
+    {
+        return None;
+    }
+    let mut out = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if out.len().saturating_add(chunk.len()) > max_bytes {
+                    return None;
+                }
+                out.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => return None,
+        }
+    }
+    if !has_content_encoding
+        && let Some(expected) = declared_len
+        && out.len() as u64 != expected
+    {
+        return None;
+    }
+    Some(out)
+}
+
+/// Download a validated Douyin/ByteDance media URL with redirects disabled and a hard byte cap.
+pub async fn fetch_bounded_media_bytes(
+    url: &str,
+    referer: Option<&str>,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if !is_allowed_douyin_media_url(url) {
+        return None;
+    }
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(45))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .ok()?;
+    let mut req = client.get(url);
+    if let Some(r) = referer {
+        req = req.header("referer", r);
+    }
+    let resp = req.send().await.ok()?;
+    read_bounded_response_bytes(resp, max_bytes).await
 }
 
 /// Download, decrypt, verify, and persist image attachments for one IM message (`message_type == 27`).
@@ -220,38 +330,29 @@ pub async fn download_message_images(message: &Value, directory: &Path) -> Vec<V
             "error_code": "MEDIA_RESOURCE_MISSING",
         })];
     }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(45))
-        .user_agent("Mozilla/5.0")
-        .build()
-    else {
+    if !is_allowed_douyin_media_url(&url) {
+        return vec![json!({
+            "status": "failed",
+            "retryable": false,
+            "error_code": "MEDIA_URL_UNTRUSTED",
+            "resource_url_sha256": sha256_str(&url),
+        })];
+    }
+    let byte_cap = resource
+        .get("data_size")
+        .and_then(Value::as_u64)
+        .and_then(|sz| usize::try_from(sz).ok())
+        .filter(|&sz| sz > 0)
+        .map_or(MAX_MEDIA_DOWNLOAD_BYTES, |sz| {
+            sz.saturating_add(4096).min(MAX_MEDIA_DOWNLOAD_BYTES)
+        });
+    let Some(encrypted) = fetch_bounded_media_bytes(&url, None, byte_cap).await else {
         return vec![json!({
             "status": "failed",
             "retryable": true,
             "error_code": "MEDIA_PROCESSING_FAILED",
             "resource_url_sha256": sha256_str(&url),
         })];
-    };
-    let encrypted = match client.get(&url).send().await {
-        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-            Ok(b) => b.to_vec(),
-            Err(_) => {
-                return vec![json!({
-                    "status": "failed",
-                    "retryable": true,
-                    "error_code": "MEDIA_PROCESSING_FAILED",
-                    "resource_url_sha256": sha256_str(&url),
-                })];
-            }
-        },
-        _ => {
-            return vec![json!({
-                "status": "failed",
-                "retryable": true,
-                "error_code": "MEDIA_PROCESSING_FAILED",
-                "resource_url_sha256": sha256_str(&url),
-            })];
-        }
     };
     match process_downloaded_image(message, &encrypted, &url, directory) {
         Ok(record) => vec![record],
@@ -268,5 +369,133 @@ pub async fn download_message_images(message: &Value, directory: &Path) -> Vec<V
                 "resource_url_sha256": sha256_str(&url),
             })]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use aes_gcm::{Aes256Gcm, Nonce};
+    use md5::Md5;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn media_url_allowlist_blocks_ssrf_and_process_downloaded_image_sanitizes_message_id() {
+        assert!(is_allowed_douyin_media_url(
+            "https://p3-sign.douyinpic.com/tos-cn-i-0813/example.jpeg"
+        ));
+        assert!(is_allowed_douyin_media_url(
+            "https://v26-web.douyinvod.com/abc/video.mp4"
+        ));
+        assert!(!is_allowed_douyin_media_url(
+            "http://p3-sign.douyinpic.com/tos-cn-i-0813/insecure.jpeg"
+        ));
+        assert!(!is_allowed_douyin_media_url(
+            "https://127.0.0.1:8080/internal"
+        ));
+        assert!(!is_allowed_douyin_media_url(
+            "https://169.254.169.254/latest/meta-data/"
+        ));
+        assert!(!is_allowed_douyin_media_url(
+            "https://user:pass@p3-sign.douyinpic.com/x.jpg"
+        ));
+        assert!(!is_allowed_douyin_media_url(
+            "https://evil-douyinpic.com/x.jpg"
+        ));
+
+        // Build a minimal valid 1x1 PNG encrypted with AES-256-GCM and a traversal message_id.
+        let png: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00,
+        ];
+        let key = [0x42u8; 32];
+        let nonce_bytes = [0x11u8; 12];
+        let skey = hex::encode(key);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        let ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), png)
+            .unwrap();
+        let mut encrypted = Vec::from(nonce_bytes);
+        encrypted.extend_from_slice(&ciphertext);
+        let md5_hex = format!("{:x}", Md5::digest(png));
+
+        let dir = TempDir::new().unwrap();
+        let media_dir = dir.path().join("media");
+        let msg = json!({
+            "message_id": "../../outside/evil",
+            "content": {
+                "resource_url": {
+                    "skey": skey,
+                    "md5": md5_hex,
+                    "data_size": png.len(),
+                }
+            }
+        });
+        let record = process_downloaded_image(
+            &msg,
+            &encrypted,
+            "https://p3-sign.douyinpic.com/a.png",
+            &media_dir,
+        )
+        .expect("decrypt & save");
+        let saved_path = Path::new(record["local_path"].as_str().unwrap());
+        assert!(
+            saved_path.starts_with(&media_dir),
+            "sanitized media path {saved_path:?} must stay inside {media_dir:?}"
+        );
+        assert!(!dir.path().join("outside").exists());
+    }
+
+    #[tokio::test]
+    async fn read_bounded_response_bytes_rejects_truncated_mid_stream_body() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // Request 1: truncated body (declares Content-Length: 100, drops after 16 bytes)
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut s1, &mut buf).await;
+            s1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\npartial!")
+                .await
+                .unwrap();
+            drop(s1);
+
+            // Request 2: complete body (declares Content-Length: 12, sends 12 bytes)
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = tokio::io::AsyncReadExt::read(&mut s2, &mut buf).await;
+            s2.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n\x89PNG\r\n\x1a\nfull",
+            )
+            .await
+            .unwrap();
+            let _ = s2.shutdown().await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp_trunc = client
+            .get(format!("http://{addr}/trunc.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_bounded_response_bytes(resp_trunc, 1024).await,
+            None,
+            "mid-stream truncated response must return None instead of partial bytes"
+        );
+
+        let resp_ok = client
+            .get(format!("http://{addr}/full.png"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            read_bounded_response_bytes(resp_ok, 1024).await.as_deref(),
+            Some(&b"\x89PNG\r\n\x1a\nfull"[..])
+        );
+        server.await.unwrap();
     }
 }

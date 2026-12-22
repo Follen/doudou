@@ -141,14 +141,24 @@ pub fn encode_fields(fields: &[Field]) -> Vec<u8> {
     let mut out = Vec::new();
     for item in fields {
         let tag = (u64::from(item.number) << 3) | u64::from(item.wire);
-        out.extend_from_slice(&encode_varint(tag));
         match (&item.wire, &item.value) {
-            (0, FieldValue::Varint(v)) => out.extend_from_slice(&encode_varint(*v)),
+            (0, FieldValue::Varint(v)) => {
+                out.extend_from_slice(&encode_varint(tag));
+                out.extend_from_slice(&encode_varint(*v));
+            }
             (2, FieldValue::Bytes(b)) => {
+                out.extend_from_slice(&encode_varint(tag));
                 out.extend_from_slice(&encode_varint(b.len() as u64));
                 out.extend_from_slice(b);
             }
-            (1 | 5, FieldValue::Bytes(b)) => out.extend_from_slice(b),
+            (1, FieldValue::Bytes(b)) if b.len() == 8 => {
+                out.extend_from_slice(&encode_varint(tag));
+                out.extend_from_slice(b);
+            }
+            (5, FieldValue::Bytes(b)) if b.len() == 4 => {
+                out.extend_from_slice(&encode_varint(tag));
+                out.extend_from_slice(b);
+            }
             _ => {}
         }
     }

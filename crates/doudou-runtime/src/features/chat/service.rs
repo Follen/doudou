@@ -1,22 +1,30 @@
 //! Chat feature services: conversations, message collection, send/reply/image/like plans & execution.
 
-use std::fs;
+use std::fs::File;
 use std::future::Future;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use doudou_cdp::{AuthPolicy, ChromeSession, EvalWorld};
+use doudou_cdp::{AuthPolicy, ChromeSession, FetchRequest};
 use doudou_core::{
     DoudouError, Result, absolutize_path, default_local_message_window, expand_tilde,
-    infer_self_uid, resolve_conversation, resolve_conversation_by_id, resolve_message,
-    sha256_bytes,
+    infer_self_uid, io::sha256_file, resolve_conversation, resolve_conversation_by_id,
+    resolve_message, sha256_bytes,
 };
 use doudou_protocol::{
-    DEFAULT_LIKE_PROPERTY_KEY, SendMessageReference, SendTextMessageParams, SetPropertyParams,
-    build_reference_hint, build_send_text_message_request, build_set_property_request,
-    parse_send_request, parse_send_response, parse_set_property_response, property_has_user,
+    ConversationRef, DEFAULT_LIKE_PROPERTY_KEY, GET_CONVERSATION_INFO_LIST_V2_CMD, GET_TICKET_CMD,
+    ImImageFormat, MentionSpan, SendImageMessageParams, SendImagePayload, SendMessageReference,
+    SendTextMessageParams, SendVideoMessageParams, SendVideoPayload, SetPropertyParams,
+    VodUploadEndpoints, build_get_conversation_info_list_v2_request, build_get_ticket_request,
+    build_reference_hint, build_send_image_message_request,
+    build_send_text_message_with_mentions_request, build_send_video_message_request,
+    build_set_property_request, build_web_api_url, detect_image, im_endpoint,
+    parse_get_conversation_info_list_v2_response, parse_get_ticket_response,
+    parse_im_upload_config, parse_send_response, parse_set_property_response,
+    upload_im_image_to_vod, upload_im_video_to_vod, web_path, with_envelope_inbox_type,
 };
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, WritePlan, complete_plan,
@@ -27,32 +35,59 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::reads::chat::{
     collect_messages, collect_messages_for_target, ensure_im_envelope_and_tickets,
-    list_conversations, refresh_session_index, resolve_session_self_uid,
+    hydrate_group_participants, list_conversations, refresh_session_index,
+    resolve_session_self_uid,
 };
 
 const SEND_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/send";
 const LIKE_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/set_property";
+const DOUYIN_ORIGIN: &str = "https://www.douyin.com/";
+const CHAT_PAGE_URL: &str = "https://www.douyin.com/chat";
+const IM_UPLOAD_APP_ID: &str = "6383";
+const MAX_CHAT_IMAGE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_CHAT_VIDEO_BYTES: u64 = 4_u64 << 30;
 
-fn plan_number(value: &Value, field: &str) -> Result<u64> {
+pub(super) fn plan_number(value: &Value, field: &str) -> Result<u64> {
     value
         .as_u64()
         .or_else(|| value.as_str()?.parse().ok())
         .ok_or_else(|| DoudouError::new("INVALID_PLAN", format!("Invalid {field} in chat plan.")))
 }
 
-struct ChatTarget {
-    id: String,
-    short_id: u64,
-    kind: u64,
+pub(super) struct ChatTarget {
+    pub(super) id: String,
+    pub(super) short_id: u64,
+    pub(super) kind: u64,
+    pub(super) inbox_type: Option<u64>,
+}
+
+/// Apply a non-zero conversation `inbox_type` onto outer IM `Request` field `6`.
+///
+/// Douyin Web's `get_by_user_init` envelope already carries the live session's primary
+/// `inbox_type` (typically `1`); omitted/zero `inbox_type` fields on conversation records must
+/// NEVER clobber the captured envelope's authentic `inbox_type`.
+pub(super) fn apply_target_inbox_type(envelope: Vec<u8>, inbox_type: Option<u64>) -> Vec<u8> {
+    let Some(inbox) = inbox_type.filter(|&v| v > 0) else {
+        return envelope;
+    };
+    with_envelope_inbox_type(&envelope, inbox).unwrap_or(envelope)
 }
 
 impl ChatTarget {
-    fn from_plan(payload: &Value) -> Result<Self> {
+    pub(super) fn from_plan(payload: &Value) -> Result<Self> {
         let conversation = &payload["conversation"];
         let id = value_as_string(conversation.get("conversation_id"));
         if id.trim().is_empty() {
             return Err(DoudouError::new("INVALID_PLAN", "Missing conversation ID."));
         }
+        let inbox_type = conversation
+            .get("inbox_type")
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                conversation
+                    .pointer("/core_info/inbox_type")
+                    .and_then(Value::as_u64)
+            });
         Ok(Self {
             id,
             short_id: plan_number(
@@ -63,26 +98,223 @@ impl ChatTarget {
                 .get("conversation_type")
                 .filter(|v| !v.is_null())
                 .map_or(Ok(1), |v| plan_number(v, "conversation_type"))?,
+            inbox_type,
         })
     }
 
-    async fn envelope_and_ticket(&self, session: &mut ChromeSession) -> Result<(Vec<u8>, String)> {
-        let (envelope, mut tickets) = ensure_im_envelope_and_tickets(session).await?;
-        let ticket = tickets
-            .remove(&self.id)
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| {
-                DoudouError::new(
-                    "CONVERSATION_TICKET_MISSING",
-                    "No live ticket was found for the confirmed conversation.",
-                )
-            })?;
+    pub(super) async fn envelope_and_ticket(
+        &self,
+        session: &mut ChromeSession,
+    ) -> Result<(Vec<u8>, String)> {
+        let (raw_envelope, mut tickets) = ensure_im_envelope_and_tickets(session).await?;
+        let envelope = apply_target_inbox_type(raw_envelope, self.inbox_type);
+        let mut ticket = tickets.remove(&self.id).filter(|s| !s.trim().is_empty());
+        if ticket.is_none() {
+            let conv_ref = ConversationRef {
+                conversation_id: &self.id,
+                conversation_short_id: self.short_id,
+                conversation_type: self.kind,
+            };
+            if let Ok(req) = build_get_conversation_info_list_v2_request(
+                &envelope,
+                std::slice::from_ref(&conv_ref),
+                None,
+            ) && let Some(ep) = im_endpoint(GET_CONVERSATION_INFO_LIST_V2_CMD)
+                && let Ok((200, resp)) = session.post_protobuf(ep, &req).await
+                && let Ok(parsed) = parse_get_conversation_info_list_v2_response(&resp)
+            {
+                ticket = parsed
+                    .pointer("/conversations/0/ticket")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned);
+            }
+            if ticket.is_none() {
+                let to_id = if self.kind == 1 {
+                    let parts: Vec<u64> = self
+                        .id
+                        .split(':')
+                        .skip(2)
+                        .filter_map(|p| p.parse::<u64>().ok())
+                        .collect();
+                    let self_uid = resolve_session_self_uid(session)
+                        .await
+                        .and_then(|s| s.parse::<u64>().ok());
+                    parts
+                        .into_iter()
+                        .find(|uid| Some(*uid) != self_uid)
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                if let Ok(req) = build_get_ticket_request(&envelope, &conv_ref, to_id, None)
+                    && let Some(ep) = im_endpoint(GET_TICKET_CMD)
+                    && let Ok((200, resp)) = session.post_protobuf(ep, &req).await
+                    && let Ok(parsed) = parse_get_ticket_response(&resp)
+                {
+                    ticket = parsed
+                        .get("ticket")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                }
+            }
+        }
+        let ticket = ticket.ok_or_else(|| {
+            DoudouError::new(
+                "CONVERSATION_TICKET_MISSING",
+                "No live ticket was found for the confirmed conversation.",
+            )
+        })?;
         session.ensure_authenticated(AuthPolicy::FailFast).await?;
         Ok((envelope, ticket))
     }
 }
 
-fn client_message_id() -> String {
+/// Fetch a live conversation by exact `conversation_id` via `610 GET_CONVERSATION_INFO_LIST_V2`
+/// when it is not yet present in the cached `session-index` (for example, a brand-new group
+/// created via `609 CREATE_CONVERSATION_V2`). Enriches participant display names from `known_convs`.
+pub(super) async fn fetch_live_conversation_by_id(
+    session: &mut ChromeSession,
+    conversation_id: &str,
+    known_convs: &[Value],
+) -> Option<Value> {
+    let trimmed = conversation_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (short_id, conv_type) = if let Ok(numeric) = trimmed.parse::<u64>() {
+        (numeric, 2u64)
+    } else if trimmed.starts_with("0:1:") {
+        (0u64, 1u64)
+    } else {
+        return None;
+    };
+    let (base_envelope, _) = ensure_im_envelope_and_tickets(session).await.ok()?;
+    let ep = im_endpoint(GET_CONVERSATION_INFO_LIST_V2_CMD)?;
+    let conv_ref = ConversationRef {
+        conversation_id: trimmed,
+        conversation_short_id: short_id,
+        conversation_type: conv_type,
+    };
+    let mut found_info: Option<(Value, Option<u64>)> = None;
+    let probe_inboxes: [Option<u64>; 3] = [None, Some(1), Some(0)];
+    for inbox in probe_inboxes {
+        let env = match inbox {
+            None => base_envelope.clone(),
+            Some(v) => with_envelope_inbox_type(&base_envelope, v)
+                .unwrap_or_else(|_| base_envelope.clone()),
+        };
+        let Ok(req) = build_get_conversation_info_list_v2_request(
+            &env,
+            std::slice::from_ref(&conv_ref),
+            None,
+        ) else {
+            continue;
+        };
+        let Ok((200, resp)) = session.post_protobuf(ep, &req).await else {
+            continue;
+        };
+        let Ok(parsed) = parse_get_conversation_info_list_v2_response(&resp) else {
+            continue;
+        };
+        if parsed["protobuf_status"].as_i64() == Some(0)
+            && let Some(first) = parsed.pointer("/conversations/0")
+        {
+            let reported_inbox = first
+                .get("inbox_type")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    first
+                        .pointer("/core_info/inbox_type")
+                        .and_then(Value::as_u64)
+                })
+                .filter(|&v| v > 0)
+                .or_else(|| inbox.filter(|&v| v > 0));
+            found_info = Some((first.clone(), reported_inbox));
+            break;
+        }
+    }
+    let (info, resolved_inbox_type) = found_info?;
+    let id = info["conversation_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let resolved_short = info["conversation_short_id"]
+        .as_str()
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map_or_else(|| short_id.to_string(), str::to_owned);
+    let resolved_type = info["conversation_type"].as_u64().unwrap_or(conv_type);
+    let kind = if resolved_type == 2 {
+        "group"
+    } else {
+        "direct"
+    };
+    let display_name = info
+        .pointer("/core_info/name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(id);
+
+    let mut known_users: std::collections::HashMap<String, Value> =
+        std::collections::HashMap::new();
+    for conv in known_convs {
+        if let Some(parts) = conv
+            .pointer("/participants/participants")
+            .and_then(Value::as_array)
+        {
+            for p in parts {
+                let uid = value_as_string(p.get("uid"));
+                if !uid.is_empty() {
+                    known_users.entry(uid).or_insert_with(|| p.clone());
+                }
+            }
+        }
+    }
+    let mut participants = info["participants"].clone();
+    if let Some(arr) = participants
+        .get_mut("participants")
+        .and_then(Value::as_array_mut)
+    {
+        for p in arr.iter_mut() {
+            let uid = value_as_string(p.get("uid"));
+            if let Some(known) = known_users.get(&uid)
+                && let Some(obj) = p.as_object_mut()
+            {
+                for field in [
+                    "nickname",
+                    "display_name",
+                    "unique_id",
+                    "remark_name",
+                    "sec_uid",
+                ] {
+                    let missing = obj
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .is_none_or(|s| s.trim().is_empty());
+                    if missing && let Some(val) = known.get(field).filter(|v| !v.is_null()) {
+                        obj.insert(field.to_owned(), val.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Some(json!({
+        "conversation_id": id,
+        "conversation_short_id": resolved_short,
+        "conversation_type": resolved_type,
+        "kind": kind,
+        "inbox": "established",
+        "inbox_type": resolved_inbox_type,
+        "display_name": display_name,
+        "participants": participants,
+        "core_info": info["core_info"],
+        "setting_info": info["setting_info"],
+    }))
+}
+
+pub(super) fn client_message_id() -> String {
     let mut bytes = rand::random::<[u8; 16]>();
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -108,6 +340,14 @@ fn reply_reference(reply: &Value) -> Result<SendMessageReference> {
         Value::Null => json!({"text": text}).to_string(),
         value => value.to_string(),
     };
+    let root_message_id = reply
+        .pointer("/reference_info/root_message_id")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|&v| v > 0);
+    let root_message_conv_index = reply
+        .pointer("/reference_info/root_message_conv_index")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .filter(|&v| v > 0);
     Ok(SendMessageReference {
         referenced_message_id: plan_number(&reply["message_id"], "reply.message_id")?,
         hint: build_reference_hint(
@@ -124,12 +364,17 @@ fn reply_reference(reply: &Value) -> Result<SendMessageReference> {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         ),
-        ref_message_type: kind,
-        referenced_message_status: 0,
+        root_message_id,
+        root_message_conv_index,
+        ext: Vec::new(),
     })
 }
 
-fn check_write_response(http_status: u16, parsed: &Value, business_field: &str) -> Result<()> {
+pub(super) fn check_write_response(
+    http_status: u16,
+    parsed: &Value,
+    business_field: &str,
+) -> Result<()> {
     if ["/gateway/decision", "/gateway/data/decision"]
         .iter()
         .any(|path| {
@@ -145,13 +390,30 @@ fn check_write_response(http_status: u16, parsed: &Value, business_field: &str) 
         )
         .with_details(json!({"gateway_decision": "KICK"})));
     }
+    let check_code_failed = parsed
+        .get("check_code")
+        .and_then(Value::as_i64)
+        .is_some_and(|code| code != 0);
     if http_status != 200
         || !parsed["gateway"].is_null()
         || parsed["protobuf_status"].as_i64() != Some(0)
         || parsed[business_field].as_u64() != Some(0)
+        || check_code_failed
     {
-        return Err(DoudouError::new("WRITE_RESULT_UNKNOWN", "The server did not confirm the chat write.")
-            .with_details(json!({"http_status": http_status, "protobuf_status": parsed["protobuf_status"], business_field: parsed[business_field]})));
+        return Err(DoudouError::new(
+            "WRITE_RESULT_UNKNOWN",
+            "The server did not confirm the chat write.",
+        )
+        .with_details(json!({
+            "http_status": http_status,
+            "protobuf_status": parsed["protobuf_status"],
+            "status_text": parsed.get("status_text").cloned().unwrap_or(Value::Null),
+            business_field: parsed[business_field],
+            "check_code": parsed.get("check_code").cloned().unwrap_or(Value::Null),
+            "check_message": parsed.get("check_message").cloned().unwrap_or(Value::Null),
+            "extra_info": parsed.get("extra_info").cloned().unwrap_or(Value::Null),
+            "gateway": parsed["gateway"],
+        })));
     }
     Ok(())
 }
@@ -208,6 +470,23 @@ async fn send_text(
             ));
         }
     };
+    let mentions: Vec<MentionSpan> = payload
+        .get("mentions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|m| {
+                    Ok(MentionSpan {
+                        uid: plan_number(&m["uid"], "mentions.uid")?,
+                        location: m["location"].as_u64().unwrap_or(0) as usize,
+                        length: m["length"].as_u64().unwrap_or(0) as usize,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
     let (envelope, ticket) = target.envelope_and_ticket(session).await?;
     let client_id = client_message_id();
     let params = SendTextMessageParams {
@@ -219,7 +498,7 @@ async fn send_text(
         client_message_id: &client_id,
         reference,
     };
-    let req = build_send_text_message_request(&envelope, &params, None)?;
+    let req = build_send_text_message_with_mentions_request(&envelope, &params, &mentions, None)?;
     let (status, resp) = session
         .post_protobuf_once(SEND_ENDPOINT, &req)
         .await
@@ -228,55 +507,111 @@ async fn send_text(
         .map_err(DoudouError::mark_write_started)
 }
 
-// The web composer hides its native file input on some Chrome builds. Bind it only
-// after the selected row matches the confirmed conversation.
-const IMAGE_ROW: &str = r#"((id, name, duplicate) => () => {
-        const matches = [...document.querySelectorAll('[data-e2e="conversation-item"]')].filter(row => {
-            const attrs = ['data-conversation-id', 'data-conv-id', 'data-session-id'];
-            const ids = [row, ...row.querySelectorAll('[data-conversation-id],[data-conv-id],[data-session-id]')]
-                .flatMap(node => attrs.map(attr => node.getAttribute(attr))).filter(Boolean);
-            if (ids.length) return ids.includes(id);
-            const rowId = row.getAttribute('data-id') || row.id;
-            if (rowId) return rowId === id;
-            return !duplicate && name && row.innerText.split('\n').some(line => line.trim() === name);
-        });
-        return matches.length === 1 ? matches[0] : null;
-})"#;
-
-const PREPARE_IMAGE_UPLOAD: &str = r#"(async (findRow, clicked) => {
-    const until = Date.now() + 15000;
-    let reset = false;
-    while (Date.now() < until) {
-        const row = findRow();
-        if (row?.className.includes('conversationConversationItemcurConversation')) {
-            if (document.querySelector('[role="dialog"] .MsgInputSendFileModalbox')) return null;
-            const inputs = document.querySelectorAll('[data-e2e="msg-input"] input[type=file]:not(:disabled)');
-            if (inputs.length === 1) return { clicked, onlyFileInput: document.querySelectorAll('input[type=file]').length === 1 };
-        } else if (row && !clicked) {
-            row.scrollIntoView({block: 'nearest'});
-            row.click();
-            clicked = true;
-        } else if (!row && !clicked) {
-            let list = document.querySelector('[data-e2e="conversation-item"]')?.parentElement;
-            while (list && list !== document.body && list.scrollHeight <= list.clientHeight + 1) list = list.parentElement;
-            if (list && list !== document.body) {
-                list.scrollTop = reset ? list.scrollTop + Math.max(100, list.clientHeight * 0.8) : 0;
-                reset = true;
-            }
-        }
-        await new Promise(resolve => setTimeout(resolve, 100));
+fn detect_im_image_format(path: &Path, bytes: &[u8]) -> ImImageFormat {
+    let magic_gif = detect_image(bytes).is_ok_and(|(ext, _)| ext == "gif");
+    let ext_gif = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"));
+    if magic_gif || ext_gif {
+        ImImageFormat::Gif
+    } else {
+        ImImageFormat::Standard
     }
-    return null;
-})"#;
+}
 
-const CONFIRM_IMAGE_PREVIEW: &str = r#"(filename => {
-    const dialogs = document.querySelectorAll('[role="dialog"]:has(.MsgInputSendFileModalbox img)');
-    if (dialogs.length !== 1 || !dialogs[0].innerText.split('\n').some(line => line.trim() === filename)) return false;
-    const buttons = dialogs[0].querySelectorAll('button.MsgInputSendFileModalbtnSure:not(:disabled)');
-    if (buttons.length !== 1 || !buttons[0].getClientRects().length) return false;
-    buttons[0].click();
-    return true;
-})"#;
+fn inspect_chat_image_file(
+    path: &Path,
+    missing_msg: &str,
+    empty_msg: &str,
+    invalid_magic_msg: Option<&str>,
+) -> Result<(u64, &'static str, &'static str, ImImageFormat, String)> {
+    let metadata = path.metadata().map_err(|_| {
+        DoudouError::new("IMAGE_NOT_FOUND", missing_msg)
+            .with_details(json!({ "path": path.display().to_string() }))
+    })?;
+    if !metadata.is_file() {
+        return Err(DoudouError::new("IMAGE_NOT_FOUND", missing_msg)
+            .with_details(json!({ "path": path.display().to_string() })));
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(DoudouError::new("SEND_PAYLOAD_INVALID", empty_msg));
+    }
+    if size > MAX_CHAT_IMAGE_BYTES {
+        return Err(DoudouError::new(
+            "IMAGE_TOO_LARGE",
+            format!("Image exceeds 50 MiB ({size} bytes > {MAX_CHAT_IMAGE_BYTES} bytes)."),
+        )
+        .with_details(json!({
+            "path": path.display().to_string(),
+            "size_bytes": size,
+            "max_bytes": MAX_CHAT_IMAGE_BYTES,
+        })));
+    }
+    let mut header = [0_u8; 32];
+    let header_len = File::open(path)
+        .and_then(|mut f| f.read(&mut header))
+        .map_err(|e| {
+            DoudouError::new(
+                "IO_ERROR",
+                format!("Failed reading image {}: {e}", path.display()),
+            )
+        })?;
+    let (format_str, mime) = match (detect_image(&header[..header_len]), invalid_magic_msg) {
+        (Ok(pair), _) => pair,
+        (Err(_), Some(msg)) => {
+            return Err(DoudouError::new("SEND_PAYLOAD_INVALID", msg)
+                .with_details(json!({ "path": path.display().to_string() })));
+        }
+        (Err(_), None) => ("bin", "application/octet-stream"),
+    };
+    let im_format = detect_im_image_format(path, &header[..header_len]);
+    let sha256 = sha256_file(path).map_err(|e| {
+        DoudouError::new(
+            "IO_ERROR",
+            format!("Failed hashing image {}: {e}", path.display()),
+        )
+    })?;
+    Ok((size, format_str, mime, im_format, sha256))
+}
+
+fn inspect_chat_video_file(
+    path: &Path,
+    missing_msg: &str,
+    empty_msg: &str,
+) -> Result<(u64, String)> {
+    let metadata = path.metadata().map_err(|_| {
+        DoudouError::new("VIDEO_FILE_NOT_FOUND", missing_msg)
+            .with_details(json!({ "path": path.display().to_string() }))
+    })?;
+    if !metadata.is_file() {
+        return Err(DoudouError::new("VIDEO_FILE_NOT_FOUND", missing_msg)
+            .with_details(json!({ "path": path.display().to_string() })));
+    }
+    let size = metadata.len();
+    if size == 0 {
+        return Err(DoudouError::new("SEND_PAYLOAD_INVALID", empty_msg));
+    }
+    if size > MAX_CHAT_VIDEO_BYTES {
+        return Err(DoudouError::new(
+            "VIDEO_FILE_TOO_LARGE",
+            format!("Video exceeds 4 GiB ({size} bytes > {MAX_CHAT_VIDEO_BYTES} bytes)."),
+        )
+        .with_details(json!({
+            "path": path.display().to_string(),
+            "size_bytes": size,
+            "max_bytes": MAX_CHAT_VIDEO_BYTES,
+        })));
+    }
+    let sha256 = sha256_file(path).map_err(|e| {
+        DoudouError::new(
+            "IO_ERROR",
+            format!("Failed hashing video {}: {e}", path.display()),
+        )
+    })?;
+    Ok((size, sha256))
+}
 
 async fn send_image(
     session: &mut ChromeSession,
@@ -284,179 +619,365 @@ async fn send_image(
     payload: &Value,
     target: &ChatTarget,
 ) -> Result<Value> {
+    send_image_with_endpoints(session, plan_id, payload, target, None).await
+}
+
+async fn send_image_with_endpoints(
+    session: &mut ChromeSession,
+    plan_id: &str,
+    payload: &Value,
+    target: &ChatTarget,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<Value> {
     let path = Path::new(payload["image_path"].as_str().unwrap_or_default());
-    if !path.is_file() {
-        return Err(DoudouError::new(
-            "IMAGE_NOT_FOUND",
-            "The confirmed image file is missing.",
-        ));
-    }
-    let bytes = fs::read(path).map_err(|e| {
-        DoudouError::new(
-            "IO_ERROR",
-            format!("Could not read the confirmed image: {e}"),
-        )
-    })?;
-    if payload.pointer("/image/sha256").and_then(Value::as_str)
-        != Some(sha256_bytes(&bytes).as_str())
-    {
+    let (_, _, _, format, actual_sha256) = match inspect_chat_image_file(
+        path,
+        "The confirmed image file is missing.",
+        "The confirmed image file has changed.",
+        None,
+    ) {
+        Ok(info) => info,
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "SEND_PAYLOAD_INVALID" | "IMAGE_TOO_LARGE"
+            ) =>
+        {
+            return Err(DoudouError::new(
+                "PLAN_DRIFTED",
+                "The confirmed image file has changed.",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if payload.pointer("/image/sha256").and_then(Value::as_str) != Some(actual_sha256.as_str()) {
         return Err(DoudouError::new(
             "PLAN_DRIFTED",
             "The confirmed image file has changed.",
         ));
     }
-    session.navigate_douyin("/chat").await?;
-    session.ensure_authenticated(AuthPolicy::FailFast).await?;
-    upload_image(session, plan_id, payload, target, path).await
+    let reference = match &payload["reply"] {
+        Value::Object(_) => Some(reply_reference(&payload["reply"])?),
+        Value::Null if payload["mode"] != "image_reply" => None,
+        _ => {
+            return Err(DoudouError::new(
+                "INVALID_PLAN",
+                "Missing or invalid reply target.",
+            ));
+        }
+    };
+    let (envelope, ticket) = target.envelope_and_ticket(session).await?;
+    session.ensure_origin(DOUYIN_ORIGIN, CHAT_PAGE_URL).await?;
+
+    let config_path = web_path("im_upload_config").unwrap_or("/aweme/v1/web/im/upload/config/v2");
+    let config_url = build_web_api_url(config_path, &[]);
+    let config_resp = session
+        .page_fetch(&FetchRequest::get_text(&config_url).with_timeout_ms(15_000))
+        .await?;
+    let config_json: Value = config_resp
+        .body_text
+        .as_deref()
+        .filter(|_| config_resp.ok)
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| {
+            DoudouError::new(
+                "UPLOAD_FAILED",
+                "Failed to fetch IM image upload credentials.",
+            )
+            .with_details(json!({
+                "stage": "im_upload_config",
+                "http_status": config_resp.status,
+            }))
+        })?;
+    let auth = parse_im_upload_config(&config_json)?;
+
+    let uid = resolve_session_self_uid(session)
+        .await
+        .or_else(|| infer_self_uid(std::slice::from_ref(&payload["conversation"])))
+        .unwrap_or_default();
+    let endpoints = if let Some(custom) = endpoints_override {
+        VodUploadEndpoints {
+            vod_base: custom.vod_base.clone(),
+            imagex_base: custom.imagex_base.clone(),
+            region: custom.region.clone(),
+            app_id: IM_UPLOAD_APP_ID.to_owned(),
+            space_name: auth.space_name.clone(),
+            image_service_id: custom.image_service_id.clone(),
+            tos_scheme_override: custom.tos_scheme_override.clone(),
+        }
+    } else {
+        VodUploadEndpoints {
+            app_id: IM_UPLOAD_APP_ID.to_owned(),
+            space_name: auth.space_name.clone(),
+            ..Default::default()
+        }
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
+    let uploaded =
+        upload_im_image_to_vod(&client, &endpoints, &auth.sts, &uid, path, format).await?;
+
+    let client_id = client_message_id();
+    let params = SendImageMessageParams {
+        conversation_id: &target.id,
+        conversation_type: target.kind,
+        conversation_short_id: target.short_id,
+        image: SendImagePayload {
+            oid: &uploaded.oid,
+            skey: &uploaded.skey,
+            md5: &uploaded.md5,
+            data_size: uploaded.data_size,
+            cover_width: uploaded.cover_width,
+            cover_height: uploaded.cover_height,
+            awe_type: uploaded.awe_type,
+        },
+        ticket: &ticket,
+        client_message_id: &client_id,
+        reference,
+    };
+    let req = build_send_image_message_request(&envelope, &params, None)?;
+    let (status, resp) = session
+        .post_protobuf_once(SEND_ENDPOINT, &req)
+        .await
+        .map_err(DoudouError::mark_write_started)?;
+    let mut receipt = send_receipt(plan_id, &client_id, &req, status, &resp, 0)
+        .map_err(DoudouError::mark_write_started)?;
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert(
+            "image_upload".to_owned(),
+            json!({
+                "oid": uploaded.oid,
+                "md5": uploaded.md5,
+                "data_size": uploaded.data_size,
+                "cover_width": uploaded.cover_width,
+                "cover_height": uploaded.cover_height,
+                "awe_type": uploaded.awe_type,
+            }),
+        );
+    }
+    Ok(receipt)
 }
 
-async fn upload_image(
+async fn send_video(
     session: &mut ChromeSession,
     plan_id: &str,
     payload: &Value,
     target: &ChatTarget,
-    path: &Path,
 ) -> Result<Value> {
-    let page = session.ensure_page().await?;
-    let name = &payload["conversation"]["display_name"];
-    let duplicate = payload["conversation"]["display_name_duplicate_count"]
-        .as_u64()
-        .is_some_and(|count| count > 1);
-    let find_row = format!("{IMAGE_ROW}({}, {name}, {duplicate})", json!(target.id));
-    let mut clicked = false;
-    for node in session
-        .ax_tree()
-        .await?
-        .iter()
-        .filter(|n| !n.disabled && !n.ignored && Some(n.name.as_str()) == name.as_str())
-        .filter_map(|n| n.backend_dom_node_id)
-    {
-        if let Ok(Some((x, y))) = page.content_quad_center(node).await {
-            let hit = format!(
-                "(row => !!row && !row.className.includes('conversationConversationItemcurConversation') && row.contains(document.elementFromPoint({x}, {y})))({find_row}())"
-            );
-            if page.eval_json(&hit, EvalWorld::Isolated).await? == true {
-                session.click_ax_node(node).await?;
-                clicked = true;
-                break;
-            }
-        }
-    }
-    let script = format!("{PREPARE_IMAGE_UPLOAD}({find_row}, {clicked})");
-    let prepared = page.eval_json(&script, EvalWorld::Isolated).await?;
-    let only_input = prepared["onlyFileInput"].as_bool().ok_or_else(|| {
-        DoudouError::new(
-            "PAGE_ADAPTER_DRIFTED",
-            "Could not select the confirmed conversation and its image input.",
-        )
-    })?;
-    let nodes = session.ax_tree().await?;
-    let mut inputs = nodes
-        .iter()
-        .filter(|n| {
-            !n.ignored
-                && !n.disabled
-                && n.role == "button"
-                && matches!(n.name.as_str(), "选择文件" | "Choose File" | "Choose Files")
-        })
-        .filter_map(|n| n.backend_dom_node_id);
-    let node = inputs
-        .next()
-        .filter(|_| only_input && inputs.next().is_none());
-    let capture = page
-        .enable_network_capture(vec![SEND_ENDPOINT.to_owned()])
-        .await?;
-    let is_send = |ex: &doudou_cdp::CapturedNetworkExchange| {
-        ex.method.eq_ignore_ascii_case("POST") && ex.url.split('?').next() == Some(SEND_ENDPOINT)
-    };
-    let previous: std::collections::HashSet<_> = capture
-        .collect_map(|ex| is_send(ex).then(|| ex.request_id.clone()))
-        .into_iter()
-        .collect();
-    let files = [path.to_path_buf()];
-    let filename = json!(
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or_default()
-    );
-    let preview = format!("{CONFIRM_IMAGE_PREVIEW}({filename})");
-    async {
-        if let Some(id) = node {
-            page.set_file_input_files_by_backend_node(id, &files)
-                .await?;
-        } else {
-            page.set_file_input_files(
-                r#"[data-e2e="msg-input"] input[type=file]:not(:disabled)"#,
-                &files,
-            )
-            .await?;
-        }
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-        let mut clicked = false;
-        while tokio::time::Instant::now() < deadline {
-            let exchanges =
-                capture.filter_cloned(|ex| is_send(ex) && !previous.contains(&ex.request_id));
-            match exchanges.as_slice() {
-                [] if !clicked => {
-                    clicked = page.eval_json(&preview, EvalWorld::Isolated).await? == true;
-                }
-                [ex] => {
-                    if let (Some(req), Some(resp), Some(status)) =
-                        (&ex.request_body, &ex.response_body, ex.status)
-                    {
-                        return send_receipt(
-                            plan_id,
-                            &image_client_id(req, target)?,
-                            req,
-                            status,
-                            resp,
-                            1 + u32::from(prepared["clicked"] == true) + u32::from(clicked),
-                        );
-                    }
-                }
-                [] => {}
-                _ => break,
-            }
-            capture.wait_change(Duration::from_millis(150)).await;
-        }
-        Err(DoudouError::new(
-            "WRITE_RESULT_UNKNOWN",
-            "Could not verify one image send receipt.",
-        ))
-    }
-    .await
-    .map_err(DoudouError::mark_write_started)
+    send_video_with_endpoints(session, plan_id, payload, target, None).await
 }
 
-fn image_client_id(req: &[u8], target: &ChatTarget) -> Result<String> {
-    let sent = parse_send_request(req)?;
-    let resource = &sent["content"]["resource_url"];
-    if sent["conversation_id"] != target.id
-        || plan_number(&sent["conversation_short_id"], "conversation_short_id").ok()
-            != Some(target.short_id)
-        || sent["conversation_type"] != target.kind
-        || sent["message_type"] != 27
-        || sent["content"]["aweType"] != 2702
-        || !sent["referenced_message_id"].is_null()
-        || !["oid", "skey"]
-            .iter()
-            .all(|k| resource[k].as_str().is_some_and(|s| !s.is_empty()))
+async fn send_video_with_endpoints(
+    session: &mut ChromeSession,
+    plan_id: &str,
+    payload: &Value,
+    target: &ChatTarget,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<Value> {
+    let path = Path::new(payload["video_path"].as_str().unwrap_or_default());
+    let (_, actual_video_sha256) = match inspect_chat_video_file(
+        path,
+        "The confirmed video file is missing.",
+        "The confirmed video file has changed.",
+    ) {
+        Ok(info) => info,
+        Err(err)
+            if matches!(
+                err.code.as_str(),
+                "SEND_PAYLOAD_INVALID" | "VIDEO_FILE_TOO_LARGE"
+            ) =>
+        {
+            return Err(DoudouError::new(
+                "PLAN_DRIFTED",
+                "The confirmed video file has changed.",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
+    if payload.pointer("/video/sha256").and_then(Value::as_str)
+        != Some(actual_video_sha256.as_str())
     {
         return Err(DoudouError::new(
-            "WRITE_RESULT_UNKNOWN",
-            "The image request did not match the confirmed plan.",
+            "PLAN_DRIFTED",
+            "The confirmed video file has changed.",
         ));
     }
-    sent["client_message_id"]
-        .as_str()
+    let cover_path_opt = payload
+        .get("cover_path")
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(PathBuf::from);
+    if let Some(cover_path) = &cover_path_opt {
+        let (_, _, _, _, actual_cover_sha256) = match inspect_chat_image_file(
+            cover_path,
+            "The confirmed video cover image is missing.",
+            "The confirmed cover image file has changed.",
+            None,
+        ) {
+            Ok(info) => info,
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "SEND_PAYLOAD_INVALID" | "IMAGE_TOO_LARGE"
+                ) =>
+            {
+                return Err(DoudouError::new(
+                    "PLAN_DRIFTED",
+                    "The confirmed cover image file has changed.",
+                ));
+            }
+            Err(err) => return Err(err),
+        };
+        if payload.pointer("/cover/sha256").and_then(Value::as_str)
+            != Some(actual_cover_sha256.as_str())
+        {
+            return Err(DoudouError::new(
+                "PLAN_DRIFTED",
+                "The confirmed cover image file has changed.",
+            ));
+        }
+    }
+    let reference = match &payload["reply"] {
+        Value::Object(_) => Some(reply_reference(&payload["reply"])?),
+        Value::Null if payload["mode"] != "video_reply" => None,
+        _ => {
+            return Err(DoudouError::new(
+                "INVALID_PLAN",
+                "Missing or invalid reply target.",
+            ));
+        }
+    };
+    let (envelope, ticket) = target.envelope_and_ticket(session).await?;
+    session.ensure_origin(DOUYIN_ORIGIN, CHAT_PAGE_URL).await?;
+
+    let config_path = web_path("im_upload_config").unwrap_or("/aweme/v1/web/im/upload/config/v2");
+    let config_url = build_web_api_url(config_path, &[]);
+    let config_resp = session
+        .page_fetch(&FetchRequest::get_text(&config_url).with_timeout_ms(15_000))
+        .await?;
+    let config_json: Value = config_resp
+        .body_text
+        .as_deref()
+        .filter(|_| config_resp.ok)
+        .and_then(|s| serde_json::from_str(s).ok())
         .ok_or_else(|| {
             DoudouError::new(
-                "WRITE_RESULT_UNKNOWN",
-                "The image request has no client message ID.",
+                "UPLOAD_FAILED",
+                "Failed to fetch IM video upload credentials.",
             )
-        })
+            .with_details(json!({
+                "stage": "im_upload_config",
+                "http_status": config_resp.status,
+            }))
+        })?;
+    let auth = parse_im_upload_config(&config_json)?;
+
+    let uid = resolve_session_self_uid(session)
+        .await
+        .or_else(|| infer_self_uid(std::slice::from_ref(&payload["conversation"])))
+        .unwrap_or_default();
+    // Douyin Web's `@pc-im/im` uploader (`1904` / `61437`) ALWAYS uses `public_image_config`
+    // STS & `public_image_config.space_name` for BOTH the encrypted video AND the check-pic
+    // STS (with `inner_image_config.space_name` as the check-pic space). Using `video_config`
+    // uploads the video into the wrong VOD space and causes `imapi` to reject `type=30` with 500.
+    let video_sts = &auth.sts;
+    let video_space = auth.space_name.clone();
+    let endpoints = if let Some(custom) = endpoints_override {
+        VodUploadEndpoints {
+            vod_base: custom.vod_base.clone(),
+            imagex_base: custom.imagex_base.clone(),
+            region: custom.region.clone(),
+            app_id: IM_UPLOAD_APP_ID.to_owned(),
+            space_name: video_space,
+            image_service_id: custom.image_service_id.clone(),
+            tos_scheme_override: custom.tos_scheme_override.clone(),
+        }
+    } else {
+        VodUploadEndpoints {
+            app_id: IM_UPLOAD_APP_ID.to_owned(),
+            space_name: video_space,
+            ..Default::default()
+        }
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(120))
+        .build()
+        .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
+    let check_pic = cover_path_opt
+        .as_deref()
+        .zip(auth.inner_image_space.as_deref())
+        .map(|(p, space)| (space, p));
+    let uploaded =
+        upload_im_video_to_vod(&client, &endpoints, video_sts, &uid, path, check_pic).await?;
+
+    let client_id = client_message_id();
+    let params = SendVideoMessageParams {
+        conversation_id: &target.id,
+        conversation_type: target.kind,
+        conversation_short_id: target.short_id,
+        video: SendVideoPayload {
+            tkey: &uploaded.tkey,
+            skey: &uploaded.skey,
+            md5: &uploaded.md5,
+            poster_oid: &uploaded.poster_oid,
+            poster_skey: &uploaded.poster_skey,
+            poster_md5: &uploaded.poster_md5,
+            width: uploaded.width,
+            height: uploaded.height,
+            check_pics: &uploaded.check_pics,
+        },
+        ticket: &ticket,
+        client_message_id: &client_id,
+        reference,
+    };
+    let req = build_send_video_message_request(&envelope, &params, None)?;
+    let (status, resp) = session
+        .post_protobuf_once(SEND_ENDPOINT, &req)
+        .await
+        .map_err(DoudouError::mark_write_started)?;
+    let mut receipt = send_receipt(plan_id, &client_id, &req, status, &resp, 0).map_err(|err| {
+        let mut details = err
+            .details
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        details.insert(
+            "video_upload".to_owned(),
+            json!({
+                "tkey": uploaded.tkey,
+                "skey_len": uploaded.skey.len(),
+                "poster_oid": uploaded.poster_oid,
+                "poster_skey_len": uploaded.poster_skey.len(),
+                "width": uploaded.width,
+                "height": uploaded.height,
+                "check_pics": uploaded.check_pics,
+            }),
+        );
+        DoudouError::new(err.code, err.message)
+            .with_details(Value::Object(details))
+            .mark_write_started()
+    })?;
+    if let Some(obj) = receipt.as_object_mut() {
+        obj.insert(
+            "video_upload".to_owned(),
+            json!({
+                "tkey": uploaded.tkey,
+                "md5": uploaded.md5,
+                "poster_oid": uploaded.poster_oid,
+                "width": uploaded.width,
+                "height": uploaded.height,
+                "check_pics": uploaded.check_pics,
+            }),
+        );
+    }
+    Ok(receipt)
 }
 
 /// RAII drop guard ensuring an [`doudou_storage::PlanStatus::Executing`] plan is transitioned
@@ -503,7 +1024,7 @@ impl Drop for PlanExecutionGuard {
     }
 }
 
-fn value_as_string(value: Option<&Value>) -> String {
+pub(super) fn value_as_string(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
@@ -524,10 +1045,18 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         .get("mode")
         .and_then(Value::as_str)
         .unwrap_or("text");
-    let expected_type: u64 = if mode == "image" { 27 } else { 7 };
+    let is_image_mode = matches!(mode, "image" | "image_reply");
+    let is_video_mode = matches!(mode, "video" | "video_reply");
+    let expected_type: u64 = if is_image_mode {
+        27
+    } else if is_video_mode {
+        30
+    } else {
+        7
+    };
 
     let text_match = message.is_some_and(|msg| {
-        if mode == "image" {
+        if is_image_mode || is_video_mode {
             return true;
         }
         let actual_norm = msg
@@ -556,6 +1085,43 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
     });
     let msg_type_match = message
         .is_some_and(|msg| msg.get("message_type").and_then(Value::as_u64) == Some(expected_type));
+    let image_oid_match = if is_image_mode {
+        match (
+            result
+                .pointer("/image_upload/oid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            message
+                .and_then(|msg| msg.pointer("/content/resource_url/oid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
+    } else {
+        true
+    };
+    let video_tkey_match = if is_video_mode {
+        match (
+            result
+                .pointer("/video_upload/tkey")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+            message
+                .and_then(|msg| {
+                    msg.pointer("/content/video/tkey")
+                        .or_else(|| msg.pointer("/content/tkey"))
+                })
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(expected), Some(actual)) => expected == actual,
+            _ => true,
+        }
+    } else {
+        true
+    };
     let conv_match = message.is_some_and(|msg| {
         value_as_string(msg.get("conversation_id"))
             == value_as_string(payload.pointer("/conversation/conversation_id"))
@@ -565,7 +1131,9 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         && conv_match
         && msg_type_match
         && text_match
-        && reference_match;
+        && reference_match
+        && image_oid_match
+        && video_tkey_match;
 
     json!({
         "passed": passed,
@@ -574,27 +1142,64 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         "message_type_match": msg_type_match,
         "text_match": text_match,
         "reference_match": reference_match,
+        "image_oid_match": image_oid_match,
+        "video_tkey_match": video_tkey_match,
     })
 }
 
-/// Verify that a liked chat message shows `self_uid` in its protocol `property_list`.
+fn property_key_has_user(property_list: Option<&Value>, key: &str, uid: &str) -> bool {
+    let Some(map) = property_list.and_then(Value::as_object) else {
+        return false;
+    };
+    let has_in_key = |k: &str| {
+        map.get(k)
+            .and_then(|g| g.get("items"))
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("uid")
+                        .and_then(Value::as_str)
+                        .or_else(|| item.get("idempotent_id").and_then(Value::as_str))
+                        == Some(uid)
+                })
+            })
+    };
+    if has_in_key(key) {
+        return true;
+    }
+    key == DEFAULT_LIKE_PROPERTY_KEY && has_in_key("e:love")
+}
+
+/// Verify that a liked/unliked chat message shows the expected reaction state in `property_list`.
 pub fn verify_like_readback(payload: &Value, messages: &[Value]) -> Value {
     let message_id = value_as_string(payload.pointer("/message/message_id"));
     let self_uid = value_as_string(payload.get("self_uid"));
+    let remove = payload
+        .get("remove")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let property_key = payload
+        .get("property_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LIKE_PROPERTY_KEY);
     let matches: Vec<&Value> = messages
         .iter()
         .filter(|item| value_as_string(item.get("message_id")) == message_id)
         .collect();
-    let liked = matches.len() == 1
+    let present = matches.len() == 1
         && matches[0]
             .get("property_list")
-            .is_some_and(|props| property_has_user(Some(props), &self_uid));
+            .is_some_and(|props| property_key_has_user(Some(props), property_key, &self_uid));
+    let passed = matches.len() == 1 && (if remove { !present } else { present });
     json!({
-        "passed": liked,
+        "passed": passed,
         "message_id": message_id,
         "matches": matches.len(),
         "self_uid": self_uid,
-        "user_liked": liked,
+        "property_key": property_key,
+        "remove": remove,
+        "user_liked": present,
     })
 }
 
@@ -796,7 +1401,7 @@ pub(crate) fn annotate_display_name_duplicates(
     }
 }
 
-/// Create a confirmation-required write plan for sending a chat text, reply, or image message.
+/// Create a confirmation-required write plan for sending a chat text, reply, image, video, or `@mention` message.
 pub async fn plan_send(
     session: &Arc<AsyncMutex<ChromeSession>>,
     home: &Path,
@@ -804,15 +1409,6 @@ pub async fn plan_send(
     profile: &str,
     params: &Value,
 ) -> Result<Value> {
-    if params
-        .get("at")
-        .is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty()))
-    {
-        return Err(DoudouError::new(
-            "MENTION_UNSUPPORTED",
-            "Group mentions are not supported.",
-        ));
-    }
     let refreshed = {
         let mut guard = session.lock().await;
         refresh_session_index(&mut guard, home, data_root, profile, false).await?
@@ -830,12 +1426,339 @@ pub async fn plan_send(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut conversation = if target_by_id {
-        resolve_conversation_by_id(convs, target)?
+        match resolve_conversation_by_id(convs, target) {
+            Ok(conv) => conv,
+            Err(err) if err.code == "RECIPIENT_NOT_FOUND" => {
+                let mut guard = session.lock().await;
+                fetch_live_conversation_by_id(&mut guard, target, convs)
+                    .await
+                    .ok_or(err)?
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         resolve_conversation(convs, target)?
     };
     annotate_display_name_duplicates(&mut conversation, convs);
+
+    let has_mentions = params
+        .get("at")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| !s.trim().trim_start_matches('@').is_empty())
+        });
+    if has_mentions {
+        let is_group = conversation
+            .get("conversation_type")
+            .and_then(Value::as_u64)
+            == Some(2)
+            || conversation.get("kind").and_then(Value::as_str) == Some("group");
+        if !is_group {
+            return Err(DoudouError::new(
+                "MENTION_REQUIRES_GROUP",
+                "Group @mentions are only supported in group conversations.",
+            ));
+        }
+        let needs_hydration = conversation
+            .pointer("/participants/has_more")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || conversation
+                .pointer("/participants/participants")
+                .and_then(Value::as_array)
+                .is_none_or(|parts| {
+                    parts.is_empty()
+                        || parts.iter().any(|p| {
+                            let has_sec_uid = p
+                                .get("sec_uid")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.trim().is_empty());
+                            let has_name = ["nickname", "display_name", "alias", "name"]
+                                .iter()
+                                .any(|k| {
+                                    p.get(*k)
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|s| !s.trim().is_empty())
+                                });
+                            has_sec_uid && !has_name
+                        })
+                });
+        if needs_hydration {
+            let mut guard = session.lock().await;
+            hydrate_group_participants(&mut guard, home, data_root, profile, &mut conversation)
+                .await?;
+        }
+    }
+
     plan_send_for_conversation(home, data_root, profile, &conversation, params)
+}
+
+fn find_inline_mention_pos(
+    base_text: &str,
+    nickname: &str,
+    token: &str,
+    all_member_names: &[String],
+    claimed_ranges: &[(usize, usize)],
+) -> Option<(usize, usize)> {
+    let nick_ends_ascii_word = nickname
+        .chars()
+        .next_back()
+        .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    let mut search_from = 0usize;
+    while search_from < base_text.len() {
+        let rel = base_text[search_from..].find(token)?;
+        let start = search_from + rel;
+        let end = start + token.len();
+        search_from = start + 1;
+        while search_from < base_text.len() && !base_text.is_char_boundary(search_from) {
+            search_from += 1;
+        }
+
+        if claimed_ranges
+            .iter()
+            .any(|&(c_start, c_end)| start < c_end && c_start < end)
+        {
+            continue;
+        }
+
+        // Reject mid-email or mid-handle `@` such as `bob@Alice.com`.
+        if base_text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
+
+        // Reject ASCII handle continuations such as `@Alice` inside `@Alice123` or `@Alice_2`.
+        if nick_ends_ascii_word
+            && base_text[end..]
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
+
+        // Reject matching the prefix of a longer known group-member name (e.g. `@小王` inside `@小王总`).
+        let after_at = &base_text[start + 1..];
+        let matches_longer_member = all_member_names.iter().any(|other| {
+            if other.len() <= nickname.len() || !after_at.starts_with(other.as_str()) {
+                return false;
+            }
+            let other_ends_ascii = other
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+            !other_ends_ascii
+                || !after_at[other.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        });
+        if matches_longer_member {
+            continue;
+        }
+
+        let has_trailing_space = base_text[end..].starts_with(' ');
+        let claimed_end = end + usize::from(has_trailing_space);
+        return Some((start, claimed_end));
+    }
+    None
+}
+
+fn resolve_group_mentions(
+    conversation: &Value,
+    raw_at: &[String],
+    base_text: &str,
+) -> Result<(String, Vec<Value>)> {
+    let is_group = conversation
+        .get("conversation_type")
+        .and_then(Value::as_u64)
+        == Some(2)
+        || conversation.get("kind").and_then(Value::as_str) == Some("group");
+    if !is_group {
+        return Err(DoudouError::new(
+            "MENTION_REQUIRES_GROUP",
+            "Group @mentions are only supported in group conversations.",
+        ));
+    }
+    let participants = conversation
+        .pointer("/participants/participants")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+
+    let mut all_member_names: Vec<String> = Vec::new();
+    for p in participants {
+        for key in ["alias", "nickname", "display_name", "remark_name", "name"] {
+            if let Some(val) = p
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && !all_member_names.iter().any(|existing| existing == val)
+            {
+                all_member_names.push(val.to_owned());
+            }
+        }
+    }
+
+    let mut resolved = Vec::new();
+    for query in raw_at {
+        let q = query.trim().trim_start_matches('@');
+        if q.is_empty() {
+            continue;
+        }
+        let mut matched: Option<(u64, String)> = None;
+        let mut exact_matches: Vec<(u64, String)> = Vec::new();
+        for p in participants {
+            let uid = p
+                .get("uid")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+            let Some(uid) = uid else { continue };
+            let name = [
+                "alias",
+                "nickname",
+                "display_name",
+                "remark_name",
+                "name",
+                "unique_id",
+            ]
+            .iter()
+            .find_map(|k| {
+                p.get(*k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map_or_else(|| uid.to_string(), str::to_owned);
+            let sec_uid_matches = p
+                .get("sec_uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty() && s == q);
+            if uid.to_string() == q || sec_uid_matches {
+                matched = Some((uid, name));
+                break;
+            }
+            let candidates = [
+                p.get("alias").and_then(Value::as_str),
+                p.get("nickname").and_then(Value::as_str),
+                p.get("display_name").and_then(Value::as_str),
+                p.get("remark_name").and_then(Value::as_str),
+                p.get("name").and_then(Value::as_str),
+                p.get("unique_id").and_then(Value::as_str),
+            ];
+            if candidates.iter().flatten().any(|c| c.trim() == q)
+                && !exact_matches
+                    .iter()
+                    .any(|(existing_uid, _)| *existing_uid == uid)
+            {
+                exact_matches.push((uid, name));
+            }
+        }
+        if matched.is_none() {
+            if exact_matches.len() == 1 {
+                matched = exact_matches.into_iter().next();
+            } else if exact_matches.len() > 1 {
+                return Err(DoudouError::new(
+                    "MENTION_TARGET_AMBIGUOUS",
+                    format!("Multiple group members matched @{q}; pass an explicit numeric UID."),
+                ));
+            } else if participants.is_empty()
+                && let Ok(uid) = q.parse::<u64>()
+                && uid > 0
+            {
+                matched = Some((uid, uid.to_string()));
+            } else {
+                return Err(DoudouError::new(
+                    "MENTION_TARGET_NOT_FOUND",
+                    format!("Could not find group member @{q} in conversation participants."),
+                ));
+            }
+        }
+        if let Some(pair) = matched {
+            if !all_member_names.iter().any(|existing| existing == &pair.1) {
+                all_member_names.push(pair.1.clone());
+            }
+            resolved.push(pair);
+        }
+    }
+
+    let mut match_order: Vec<usize> = (0..resolved.len()).collect();
+    match_order.sort_by(|&a, &b| {
+        resolved[b]
+            .1
+            .len()
+            .cmp(&resolved[a].1.len())
+            .then_with(|| a.cmp(&b))
+    });
+    let mut inline_matches: Vec<Option<(usize, bool)>> = vec![None; resolved.len()];
+    let mut claimed_ranges: Vec<(usize, usize)> = Vec::new();
+    for idx in match_order {
+        let nickname = &resolved[idx].1;
+        let token = format!("@{nickname}");
+        if let Some((byte_pos, claimed_end)) = find_inline_mention_pos(
+            base_text,
+            nickname,
+            &token,
+            &all_member_names,
+            &claimed_ranges,
+        ) {
+            claimed_ranges.push((byte_pos, claimed_end));
+            let has_trailing_space = claimed_end > byte_pos + token.len();
+            inline_matches[idx] = Some((byte_pos, has_trailing_space));
+        }
+    }
+
+    let mut prefix = String::new();
+    let mut mentions_json = Vec::with_capacity(resolved.len());
+    let mut utf16_cursor: usize = 0;
+    for (idx, (uid, nickname)) in resolved.into_iter().enumerate() {
+        let token = format!("@{nickname}");
+        let len_utf16 = token.encode_utf16().count();
+        if let Some((byte_pos, has_trailing_space)) = inline_matches[idx] {
+            let loc_utf16 = base_text[..byte_pos].encode_utf16().count();
+            let span_len = len_utf16 + usize::from(has_trailing_space);
+            mentions_json.push(json!({
+                "uid": uid.to_string(),
+                "nickname": nickname,
+                "location": loc_utf16,
+                "length": span_len,
+                "prefixed": false,
+            }));
+        } else {
+            let span_len = len_utf16 + 1;
+            mentions_json.push(json!({
+                "uid": uid.to_string(),
+                "nickname": nickname,
+                "location": utf16_cursor,
+                "length": span_len,
+                "prefixed": true,
+            }));
+            prefix.push_str(&token);
+            prefix.push(' ');
+            utf16_cursor += span_len;
+        }
+    }
+    let prefix_utf16 = prefix.encode_utf16().count();
+    for item in &mut mentions_json {
+        if item["prefixed"] == false {
+            let orig = item["location"].as_u64().unwrap_or(0) as usize;
+            item["location"] = json!(orig + prefix_utf16);
+        }
+        if let Some(obj) = item.as_object_mut() {
+            obj.remove("prefixed");
+        }
+    }
+    let final_text = if prefix.is_empty() {
+        base_text.to_owned()
+    } else {
+        format!("{prefix}{base_text}")
+    };
+    Ok((final_text, mentions_json))
 }
 
 /// Create a send plan given an already-resolved `conversation` record (useful for direct testing).
@@ -860,42 +1783,59 @@ pub fn plan_send_for_conversation(
         .get("image")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty());
-    if text.is_some() == image.is_some() {
+    let video = params
+        .get("video")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let payload_kinds =
+        usize::from(text.is_some()) + usize::from(image.is_some()) + usize::from(video.is_some());
+    if payload_kinds != 1 {
         return Err(DoudouError::new(
             "SEND_PAYLOAD_INVALID",
-            "Exactly one of text or image is required.",
+            "Exactly one of text, image, or video is required.",
+        ));
+    }
+    let raw_at: Vec<String> = params
+        .get("at")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !raw_at.is_empty() && text.is_none() {
+        return Err(DoudouError::new(
+            "SEND_PAYLOAD_INVALID",
+            "Group @mentions (--at) require a --text message.",
         ));
     }
 
+    let base_mode = if image.is_some() {
+        "image"
+    } else if video.is_some() {
+        "video"
+    } else {
+        "text"
+    };
     let mut payload = json!({
         "conversation": conversation,
-        "mode": if image.is_some() { "image" } else { "text" },
+        "mode": base_mode,
     });
 
     if let Some(image_raw) = image {
-        if params
-            .get("reply")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return Err(DoudouError::new(
-                "IMAGE_REPLY_UNSUPPORTED",
-                "Replying with an image is not supported; send a text reply or send the image without --reply.",
-            ));
-        }
         let source = absolutize_path(&expand_tilde(Path::new(image_raw)));
-        if !source.is_file() {
-            return Err(
-                DoudouError::new("IMAGE_NOT_FOUND", "The image file does not exist.")
-                    .with_details(json!({ "path": source.display().to_string() })),
-            );
-        }
-        let bytes = fs::read(&source).map_err(|err| {
-            DoudouError::new(
-                "IO_ERROR",
-                format!("Failed reading image {}: {err}", source.display()),
-            )
-        })?;
+        let (size_bytes, format, mime, _, sha256) = inspect_chat_image_file(
+            &source,
+            "The image file does not exist.",
+            "The image file is empty.",
+            Some(
+                "Unsupported or unrecognized image format (expected PNG, JPEG, GIF, WebP, or HEIC).",
+            ),
+        )?;
         let name = source
             .file_name()
             .and_then(|n| n.to_str())
@@ -906,35 +1846,102 @@ pub fn plan_send_for_conversation(
                 "image".to_owned(),
                 json!({
                     "name": name,
-                    "bytes": bytes.len(),
-                    "sha256": sha256_bytes(&bytes),
+                    "bytes": size_bytes,
+                    "format": format,
+                    "mime": mime,
+                    "sha256": sha256,
                 }),
             );
         }
-    } else if let Some(text_str) = text {
+    } else if let Some(video_raw) = video {
+        let source = absolutize_path(&expand_tilde(Path::new(video_raw)));
+        let (video_size_bytes, video_sha256) = inspect_chat_video_file(
+            &source,
+            "The video file does not exist.",
+            "The video file is empty.",
+        )?;
+        let name = source
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("video.mp4");
         if let Some(obj) = payload.as_object_mut() {
-            obj.insert("text".to_owned(), json!(text_str));
+            obj.insert("video_path".to_owned(), json!(source.display().to_string()));
+            obj.insert(
+                "video".to_owned(),
+                json!({
+                    "name": name,
+                    "bytes": video_size_bytes,
+                    "sha256": video_sha256,
+                }),
+            );
         }
-        if let Some(reply_query) = params
-            .get("reply")
+        if let Some(cover_raw) = params
+            .get("cover")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
         {
-            let messages = read_messages(home, data_root, profile, conversation)?;
-            let target_msg = resolve_message(&messages, reply_query)?;
+            let cover_src = absolutize_path(&expand_tilde(Path::new(cover_raw)));
+            let (cover_size_bytes, cformat, cmime, _, cover_sha256) = inspect_chat_image_file(
+                &cover_src,
+                "The cover image file does not exist.",
+                "The cover image file is empty.",
+                Some("Unsupported or unrecognized cover image format."),
+            )?;
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
-                    "reply".to_owned(),
+                    "cover_path".to_owned(),
+                    json!(cover_src.display().to_string()),
+                );
+                obj.insert(
+                    "cover".to_owned(),
                     json!({
-                        "message_id": target_msg.get("message_id").cloned().unwrap_or(Value::Null),
-                        "text": target_msg["text"],
-                        "message_type": target_msg["message_type"],
-                        "content": target_msg["content"],
-                        "sender": target_msg.get("sender").cloned().unwrap_or(Value::Null),
+                        "bytes": cover_size_bytes,
+                        "format": cformat,
+                        "mime": cmime,
+                        "sha256": cover_sha256,
                     }),
                 );
-                obj.insert("mode".to_owned(), json!("reply"));
             }
+        }
+    } else if let Some(text_str) = text {
+        let (final_text, mentions) = if raw_at.is_empty() {
+            (text_str.to_owned(), Vec::new())
+        } else {
+            resolve_group_mentions(conversation, &raw_at, text_str)?
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("text".to_owned(), json!(final_text));
+            if !mentions.is_empty() {
+                obj.insert("mentions".to_owned(), Value::Array(mentions));
+            }
+        }
+    }
+
+    if let Some(reply_query) = params
+        .get("reply")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let messages = read_messages(home, data_root, profile, conversation)?;
+        let target_msg = resolve_message(&messages, reply_query)?;
+        let reply_mode = match base_mode {
+            "image" => "image_reply",
+            "video" => "video_reply",
+            _ => "reply",
+        };
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "reply".to_owned(),
+                json!({
+                    "message_id": target_msg.get("message_id").cloned().unwrap_or(Value::Null),
+                    "text": target_msg["text"],
+                    "message_type": target_msg["message_type"],
+                    "content": target_msg["content"],
+                    "sender": target_msg.get("sender").cloned().unwrap_or(Value::Null),
+                    "reference_info": target_msg.get("reference_info").cloned().unwrap_or(Value::Null),
+                }),
+            );
+            obj.insert("mode".to_owned(), json!(reply_mode));
         }
     }
 
@@ -979,7 +1986,7 @@ where
     .await
 }
 
-async fn execute_chat_plan<F, Fut>(
+pub(super) async fn execute_chat_plan<F, Fut>(
     home: &Path,
     data_root: &Path,
     profile: &str,
@@ -1001,7 +2008,7 @@ where
     {
         return Err(DoudouError::new(
             "MENTION_UNSUPPORTED",
-            "This stored plan uses a group mention and can no longer be executed.",
+            "This stored plan uses a legacy DOM group mention and can no longer be executed; create a new plan.",
         ));
     }
     let confirmed = confirm_plan(
@@ -1017,7 +2024,10 @@ where
     match runner(confirmed.clone()).await {
         Ok(mut result) => {
             let mark_if_dispatched = |err: DoudouError| {
-                if result["status"] == "already_liked" {
+                if matches!(
+                    result["status"].as_str(),
+                    Some("already_liked" | "already_unliked")
+                ) {
                     err
                 } else {
                     err.mark_write_started()
@@ -1148,7 +2158,8 @@ pub(super) async fn send_and_read_back(
         let mut guard = session.lock().await;
         match payload["mode"].as_str().unwrap_or("text") {
             "text" | "reply" => send_text(&mut guard, plan_id, payload, &target).await?,
-            "image" => send_image(&mut guard, plan_id, payload, &target).await?,
+            "image" | "image_reply" => send_image(&mut guard, plan_id, payload, &target).await?,
+            "video" | "video_reply" => send_video(&mut guard, plan_id, payload, &target).await?,
             _ => return Err(DoudouError::new("INVALID_PLAN", "Unknown chat send mode.")),
         }
     };
@@ -1284,7 +2295,18 @@ pub fn plan_like_for_conversation(
                 "The current account UID could not be derived from the active session or IM protocol index.",
             )
         })?;
-    let already_liked = property_has_user(message.get("property_list"), &self_uid);
+    let remove = params
+        .get("remove")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let property_key = params
+        .get("property_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LIKE_PROPERTY_KEY);
+    let already_present =
+        property_key_has_user(message.get("property_list"), property_key, &self_uid);
 
     let text_duplicate_count = message.get("text").and_then(Value::as_str).map_or(0, |t| {
         messages
@@ -1313,7 +2335,9 @@ pub fn plan_like_for_conversation(
                 "create_time_ms": message.get("create_time_ms").cloned().unwrap_or(Value::Null),
             },
             "self_uid": self_uid,
-            "already_liked": already_liked,
+            "property_key": property_key,
+            "remove": remove,
+            "already_liked": if remove { !already_present } else { already_present },
         }),
         DEFAULT_PLAN_TTL_SECONDS,
     )?;
@@ -1418,6 +2442,17 @@ async fn set_like(session: &mut ChromeSession, plan: &WritePlan, uid: &str) -> R
         .pointer("/message/ext/s:client_message_id")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let remove = plan
+        .payload
+        .get("remove")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let property_key = plan
+        .payload
+        .get("property_key")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_LIKE_PROPERTY_KEY);
     let (envelope, ticket) = target.envelope_and_ticket(session).await?;
     let params = SetPropertyParams {
         conversation_id: &target.id,
@@ -1426,9 +2461,9 @@ async fn set_like(session: &mut ChromeSession, plan: &WritePlan, uid: &str) -> R
         server_message_id: message_id,
         client_message_id: client_id,
         ticket: &ticket,
-        property_key: DEFAULT_LIKE_PROPERTY_KEY,
+        property_key,
         idempotent_id: uid,
-        remove: false,
+        remove,
     };
     let request = build_set_property_request(&envelope, &params, None)?;
     let (status, resp) = session
@@ -1439,7 +2474,9 @@ async fn set_like(session: &mut ChromeSession, plan: &WritePlan, uid: &str) -> R
     check_write_response(status, &parsed, "modify_status")
         .map_err(DoudouError::mark_write_started)?;
     Ok(
-        json!({"status": "liked", "plan_id": plan.plan_id, "dom_operations": 0, "protocol_direct": true,
+        json!({"status": if remove { "unliked" } else { "liked" }, "plan_id": plan.plan_id,
+        "property_key": property_key, "remove": remove,
+        "dom_operations": 0, "protocol_direct": true,
         "verification": {"protobuf_status": parsed["protobuf_status"], "modify_status": parsed["modify_status"],
             "server_message_id": message_id.to_string(), "client_message_id": client_id,
             "request_sha256": sha256_bytes(&request), "response_sha256": sha256_bytes(&resp)}}),
@@ -1478,12 +2515,17 @@ async fn like_and_read_back(
     mut plan: WritePlan,
 ) -> Result<Value> {
     if plan.payload["already_liked"] == true {
+        let remove = plan
+            .payload
+            .get("remove")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         return Ok(json!({
-            "status": "already_liked",
+            "status": if remove { "already_unliked" } else { "already_liked" },
             "plan_id": plan.plan_id,
             "dom_operations": 0,
             "network": {"requests": [], "responses": []},
-            "verification": {"passed": true, "already_liked": true, "source": "protocol_plan"}
+            "verification": {"passed": true, "already_liked": !remove, "already_unliked": remove, "source": "protocol_plan"}
         }));
     }
     let mut uid = value_as_string(plan.payload.get("self_uid"));
@@ -1531,10 +2573,11 @@ mod tests {
     use doudou_cdp::{CapturedNetworkExchange, FakeBrowserSession, FakeCdpPage, FetchResponse};
     use doudou_protocol::{
         Field, INIT_V2_CMD, SEND_MESSAGE_CMD, SET_PROPERTY_CMD, bytes_field, decode_fields,
-        encode_fields, get_field, string_field, text_value, varint_field,
+        encode_fields, get_field, parse_send_request, string_field, text_value, varint_field,
     };
     use doudou_storage::{
-        PlanStatus, create_profile, write_conversation_index, write_session_index_snapshot,
+        PlanStatus, create_profile, merge_messages, write_conversation_index,
+        write_session_index_snapshot,
     };
     use std::collections::BTreeMap;
     use tempfile::TempDir;
@@ -1675,12 +2718,12 @@ mod tests {
                 .collect()
         }
 
-        fn readback(&self, extra: &[Field]) {
+        fn readback_with_type(&self, msg_type: u64, content: &str, extra: &[Field]) {
             let mut fields = vec![
                 string_field(1, "chat"),
                 varint_field(3, 42),
-                varint_field(6, 7),
-                string_field(8, r#"{"text":"hello"}"#),
+                varint_field(6, msg_type),
+                string_field(8, content),
                 varint_field(10, 1_700_000_000_000),
             ];
             fields.extend_from_slice(extra);
@@ -1690,6 +2733,10 @@ mod tests {
             );
         }
 
+        fn readback(&self, extra: &[Field]) {
+            self.readback_with_type(7, r#"{"text":"hello"}"#, extra);
+        }
+
         async fn execute(&self, plan: &WritePlan) -> Result<Value> {
             let args = json!({"plan_id":plan.plan_id});
             if plan.operation == "chat.message.like" {
@@ -1697,6 +2744,60 @@ mod tests {
             } else {
                 execute_send(&self.session, &self.home, &self.root, "test", &args).await
             }
+        }
+
+        async fn execute_image_with_endpoints(
+            &self,
+            plan: &WritePlan,
+            endpoints: &VodUploadEndpoints,
+        ) -> Result<Value> {
+            execute_send_with(&self.home, &self.root, "test", &plan.plan_id, |confirmed| {
+                let session = Arc::clone(&self.session);
+                let home = self.home.clone();
+                let root = self.root.clone();
+                let endpoints = VodUploadEndpoints {
+                    vod_base: endpoints.vod_base.clone(),
+                    imagex_base: endpoints.imagex_base.clone(),
+                    region: endpoints.region.clone(),
+                    app_id: endpoints.app_id.clone(),
+                    space_name: endpoints.space_name.clone(),
+                    image_service_id: endpoints.image_service_id.clone(),
+                    tos_scheme_override: endpoints.tos_scheme_override.clone(),
+                };
+                async move {
+                    let target = ChatTarget::from_plan(&confirmed.payload)?;
+                    let result = {
+                        let mut guard = session.lock().await;
+                        send_image_with_endpoints(
+                            &mut guard,
+                            &confirmed.plan_id,
+                            &confirmed.payload,
+                            &target,
+                            Some(&endpoints),
+                        )
+                        .await?
+                    };
+                    let message_id =
+                        value_as_string(result.pointer("/verification/server_message_id"));
+                    run_send_readback(
+                        Some(&confirmed.plan_id),
+                        &confirmed.payload,
+                        result,
+                        collect_readback_for_message(
+                            &session,
+                            &home,
+                            &root,
+                            "test",
+                            &confirmed.payload["conversation"],
+                            None,
+                            Some(&message_id),
+                            None,
+                        ),
+                    )
+                    .await
+                }
+            })
+            .await
         }
     }
 
@@ -1893,81 +2994,381 @@ mod tests {
         assert_eq!(chat.page.navigations().len(), 0);
     }
 
-    #[tokio::test]
-    #[ignore = "requires locally installed Chrome"]
-    async fn image_selects_the_recipient_uploads_and_confirms_on_a_local_page() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = doudou_core::profile_paths(dir.path(), dir.path(), "fixture").unwrap();
-        let mut session = ChromeSession::new(doudou_cdp::SessionConfig::new(paths));
-        let page = session.ensure_page().await.unwrap();
-        page.eval_json(r#"
-            document.body.innerHTML = '<div role="list"><button data-e2e="conversation-item" data-conversation-id="other">Alice</button><button data-e2e="conversation-item" data-conversation-id="chat">Alice</button></div><div data-e2e="msg-input"><input type=file></div>';
-            const rows = document.querySelectorAll('button');
-            rows.forEach(row => row.onclick = () => row.classList.add('conversationConversationItemcurConversation'));
-            const input = document.querySelector('input');
-            input.onchange = () => {
-                const dialog = document.createElement('div');
-                dialog.setAttribute('role', 'dialog');
-                dialog.innerHTML = '<div class="MsgInputSendFileModalbox"><img><div></div></div><button class="MsgInputSendFileModalbtnSure">发送</button>';
-                dialog.querySelector('img + div').textContent = input.files[0].name;
-                dialog.querySelector('button').onclick = () => document.title = document.querySelector('button.conversationConversationItemcurConversation').dataset.conversationId + '/' + input.files[0].name;
-                document.body.appendChild(dialog);
-            };
-            true
-        "#, EvalWorld::Isolated).await.unwrap();
-        let path = dir.path().join("local.png");
-        std::fs::write(&path, b"fixture").unwrap();
-        let payload = json!({"conversation":{"conversation_id":"chat","display_name":"Alice","display_name_duplicate_count":2,"conversation_short_id":"12"}});
-        let target = ChatTarget::from_plan(&payload).unwrap();
-        let capture = session.capture_buffer();
-        let fixture_receipt = async {
-            while page.title().await.unwrap() != "chat/local.png" {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+    async fn spawn_mock_im_vod_server(
+        expected_policy: &'static str,
+        img_format: &'static str,
+        source_md5: String,
+        secret_key: &'static str,
+    ) -> (VodUploadEndpoints, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let base = format!("http://{host}");
+        let server = tokio::spawn(async move {
+            for step in [
+                "ApplyUploadInner",
+                "/upload/v1/tos-cn-o-00061/staging",
+                "CommitUploadInner",
+            ] {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut headers = String::new();
+                while !headers.ends_with("\r\n\r\n") {
+                    assert!(reader.read_line(&mut headers).await.unwrap() > 0);
+                }
+                let request_line = headers.lines().next().unwrap();
+                assert!(request_line.contains(step), "{headers}");
+                if step == "ApplyUploadInner" {
+                    assert!(request_line.contains("FileType=image"), "{request_line}");
+                    assert!(
+                        request_line.contains("SpaceName=zhenzhen"),
+                        "{request_line}"
+                    );
+                    assert!(request_line.contains("NeedFallback=true"), "{request_line}");
+                }
+                let lower = headers.to_ascii_lowercase();
+                let len: usize = lower
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap();
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).await.unwrap();
+                if step == "CommitUploadInner" {
+                    let parsed: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(parsed["Functions"][0]["name"], "Encryption");
+                    assert_eq!(
+                        parsed["Functions"][0]["input"]["Config"]["copies"],
+                        "cipher_v2"
+                    );
+                    assert_eq!(
+                        parsed["Functions"][0]["input"]["PolicyParams"]["policy-set"],
+                        expected_policy
+                    );
+                }
+                let reply = match step {
+                    "ApplyUploadInner" => json!({
+                        "Result": {
+                            "InnerUploadAddress": {
+                                "UploadNodes": [{
+                                    "UploadHost": host,
+                                    "SessionKey": "im-session-key",
+                                    "StoreInfos": [{
+                                        "StoreUri": "tos-cn-o-00061/staging",
+                                        "Auth": "im-tos-auth"
+                                    }]
+                                }]
+                            }
+                        }
+                    }),
+                    "CommitUploadInner" => json!({
+                        "Result": {
+                            "Results": [{
+                                "Encryption": {
+                                    "Uri": "tos-cn-o-00061/encrypted-oid",
+                                    "SecretKey": secret_key,
+                                    "SourceMd5": source_md5,
+                                    "Extra": {
+                                        "img_size": "24",
+                                        "img_width": "2416",
+                                        "img_height": "1800",
+                                        "img_format": img_format
+                                    }
+                                }
+                            }]
+                        }
+                    }),
+                    _ => json!({ "code": 2000 }),
+                }
+                .to_string();
+                reader
+                    .get_mut()
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .unwrap();
             }
-            let response = wire_response(
-                SEND_MESSAGE_CMD,
-                &[
-                    varint_field(1, 42),
-                    varint_field(3, 0),
-                    string_field(4, "image-id"),
-                ],
-            );
-            let mut ex = exchange(SEND_ENDPOINT, Some(response));
-            let fields = [
-                string_field(1, "chat"),
-                varint_field(2, 1),
-                varint_field(3, 12),
-                string_field(
-                    4,
-                    r#"{"aweType":2702,"resource_url":{"oid":"o","skey":"s"}}"#,
-                ),
-                varint_field(6, 27),
-                string_field(8, "image-id"),
-            ];
-            ex.request_body = Some(
-                doudou_protocol::build_command_request(
-                    &[],
-                    SEND_MESSAGE_CMD,
-                    &encode_fields(&fields),
-                    Some(1),
+        });
+        (
+            VodUploadEndpoints {
+                vod_base: base,
+                tos_scheme_override: Some("http".into()),
+                ..Default::default()
+            },
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn image_and_image_reply_upload_via_vod_and_send_through_im_protocol() {
+        for (reply, filename, bytes, policy, img_format, expected_awe_type, expected_md5) in [
+            (
+                false,
+                "talents.png",
+                b"\x89PNG\r\n\x1a\nfake-png-content".as_slice(),
+                "check,thumb,medium,large",
+                "png",
+                2702_u64,
+                "baa00d50e0b3526be6b48335725d7c54",
+            ),
+            (
+                true,
+                "anim.gif",
+                b"GIF89a-fake-gif-content!".as_slice(),
+                "still",
+                "gif",
+                2703_u64,
+                "1f5e8cf187cfa07b7e81020abde6eb67",
+            ),
+        ] {
+            let chat = Chat::new();
+            let path = chat.home.join(filename);
+            std::fs::write(&path, bytes).unwrap();
+            let conv = Chat::conversation();
+            if reply {
+                merge_messages(
+                    &chat.home,
+                    &chat.root,
+                    "test",
+                    &conv,
+                    &[json!({
+                        "message_id": "21",
+                        "text": "quoted",
+                        "message_type": 7,
+                        "content": {"text": "quoted"},
+                        "sender": {"uid": "88", "sec_uid": "s88", "nickname": "Alice"}
+                    })],
                 )
-                .unwrap(),
-            );
-            capture.upsert(ex);
-            Ok(())
-        };
-        let run = tokio::time::timeout(Duration::from_secs(20), async {
-            tokio::try_join!(
-                upload_image(&mut session, "image", &payload, &target, &path),
-                fixture_receipt
+                .unwrap();
+            }
+            let planned = plan_send_for_conversation(
+                &chat.home,
+                &chat.root,
+                "test",
+                &conv,
+                &json!({
+                    "image": path.display().to_string(),
+                    "reply": if reply { json!("21") } else { Value::Null },
+                }),
             )
-        })
-        .await;
-        session.close().await.unwrap();
-        let (result, ()) = run.unwrap().unwrap();
-        assert_eq!(result["verification"]["server_message_id"], "42");
-        assert_eq!(result["protocol_direct"], false);
-        assert_eq!(result["dom_operations"], 3);
+            .unwrap();
+            let plan_id = planned["plan"]["plan_id"].as_str().unwrap();
+            assert_eq!(
+                planned["plan"]["payload"]["mode"],
+                if reply { "image_reply" } else { "image" }
+            );
+            assert_eq!(planned["plan"]["payload"]["image"]["format"], img_format);
+            let plan =
+                load_plan(&chat.home, &chat.root, "test", plan_id, Some("chat.send")).unwrap();
+
+            let (endpoints, server) = spawn_mock_im_vod_server(
+                policy,
+                img_format,
+                expected_md5.to_owned(),
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            )
+            .await;
+            chat.page.push_fetch_result(
+                "im/upload/config/v2",
+                Ok(FetchResponse {
+                    status: 200,
+                    ok: true,
+                    headers: BTreeMap::new(),
+                    body_text: Some(
+                        json!({
+                            "public_image_config": {
+                                "space_name": "zhenzhen",
+                                "access_key_id": "im-ak",
+                                "secret_access_key": "im-sk",
+                                "session_token": "im-st",
+                                "expire_at": 1_800_000_000_000_u64
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    body_base64: None,
+                }),
+            );
+            let ack = wire_response(SEND_MESSAGE_CMD, &[varint_field(1, 42), varint_field(3, 0)]);
+            chat.respond(SEND_ENDPOINT, &ack);
+            let mut extra = Vec::new();
+            if reply {
+                extra.push(bytes_field(18, encode_fields(&[varint_field(1, 21)])));
+            }
+            chat.readback_with_type(
+                27,
+                r#"{"aweType":2702,"resource_url":{"oid":"tos-cn-o-00061/encrypted-oid"}}"#,
+                &extra,
+            );
+
+            let result = chat
+                .execute_image_with_endpoints(&plan, &endpoints)
+                .await
+                .unwrap();
+            server.await.unwrap();
+
+            let requests = chat.requests(SEND_ENDPOINT);
+            assert_eq!(requests.len(), 1);
+            let wire = parse_send_request(&requests[0]).unwrap();
+            assert_eq!(wire["conversation_id"], "chat");
+            assert_eq!(wire["message_type"], 27);
+            assert_eq!(wire["content"]["aweType"], expected_awe_type);
+            assert_eq!(
+                wire["content"]["resource_url"]["oid"],
+                "tos-cn-o-00061/encrypted-oid"
+            );
+            assert_eq!(wire["content"]["cover_width"], 2416);
+            assert_eq!(wire["content"]["cover_height"], 1800);
+            assert_eq!(
+                wire["referenced_message_id"],
+                if reply { json!("21") } else { Value::Null }
+            );
+            if reply {
+                assert_eq!(wire["reference_info"]["hint"]["refmsg_uid"], "88");
+            }
+            assert_eq!(result["status"], "sent");
+            assert_eq!(result["protocol_direct"], true);
+            assert_eq!(result["dom_operations"], 0);
+            assert_eq!(result["verification"]["server_message_id"], "42");
+            assert_eq!(result["verification"]["protocol_recheck"]["passed"], true);
+            assert_eq!(
+                result["image_upload"]["oid"],
+                "tos-cn-o-00061/encrypted-oid"
+            );
+            assert!(result["image_upload"].get("skey").is_none());
+            assert_eq!(chat.status(&plan), PlanStatus::Sent);
+            assert_eq!(chat.page.navigations().len(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn image_upload_auth_failure_leaves_plan_failed_without_sending() {
+        let chat = Chat::new();
+        let path = chat.home.join("photo.png");
+        let bytes = b"\x89PNG\r\n\x1a\nfake";
+        std::fs::write(&path, bytes).unwrap();
+        let plan = chat.plan(
+            "chat.send",
+            json!({
+                "mode": "image",
+                "image_path": path,
+                "image": {"sha256": sha256_bytes(bytes)}
+            }),
+        );
+        chat.page.push_fetch_result(
+            "im/upload/config/v2",
+            Ok(FetchResponse {
+                status: 500,
+                ok: false,
+                headers: BTreeMap::new(),
+                body_text: Some("error".into()),
+                body_base64: None,
+            }),
+        );
+        let err = chat.execute(&plan).await.unwrap_err();
+        assert_eq!(err.code, "UPLOAD_FAILED");
+        assert!(!err.is_write_started());
+        assert_eq!(chat.requests(SEND_ENDPOINT).len(), 0);
+        assert_eq!(chat.status(&plan), PlanStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn image_validation_and_vod_integrity_failures_block_before_dispatch() {
+        let chat = Chat::new();
+        let conv = Chat::conversation();
+        let empty = chat.home.join("empty.png");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            plan_send_for_conversation(
+                &chat.home,
+                &chat.root,
+                "test",
+                &conv,
+                &json!({ "image": empty.display().to_string() })
+            )
+            .unwrap_err()
+            .code,
+            "SEND_PAYLOAD_INVALID"
+        );
+        let text_file = chat.home.join("not_image.png");
+        std::fs::write(&text_file, b"plain text not an image").unwrap();
+        assert_eq!(
+            plan_send_for_conversation(
+                &chat.home,
+                &chat.root,
+                "test",
+                &conv,
+                &json!({ "image": text_file.display().to_string() })
+            )
+            .unwrap_err()
+            .code,
+            "SEND_PAYLOAD_INVALID"
+        );
+
+        let valid_png = chat.home.join("valid.png");
+        let bytes = b"\x89PNG\r\n\x1a\nfake-png-content";
+        std::fs::write(&valid_png, bytes).unwrap();
+        for (bad_md5, bad_skey) in [
+            (
+                "00000000000000000000000000000000",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+            ("baa00d50e0b3526be6b48335725d7c54", "short-key"),
+        ] {
+            let case_chat = Chat::new();
+            let plan = case_chat.plan(
+                "chat.send",
+                json!({
+                    "mode": "image",
+                    "image_path": valid_png,
+                    "image": {"sha256": sha256_bytes(bytes)}
+                }),
+            );
+            let (endpoints, server) = spawn_mock_im_vod_server(
+                "check,thumb,medium,large",
+                "png",
+                bad_md5.to_owned(),
+                bad_skey,
+            )
+            .await;
+            case_chat.page.push_fetch_result(
+                "im/upload/config/v2",
+                Ok(FetchResponse {
+                    status: 200,
+                    ok: true,
+                    headers: BTreeMap::new(),
+                    body_text: Some(
+                        json!({
+                            "public_image_config_v2": {
+                                "space_name": "zhenzhen",
+                                "access_key_id": "im-ak",
+                                "secret_access_key": "im-sk",
+                                "session_token": "im-st",
+                                "expire_at": 1_800_000_000_000_u64
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    body_base64: None,
+                }),
+            );
+            let err = case_chat
+                .execute_image_with_endpoints(&plan, &endpoints)
+                .await
+                .unwrap_err();
+            server.await.unwrap();
+            assert_eq!(err.code, "UPLOAD_FAILED");
+            assert!(!err.is_write_started());
+            assert_eq!(case_chat.requests(SEND_ENDPOINT).len(), 0);
+            assert_eq!(case_chat.status(&plan), PlanStatus::Failed);
+        }
     }
 
     #[tokio::test]
@@ -2025,5 +3426,22 @@ mod tests {
             assert!(chat.execute(&plan).await.is_err());
             assert_eq!(chat.requests(endpoint).len(), 1);
         }
+    }
+
+    #[test]
+    fn chat_media_preflight_enforces_size_bounds_without_contiguous_file_allocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_img = dir.path().join("oversized.png");
+        let file = File::create(&big_img).unwrap();
+        file.set_len(MAX_CHAT_IMAGE_BYTES + 1).unwrap();
+        let err =
+            inspect_chat_image_file(&big_img, "missing", "empty", Some("bad magic")).unwrap_err();
+        assert_eq!(err.code, "IMAGE_TOO_LARGE");
+
+        let big_vid = dir.path().join("oversized.mp4");
+        let vfile = File::create(&big_vid).unwrap();
+        vfile.set_len(MAX_CHAT_VIDEO_BYTES + 1).unwrap();
+        let verr = inspect_chat_video_file(&big_vid, "missing", "empty").unwrap_err();
+        assert_eq!(verr.code, "VIDEO_FILE_TOO_LARGE");
     }
 }

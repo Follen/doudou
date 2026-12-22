@@ -77,6 +77,8 @@ fn timing(schedule: Option<&str>) -> Result<i64> {
         })
 }
 fn fingerprint(path: &Path, image: bool, preview: bool) -> Result<Value> {
+    const MAX_VIDEO_BYTES: u64 = 16_u64 << 30;
+    const MAX_COVER_BYTES: u64 = doudou_protocol::MAX_IMAGEX_UPLOAD_BYTES;
     let missing = || {
         DoudouError::new(
             if image {
@@ -91,15 +93,31 @@ fn fingerprint(path: &Path, image: bool, preview: bool) -> Result<Value> {
     if !metadata.is_file() {
         return Err(missing());
     }
-    if !image && metadata.len() > 16 << 30 {
-        return Err(DoudouError::new(
-            "VIDEO_FILE_TOO_LARGE",
-            "Video exceeds 16 GiB.",
-        ));
-    }
+    let max_bytes = if image {
+        MAX_COVER_BYTES
+    } else {
+        MAX_VIDEO_BYTES
+    };
     if preview {
         if metadata.len() == 0 {
             return Err(missing());
+        }
+        if metadata.len() > max_bytes {
+            return Err(if image {
+                DoudouError::new(
+                    "IMAGE_TOO_LARGE",
+                    format!(
+                        "Cover image exceeds 20 MiB ({} bytes > {MAX_COVER_BYTES} bytes).",
+                        metadata.len()
+                    ),
+                )
+                .with_details(json!({
+                    "size_bytes": metadata.len(),
+                    "max_bytes": MAX_COVER_BYTES,
+                }))
+            } else {
+                DoudouError::new("VIDEO_FILE_TOO_LARGE", "Video exceeds 16 GiB.")
+            });
         }
         if image {
             let mut header = [0; 32];
@@ -108,6 +126,10 @@ fn fingerprint(path: &Path, image: bool, preview: bool) -> Result<Value> {
                 .map_err(|_| missing())?;
             detect_image(&header[..n])?;
         }
+    } else if metadata.len() == 0 || metadata.len() > max_bytes {
+        // Post-preview file truncation to 0 bytes or growth past max_bytes is detected as PLAN_DRIFTED
+        // without hashing an unbounded mutated file.
+        return Ok(json!({"sha256": "", "size_bytes": metadata.len()}));
     }
     Ok(json!({"sha256":sha256_file(path).map_err(|_|missing())?,"size_bytes":metadata.len()}))
 }
@@ -131,12 +153,12 @@ pub fn plan_publish(
 ) -> Result<Value> {
     let mut o = options(payload)?;
     let timestamp = timing(o.schedule_at.as_deref())?;
-    o.video_path = absolutize_path(&o.video_path);
+    o.video_path = absolutize_path(&doudou_core::expand_tilde(&o.video_path));
     for path in [&mut o.cover_path, &mut o.horizontal_cover_path]
         .into_iter()
         .flatten()
     {
-        *path = absolutize_path(path);
+        *path = absolutize_path(&doudou_core::expand_tilde(path));
     }
     let mut payload = json!(o);
     payload["files"] = files(&o, true)?;
@@ -225,6 +247,17 @@ pub async fn list_creator_mixes(
     params: &Value,
 ) -> Result<Value> {
     let number = |key: &str, default: u64| params[key].as_u64().unwrap_or(default).to_string();
+    let status = if params["all"].as_bool() == Some(true) {
+        doudou_protocol::CREATOR_MIX_ALL_STATUSES_QUERY.to_owned()
+    } else if let Some(raw) = params["status"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        raw.to_owned()
+    } else {
+        number("status", 2)
+    };
     let mut session = session.lock().await;
     session
         .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
@@ -235,7 +268,7 @@ pub async fn list_creator_mixes(
         &[
             ("cursor", &number("cursor", 0)),
             ("count", &number("count", 20)),
-            ("status", &number("status", 2)),
+            ("status", &status),
             ("aid", "1128"),
         ],
     )
@@ -438,6 +471,8 @@ pub async fn execute_delete_work(
             guard
                 .ensure_origin("https://creator.douyin.com/", UPLOAD_PAGE)
                 .await?;
+            guard.ensure_web_write_ready().await?;
+            let path = web_path("creator_aweme_delete").unwrap_or("/web/api/media/aweme/delete/");
             let url = endpoint("creator_aweme_delete");
             let csrf = guard.fetch_csrf_token(url.as_str()).await?;
             let form = vec![("item_id".to_owned(), aweme_id.to_owned())];
@@ -445,26 +480,42 @@ pub async fn execute_delete_work(
                 .post_form_with_csrf(&format!("{url}?aid=1128&cookie_enabled=true"), &form, &csrf)
                 .await
                 .map_err(DoudouError::mark_write_started)?;
-            let parsed = doudou_protocol::parse_page_write_response(
+            let parsed = doudou_protocol::parse_page_write_response_with_context(
                 resp.body_text.as_deref().unwrap_or_default().as_bytes(),
                 resp.status,
                 DELETE_OP,
+                doudou_protocol::PageWriteResponseContext {
+                    endpoint_path: Some(path),
+                    response_headers: Some(&resp.headers),
+                },
             )
-            .map_err(DoudouError::mark_write_started)?;
-            let status_code = parsed
+            .map_err(|mut err| {
+                let known = err
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("result_known"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if let Some(Value::Object(map)) = err.details.as_mut() {
+                    map.insert("aweme_id".to_owned(), json!(aweme_id));
+                }
+                if known { err } else { err.mark_write_started() }
+            })?;
+            if parsed
                 .get("status_code")
                 .or_else(|| parsed.get("statusCode"))
                 .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            if status_code != 0 {
+                != Some(0)
+            {
                 return Err(DoudouError::new(
-                    "VIDEO_WRITE_FAILED",
-                    parsed
-                        .get("status_msg")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Creator Studio rejected deleting the work."),
+                    "WRITE_RESULT_UNKNOWN",
+                    "Creator Studio delete response omitted business status_code.",
                 )
-                .with_details(json!({ "status_code": status_code, "aweme_id": aweme_id })));
+                .with_details(json!({
+                    "aweme_id": aweme_id,
+                    "result_known": false,
+                }))
+                .mark_write_started());
             }
             Ok(json!({
                 "status": "deleted",
@@ -551,6 +602,8 @@ async fn submit(
     let sts = parse_upload_auth(&get_json(session, "creator_upload_auth", &[]).await?)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(300))
         .build()
         .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
     let video = upload_video_to_vod(&client, endpoints, &sts, &uid, &o.video_path).await?;
@@ -601,6 +654,7 @@ async fn submit(
         }
     }
     let url = endpoint("creator_aweme_create_v2");
+    session.ensure_web_write_ready().await?;
     let csrf = session.fetch_csrf_token(url.as_str()).await?;
     let body = build_create_v2_body(&CreateV2PayloadInput {
         video_id: video.vid,
@@ -639,12 +693,15 @@ async fn submit(
             &body.to_string(),
             &csrf,
         )
-        .await?;
+        .await
+        .map_err(DoudouError::mark_write_started)?;
     match parse_create_v2_response(
         response.status,
         &response.headers,
         response.body_text.as_deref().unwrap_or_default().as_bytes(),
-    )? {
+    )
+    .map_err(DoudouError::mark_write_started)?
+    {
         CreateV2Outcome::Published { aweme_id, .. } => {
             Ok(json!({"status":"published","aweme_id":aweme_id}))
         }
@@ -1174,5 +1231,25 @@ mod tests {
                 .unwrap();
         assert_eq!(deleted["status"], "deleted");
         assert_eq!(deleted["verification"]["protocol_recheck"]["removed"], true);
+
+        // Oversized publish cover (> 20 MiB) rejected at preview with IMAGE_TOO_LARGE
+        let vid = root.join("ok.mp4");
+        std::fs::write(&vid, b"video-bytes").unwrap();
+        let big_cover = root.join("huge_cover.png");
+        let f = File::create(&big_cover).unwrap();
+        f.set_len(doudou_protocol::MAX_IMAGEX_UPLOAD_BYTES + 1)
+            .unwrap();
+        let err = plan_publish(
+            root,
+            root,
+            "work",
+            &json!({
+                "video_path": vid,
+                "cover_path": big_cover,
+                "title": "t"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "IMAGE_TOO_LARGE");
     }
 }

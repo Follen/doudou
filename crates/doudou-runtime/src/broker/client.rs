@@ -13,7 +13,8 @@ use tokio::io::{AsyncWriteExt as _, BufReader};
 use tokio::net::TcpStream;
 
 use crate::broker::protocol::{
-    CommandSemantics, MAX_FRAME_BYTES, command_timeout_seconds, read_bounded_line,
+    CommandSemantics, MAX_COMMAND_TIMEOUT_SECONDS, MAX_FRAME_BYTES, MIN_COMMAND_TIMEOUT_SECONDS,
+    command_timeout_seconds, read_bounded_line,
 };
 use crate::broker::registry::descriptor_is_live;
 use crate::process::{ProcessIdentity, process_identity, same_process};
@@ -387,6 +388,20 @@ impl BrokerClient {
         request_id: Option<&str>,
         start: bool,
     ) -> Result<Value> {
+        self.request_async_with_timeout(command, params, semantics, request_id, start, None)
+            .await
+    }
+
+    /// Send one RPC request to this profile's broker with an explicit total command timeout override.
+    pub async fn request_async_with_timeout(
+        &self,
+        command: &str,
+        params: Value,
+        semantics: CommandSemantics,
+        request_id: Option<&str>,
+        start: bool,
+        timeout_override_seconds: Option<f64>,
+    ) -> Result<Value> {
         let descriptor = if start {
             self.ensure_started().await?
         } else {
@@ -416,7 +431,7 @@ impl BrokerClient {
             })?;
         let token = self.token().await?;
 
-        Self::send_to_endpoint_with_data_root(
+        Self::send_to_endpoint_with_options(
             host,
             port,
             &token,
@@ -425,6 +440,7 @@ impl BrokerClient {
             semantics,
             request_id,
             Some(&self.data_root),
+            timeout_override_seconds,
         )
         .await
     }
@@ -441,14 +457,14 @@ impl BrokerClient {
         semantics: CommandSemantics,
         request_id: Option<&str>,
     ) -> Result<Value> {
-        Self::send_to_endpoint_with_data_root(
-            host, port, token, command, params, semantics, request_id, None,
+        Self::send_to_endpoint_with_options(
+            host, port, token, command, params, semantics, request_id, None, None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn send_to_endpoint_with_data_root(
+    async fn send_to_endpoint_with_options(
         host: &str,
         port: u16,
         token: &str,
@@ -457,9 +473,13 @@ impl BrokerClient {
         semantics: CommandSemantics,
         request_id: Option<&str>,
         data_root: Option<&Path>,
+        timeout_override_seconds: Option<f64>,
     ) -> Result<Value> {
         let req_id = request_id.map_or_else(|| random_id("request"), ToOwned::to_owned);
-        let timeout_secs = command_timeout_seconds(command, &params);
+        let timeout_secs = timeout_override_seconds
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| command_timeout_seconds(command, &params))
+            .clamp(MIN_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS);
         let mut payload = json!({
             "token": token,
             "request_id": req_id,
@@ -480,18 +500,16 @@ impl BrokerClient {
             TcpStream::connect((host, port)).await
         };
         let stream = connect_result.map_err(|err| {
-            if semantics == CommandSemantics::Write {
-                DoudouError::new(
-                    "WRITE_RESULT_UNKNOWN",
-                    "The broker connection failed after a write may have started; the request was not replayed.",
-                )
-                .with_details(json!({ "request_id": req_id, "write_started": true }))
-            } else {
-                DoudouError::new(
-                    "BROKER_CONNECT_FAILED",
-                    format!("Failed connecting to broker at {host}:{port}: {err}"),
-                )
-            }
+            // Connecting to the local broker TCP socket happens strictly before any request bytes
+            // are transmitted (`write_started` is guaranteed `false`).
+            DoudouError::new(
+                "BROKER_CONNECT_FAILED",
+                format!("Failed connecting to broker at {host}:{port}: {err}"),
+            )
+            .with_details(json!({
+                "request_id": req_id,
+                "write_started": false,
+            }))
         })?;
         let _ = stream.set_nodelay(true);
 

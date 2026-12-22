@@ -55,13 +55,22 @@ async function main() {
       i += 1;
       continue;
     }
+    if (arg === "--chrome-flags") {
+      if (i + 1 >= options.forwarded.length) {
+        missingPathOption = arg;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
     if (arg === "--home=" || arg === "--data-root=") {
       missingPathOption = arg.slice(0, -1);
       continue;
     }
     if (
       (arg.startsWith("--home=") && arg.length > "--home=".length) ||
-      (arg.startsWith("--data-root=") && arg.length > "--data-root=".length)
+      (arg.startsWith("--data-root=") && arg.length > "--data-root=".length) ||
+      arg.startsWith("--chrome-flags=")
     ) {
       continue;
     }

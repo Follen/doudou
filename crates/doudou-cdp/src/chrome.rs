@@ -339,8 +339,15 @@ impl ChromeProcess {
         }
     }
 
-    /// Terminate the Chrome child process cleanly and wait for exit.
+    /// Terminate the Chrome child process immediately and wait for exit.
     pub async fn close(&mut self) -> Result<()> {
+        self.close_gracefully(Duration::ZERO).await
+    }
+
+    /// Wait up to `graceful_timeout` for Chrome to exit on its own (e.g. after CDP
+    /// `Browser.close` so SQLite cookies and storage flush cleanly to disk), falling back
+    /// to forceful termination only if the process does not exit in time.
+    pub async fn close_gracefully(&mut self, graceful_timeout: Duration) -> Result<()> {
         if let Some(mut child) = self.child.take() {
             if let Ok(Some(_)) = child.try_wait() {
                 if let Some(task) = self.stderr_task.take() {
@@ -348,12 +355,22 @@ impl ChromeProcess {
                 }
                 return Ok(());
             }
-            if let Err(err) = child.kill().await
-                && err.kind() != std::io::ErrorKind::InvalidInput
-            {
-                warn!(error = %err, "failed to kill Chrome child process");
+            let exited_gracefully = if graceful_timeout.is_zero() {
+                false
+            } else {
+                matches!(
+                    tokio::time::timeout(graceful_timeout, child.wait()).await,
+                    Ok(Ok(_))
+                )
+            };
+            if !exited_gracefully {
+                if let Err(err) = child.kill().await
+                    && err.kind() != std::io::ErrorKind::InvalidInput
+                {
+                    warn!(error = %err, "failed to kill Chrome child process");
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
             }
-            let _ = tokio::time::timeout(Duration::from_secs(5), child.wait()).await;
         }
         if let Some(task) = self.stderr_task.take() {
             task.abort();
@@ -528,7 +545,8 @@ pub fn discover_chrome_with(
     extra_candidates: &[PathBuf],
 ) -> Result<ChromeBinary> {
     if let Some(raw) = env_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        return validate_explicit_binary(Path::new(raw));
+        let expanded = doudou_core::expand_tilde(Path::new(raw));
+        return validate_explicit_binary(&expanded);
     }
     collect_chrome_candidates(None, extra_candidates, Some(1))
         .into_iter()
@@ -613,7 +631,10 @@ fn collect_chrome_candidates(
     let mut raw_candidates: Vec<(PathBuf, DiscoverySource)> = Vec::new();
 
     if let Some(raw) = env_bin.map(str::trim).filter(|s| !s.is_empty()) {
-        raw_candidates.push((PathBuf::from(raw), DiscoverySource::Explicit));
+        raw_candidates.push((
+            doudou_core::expand_tilde(Path::new(raw)),
+            DiscoverySource::Explicit,
+        ));
     }
 
     for extra in extra_candidates {

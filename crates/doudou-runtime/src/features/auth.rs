@@ -1242,8 +1242,8 @@ fn persist_qr_png(
     let short = &sha[..8];
     let versioned = auth_dir.join(format!("qr-{stamp}-{short}.png"));
     let latest = auth_dir.join("latest-qr.png");
-    atomic_write_bytes(&versioned, png_bytes, None)?;
-    atomic_write_bytes(&latest, png_bytes, None)?;
+    atomic_write_bytes(&versioned, png_bytes, Some(0o600))?;
+    atomic_write_bytes(&latest, png_bytes, Some(0o600))?;
     Ok((versioned, latest, sha))
 }
 
@@ -1656,8 +1656,11 @@ pub async fn auth_start(
                     if let Some(auth_dir) = latest.parent()
                         && let Ok(meta_bytes) = serde_json::to_vec_pretty(&payload)
                     {
-                        let _ =
-                            atomic_write_bytes(&auth_dir.join("latest-qr.json"), &meta_bytes, None);
+                        let _ = atomic_write_bytes(
+                            &auth_dir.join("latest-qr.json"),
+                            &meta_bytes,
+                            Some(0o600),
+                        );
                     }
                     return Ok(payload);
                 }

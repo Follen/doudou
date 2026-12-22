@@ -31,6 +31,7 @@ pub use reads::{
     GET_MESSAGES_ENDPOINT, INDEX_MAX_AGE_SECONDS, PARTICIPANTS_ENDPOINT,
     STRANGER_CONVERSATIONS_ENDPOINT, STRANGER_MESSAGES_ENDPOINT, apply_conversation_identities,
     collect_messages, collect_user_videos, collect_video, enrich_conversation_identities,
-    fetch_json, filter_conversations, list_conversations, parse_result, refresh_session_index,
-    resolve_identity, resolve_members, resolve_user_identities, to_protocol_fetch_response,
+    fetch_json, filter_conversations, hydrate_group_participants, list_conversations, parse_result,
+    refresh_session_index, resolve_identity, resolve_members, resolve_user_identities,
+    to_protocol_fetch_response,
 };

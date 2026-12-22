@@ -7,10 +7,11 @@ pub mod fake;
 pub mod session;
 
 pub use cdp::{
-    AxNode, CapturedNetworkExchange, CdpBrowser, CdpConnection, CdpEvent, CdpPage, CdpPageOps,
-    Cookie, DEFAULT_COMMAND_TIMEOUT, EvalWorld, FORBIDDEN_CDP_METHODS, FetchRequest, FetchResponse,
-    FetchResponseKind, ISOLATED_WORLD_NAME, KeyEventSpec, KeyModifiers, LoadWait, MediaBlockMode,
-    MouseButton, NetworkCaptureBuffer, ScreenshotClip, parse_ax_tree_nodes, quad_center,
+    AxNode, CapturedNetworkExchange, CapturedWebSocketFrame, CdpBrowser, CdpConnection, CdpEvent,
+    CdpPage, CdpPageOps, Cookie, DEFAULT_COMMAND_TIMEOUT, EvalWorld, FORBIDDEN_CDP_METHODS,
+    FetchRequest, FetchResponse, FetchResponseKind, ISOLATED_WORLD_NAME, KeyEventSpec,
+    KeyModifiers, LoadWait, MediaBlockMode, MouseButton, NetworkCaptureBuffer, ScreenshotClip,
+    WsFrameBatch, parse_ax_tree_nodes, quad_center,
 };
 pub use chrome::{
     BrowserBrand, CHROME_BIN_ENV, CHROME_FLAGS_ENV, ChromeBinary, ChromeLaunchOptions,
@@ -21,15 +22,15 @@ pub use chrome::{
     parse_reg_query_default_value, parse_version_string, poll_json_version, probe_chrome_version,
 };
 pub use fake::{
-    FakeBrowserSession, FakeCdpPage, RecordedClick, RecordedEval, RecordedFileUpload,
-    RecordedNodeFileUpload, RecordedWheel,
+    FakeBrowserSession, FakeCdpPage, MultiTabFakeSession, RecordedClick, RecordedEval,
+    RecordedFileUpload, RecordedNodeFileUpload, RecordedWheel,
 };
 pub use session::{
     AuthPolicy, ChromeSession, DOUYIN_COOKIE_URLS, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN,
-    IM_INIT_PATH_MARKER, IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER,
+    DomainPageFactory, IM_INIT_PATH_MARKER, IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER,
     IM_USER_MESSAGE_PATH_MARKER, LoginClassification, LoginStatus, ModeTransition,
-    NavigationResult, PreserveUrl, SessionConfig, SessionMode, SessionStatus, TakeoverState,
-    VerificationKind, contains_douyin_auth_cookie, is_allowed_douyin_cookie_domain,
+    NavigationResult, PreserveUrl, SessionConfig, SessionMode, SessionStatus, TabDomain, TabStatus,
+    TakeoverState, VerificationKind, contains_douyin_auth_cookie, is_allowed_douyin_cookie_domain,
 };
 
 const _: () = {
@@ -44,4 +45,5 @@ const _: () = {
     assert_send::<CdpBrowser>();
     assert_send::<ChromeSession>();
     assert_send::<FakeBrowserSession>();
+    assert_send::<MultiTabFakeSession>();
 };

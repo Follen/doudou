@@ -15,7 +15,8 @@ use crate::cdp::{
     KeyEventSpec, LoadWait, MediaBlockMode, MouseButton, NetworkCaptureBuffer,
 };
 use crate::session::{
-    AuthPolicy, ChromeSession, LoginClassification, NavigationResult, SessionMode,
+    AuthPolicy, ChromeSession, DomainPageFactory, LoginClassification, NavigationResult,
+    SessionMode, TabDomain,
 };
 
 /// Recorded JavaScript evaluation call made against [`FakeCdpPage`].
@@ -607,8 +608,13 @@ impl CdpPageOps for FakeCdpPage {
         self.capture_buffer.clone()
     }
 
+    fn is_closed(&self) -> bool {
+        self.state.lock().expect("fake page lock poisoned").closed
+    }
+
     async fn close(&self) -> Result<()> {
         self.state.lock().expect("fake page lock poisoned").closed = true;
+        self.capture_buffer.wake_waiters();
         Ok(())
     }
 }
@@ -696,6 +702,136 @@ impl FakeBrowserSession {
     /// Convenience delegate to [`ChromeSession::page_fetch`].
     pub async fn page_fetch(&mut self, request: &FetchRequest) -> Result<FetchResponse> {
         self.session.page_fetch(request).await
+    }
+}
+
+fn configure_authenticated_fake_page(page: &FakeCdpPage, domain: TabDomain) {
+    page.set_cookies(vec![Cookie {
+        name: "sessionid".to_owned(),
+        value: "fake-session-token".to_owned(),
+        domain: ".douyin.com".to_owned(),
+        path: "/".to_owned(),
+        expires: -1.0,
+        http_only: true,
+        secure: true,
+        same_site: Some("Lax".to_owned()),
+    }]);
+    page.push_eval_result("second-verify-mask", Value::Null);
+    if domain == TabDomain::Chat {
+        page.set_url("https://www.douyin.com/chat");
+        page.push_eval_result("conversation-item", json!(true));
+        page.push_captured_exchange(CapturedNetworkExchange {
+            request_id: "fake-init-1".to_owned(),
+            url: "https://imapi.douyin.com/v1/message/get_message_by_init".to_owned(),
+            method: "POST".to_owned(),
+            status: Some(200),
+            mime_type: Some("application/x-protobuf".to_owned()),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(b"\x08\x01".to_vec()),
+            response_body: Some(b"\x08\x02\x12\x02ok".to_vec()),
+            resource_type: Some("Fetch".to_owned()),
+            timestamp: doudou_core::utc_now(),
+        });
+    }
+}
+
+/// Multi-tab deterministic fake session giving each [`TabDomain`] (`Chat`, `Creator`, `Web`)
+/// its own isolated [`FakeCdpPage`] and [`NetworkCaptureBuffer`], with automatic dead-tab
+/// recreation when a domain page is closed.
+#[derive(Debug)]
+pub struct MultiTabFakeSession {
+    pages: Arc<Mutex<BTreeMap<TabDomain, Arc<FakeCdpPage>>>>,
+    recreation_counts: Arc<Mutex<BTreeMap<TabDomain, usize>>>,
+    session: ChromeSession,
+}
+
+impl MultiTabFakeSession {
+    /// Construct an authenticated multi-tab fake session where `Chat`, `Creator`, and `Web`
+    /// each own an independent [`FakeCdpPage`].
+    pub fn authenticated(paths: ProfilePaths) -> Self {
+        let mut initial_pages = BTreeMap::new();
+        for domain in TabDomain::ALL {
+            let page = Arc::new(FakeCdpPage::new());
+            configure_authenticated_fake_page(&page, domain);
+            initial_pages.insert(domain, page);
+        }
+        let pages = Arc::new(Mutex::new(initial_pages));
+        let recreation_counts = Arc::new(Mutex::new(BTreeMap::new()));
+        let pages_for_factory = Arc::clone(&pages);
+        let counts_for_factory = Arc::clone(&recreation_counts);
+        let factory: DomainPageFactory = Arc::new(move |domain| {
+            let mut guard = pages_for_factory
+                .lock()
+                .expect("multi-tab fake pages lock poisoned");
+            if let Some(existing) = guard.get(&domain)
+                && !existing.is_closed()
+            {
+                let dyn_page: Arc<dyn CdpPageOps> = Arc::clone(existing) as Arc<dyn CdpPageOps>;
+                return dyn_page;
+            }
+            let fresh = Arc::new(FakeCdpPage::new());
+            configure_authenticated_fake_page(&fresh, domain);
+            guard.insert(domain, Arc::clone(&fresh));
+            *counts_for_factory
+                .lock()
+                .expect("recreation counts lock poisoned")
+                .entry(domain)
+                .or_insert(0) += 1;
+            fresh as Arc<dyn CdpPageOps>
+        });
+        let session = ChromeSession::with_domain_page_factory(paths, factory, SessionMode::Fake);
+        Self {
+            pages,
+            recreation_counts,
+            session,
+        }
+    }
+
+    /// Return the current [`FakeCdpPage`] assigned to `domain`.
+    pub fn domain_page(&self, domain: TabDomain) -> Arc<FakeCdpPage> {
+        Arc::clone(
+            self.pages
+                .lock()
+                .expect("multi-tab fake pages lock poisoned")
+                .get(&domain)
+                .expect("all TabDomains pre-allocated"),
+        )
+    }
+
+    /// Return the dedicated [`TabDomain::Chat`] fake page.
+    pub fn chat_page(&self) -> Arc<FakeCdpPage> {
+        self.domain_page(TabDomain::Chat)
+    }
+
+    /// Return the dedicated [`TabDomain::Creator`] fake page.
+    pub fn creator_page(&self) -> Arc<FakeCdpPage> {
+        self.domain_page(TabDomain::Creator)
+    }
+
+    /// Return the dedicated [`TabDomain::Web`] fake page.
+    pub fn web_page(&self) -> Arc<FakeCdpPage> {
+        self.domain_page(TabDomain::Web)
+    }
+
+    /// Return how many times `domain`'s tab was recreated after being closed.
+    pub fn recreation_count(&self, domain: TabDomain) -> usize {
+        self.recreation_counts
+            .lock()
+            .expect("recreation counts lock poisoned")
+            .get(&domain)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Access the underlying [`ChromeSession`].
+    pub fn session(&self) -> &ChromeSession {
+        &self.session
+    }
+
+    /// Consume this wrapper and return the inner [`ChromeSession`].
+    pub fn into_chrome_session(self) -> ChromeSession {
+        self.session
     }
 }
 

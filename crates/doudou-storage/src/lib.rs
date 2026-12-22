@@ -436,6 +436,67 @@ mod tests {
             .find(|m| m["message_id"] == "20")
             .expect("msg 20");
         assert_eq!(msg20["property_list"], json!({}));
+
+        // 5. Re-merging ShareAweme/ShareUser/ShareLive card payloads containing `uid` / `sec_uid` /
+        //    `schema` under `content` or `reference_info.hint` preserves card schemas verbatim
+        //    and never injects `doudou.user-identity.v1` or `enrichment`.
+        let share_card_msg = json!({
+            "schema": "doudou.message.v2",
+            "message_id": "30",
+            "create_time_ms": 30,
+            "message_type": 8,
+            "type": "unsupported",
+            "sender": {
+                "schema": "doudou.user-identity.v1",
+                "uid": "7",
+                "sec_uid": "SEC"
+            },
+            "content": {
+                "uid": 12345,
+                "sec_uid": "MS4w_card_author",
+                "unique_id": "card_creator",
+                "itemId": "7300000000000000001",
+                "schema": "aweme://aweme/detail/7300000000000000001",
+                "content_title": "猫咪视频"
+            },
+            "reference_info": {
+                "referenced_message_id": "10",
+                "hint": {
+                    "uid": "88",
+                    "sec_uid": "MS4w_quoted_card",
+                    "schema": "aweme://user/profile/88",
+                    "content": "quoted share user"
+                }
+            }
+        });
+        merge_messages(
+            &home,
+            &data_root,
+            "work",
+            &id_conv,
+            std::slice::from_ref(&share_card_msg),
+        )
+        .unwrap();
+        let remerged_card =
+            merge_messages(&home, &data_root, "work", &id_conv, &[share_card_msg]).unwrap();
+        assert_eq!(remerged_card["duplicates"], 1);
+        assert_eq!(remerged_card["conflicts"], 0);
+        let after_card = read_messages(&home, &data_root, "work", &id_conv).unwrap();
+        let msg30 = after_card
+            .iter()
+            .find(|m| m["message_id"] == "30")
+            .expect("msg 30");
+        assert_eq!(
+            msg30["content"]["schema"],
+            "aweme://aweme/detail/7300000000000000001"
+        );
+        assert_eq!(msg30["content"]["uid"], 12345);
+        assert!(msg30["content"].get("enrichment").is_none());
+        assert_eq!(
+            msg30["reference_info"]["hint"]["schema"],
+            "aweme://user/profile/88"
+        );
+        assert!(msg30["reference_info"]["hint"].get("enrichment").is_none());
     }
 
     #[test]

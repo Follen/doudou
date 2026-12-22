@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use doudou_cdp::parse_chrome_flags;
 use doudou_core::{
     DoudouError, Result, absolutize_path, assert_supported_identity_records, doudou_home, emit,
-    initialize_roots, parse_selection, resolve_conversation, resolve_data_root, utc_now,
+    expand_tilde, initialize_roots, parse_selection, resolve_conversation, resolve_data_root,
+    utc_now,
 };
 use doudou_runtime::{
     BrokerClient, BrokerLauncher, BrokerServer, BrokerServerConfig, CommandSemantics,
@@ -169,15 +170,15 @@ pub async fn dispatch_with_roots(
         }
         Commands::Session { command } => {
             initialize_roots(home, data_root)?;
-            handle_session(home, data_root, command).await
+            Box::pin(handle_session(home, data_root, command)).await
         }
         Commands::Broker { command } => {
             initialize_roots(home, data_root)?;
-            handle_broker(home, data_root, command).await
+            Box::pin(handle_broker(home, data_root, command)).await
         }
         Commands::Conversations { command } => {
             initialize_roots(home, data_root)?;
-            handle_conversations(home, data_root, command).await
+            Box::pin(handle_conversations(home, data_root, command)).await
         }
         Commands::Messages { command } => {
             initialize_roots(home, data_root)?;
@@ -185,11 +186,11 @@ pub async fn dispatch_with_roots(
         }
         Commands::Protocol { command } => {
             initialize_roots(home, data_root)?;
-            handle_protocol(home, data_root, command).await
+            Box::pin(handle_protocol(home, data_root, command)).await
         }
         Commands::Chat { command } => {
             initialize_roots(home, data_root)?;
-            handle_chat(home, data_root, command).await
+            Box::pin(handle_chat(home, data_root, command)).await
         }
         Commands::Videos { command } => {
             initialize_roots(home, data_root)?;
@@ -222,7 +223,7 @@ async fn handle_doctor(home: &Path, data_root: &Path, args: &DoctorArgs) -> Resu
     }
     let mut options = DoctorOptions::new().with_launch_probe(args.launch_probe);
     if let Some(binary) = &args.chrome_binary {
-        options = options.with_chrome_binary(binary.clone());
+        options = options.with_chrome_binary(absolutize_path(&expand_tilde(binary)));
     }
     if let Some(raw_flags) = active_chrome_flags_raw() {
         options = options.with_chrome_flags(parse_chrome_flags(&raw_flags));
@@ -580,7 +581,7 @@ async fn handle_session_auth(
             }
             let output_path = output
                 .as_deref()
-                .map(|p| absolutize_path(p).display().to_string());
+                .map(|p| absolutize_path(&expand_tilde(p)).display().to_string());
             let client = build_broker_client(home, data_root, profile, false)?;
             let resp = client
                 .request_async(
@@ -628,7 +629,7 @@ async fn handle_session_auth(
                 let _ = doudou_runtime::features::parse_auth_bundle(&text)?;
                 json!({ "bundle_json": text })
             } else if let Some(path) = input.as_deref() {
-                let abs = absolutize_path(path);
+                let abs = absolutize_path(&expand_tilde(path));
                 let text = std::fs::read_to_string(&abs).map_err(|err| {
                     DoudouError::new(
                         "IO_ERROR",
@@ -885,7 +886,7 @@ async fn handle_broker(home: &Path, data_root: &Path, command: &BrokerCommand) -
             .with_idle_timeout(Duration::from_secs_f64(clamped))
             .with_fake_browser(*fake_browser);
             if let Some(binary) = chrome_binary {
-                config = config.with_chrome_binary(binary.clone());
+                config = config.with_chrome_binary(absolutize_path(&expand_tilde(binary)));
             }
             if let Some(raw_flags) = active_chrome_flags_raw() {
                 config = config.with_chrome_flags(parse_chrome_flags(&raw_flags));
@@ -1081,12 +1082,6 @@ async fn handle_messages(
 
 async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<Value> {
     let mentions = parse_mentions(&args.at);
-    if !mentions.is_empty() {
-        return Err(DoudouError::new(
-            "MENTION_UNSUPPORTED",
-            "Group mentions are not supported.",
-        ));
-    }
     let client = build_broker_client(home, data_root, &args.profile, false)?;
     if args.confirm {
         let plan_id = require_plan_id(args.plan_id.as_deref())?;
@@ -1111,6 +1106,16 @@ async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<V
             .display()
             .to_string()
     });
+    let video = args.video.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
+    let cover = args.cover.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
     let resp = client
         .request_async(
             "chat.send.preview",
@@ -1119,8 +1124,10 @@ async fn handle_send(home: &Path, data_root: &Path, args: &SendArgs) -> Result<V
                 "target_by_id": target_by_id,
                 "text": args.text,
                 "image": image,
+                "video": video,
+                "cover": cover,
                 "reply": args.reply,
-                "at": [],
+                "at": mentions,
             }),
             CommandSemantics::Read,
             None,
@@ -1220,6 +1227,22 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
                 "A target message ID or text (--message) is required for chat reply.",
             )
         })?;
+    let image = args.image.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
+    let video = args.video.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
+    let cover = args.cover.as_deref().map(|p| {
+        absolutize_path(&doudou_core::expand_tilde(p))
+            .display()
+            .to_string()
+    });
+    let mentions = parse_mentions(&args.at);
     let client = build_broker_client(home, data_root, &args.profile, false)?;
     let resp = client
         .request_async(
@@ -1228,8 +1251,11 @@ async fn handle_reply(home: &Path, data_root: &Path, args: &ReplyArgs) -> Result
                 "target": target,
                 "target_by_id": target_by_id,
                 "text": args.text,
+                "image": image,
+                "video": video,
+                "cover": cover,
                 "reply": reply_target,
-                "at": [],
+                "at": mentions,
             }),
             CommandSemantics::Read,
             None,
@@ -1264,48 +1290,438 @@ async fn handle_protocol(
     }
 }
 
+fn parse_csv_strings(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 async fn handle_chat(home: &Path, data_root: &Path, command: &ChatCommand) -> Result<Value> {
-    match command {
-        ChatCommand::Like {
-            profile,
-            conversation,
-            message,
-            confirm,
-            plan_id,
-        } => {
-            let client = build_broker_client(home, data_root, profile, false)?;
-            if *confirm {
-                let id = require_plan_id(plan_id.as_deref())?;
-                let resp = client
-                    .request_async(
-                        "chat.like.execute",
-                        json!({ "plan_id": id }),
-                        CommandSemantics::Write,
-                        None,
-                        true,
-                    )
-                    .await?;
-                return Ok(broker_result(&resp));
-            }
-            let resp = client
-                .request_async(
+    let (profile, rpc_cmd, params, semantics): (&str, &str, Value, CommandSemantics) = match command
+    {
+        ChatCommand::Send(args) => return Box::pin(handle_send(home, data_root, args)).await,
+        ChatCommand::Reply(args) => return Box::pin(handle_reply(home, data_root, args)).await,
+        ChatCommand::SendBatch(args) => {
+            return Box::pin(handle_send_batch(home, data_root, args)).await;
+        }
+        ChatCommand::Diagnose(args) => {
+            return Box::pin(handle_page_doctor(home, data_root, args)).await;
+        }
+        ChatCommand::Like(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.like.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                (
+                    &args.profile,
                     "chat.like.preview",
                     json!({
-                        "target": conversation,
-                        "message": message,
+                        "target": args.conversation,
+                        "message": args.message,
+                        "remove": args.unlike,
+                        "property_key": args.reaction,
                     }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::Recall(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.message.recall.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.message.recall.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                        "message": args.message,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::DeleteMessage(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.message.delete.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.message.delete.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                        "message": args.message,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::DeleteConversation(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.conversation.delete.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.conversation.delete.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::MarkRead(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.conversation.mark_read.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let targets_by_id =
+                    args.conversation_id.is_some() || args.conversation_ids.is_some();
+                let mut targets = if targets_by_id {
+                    let mut list = parse_csv_strings(args.conversation_ids.as_deref());
+                    if let Some(single) = args
+                        .conversation_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        list.push(single.to_owned());
+                    }
+                    list
+                } else {
+                    let mut list = parse_csv_strings(args.conversations.as_deref());
+                    if let Some(single) = args
+                        .conversation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        list.push(single.to_owned());
+                    }
+                    list
+                };
+                targets.dedup();
+                (
+                    &args.profile,
+                    "chat.conversation.mark_read.preview",
+                    json!({
+                        "targets": targets,
+                        "targets_by_id": targets_by_id,
+                        "read_index": args.read_index,
+                        "all_strangers": args.all_strangers,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::Setting(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.conversation.setting.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.conversation.setting.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                        "stick_on_top": args.pin,
+                        "mute": args.mute,
+                        "favorite": args.favorite,
+                        "push_status": args.push_status,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::GroupCreate(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.group.create.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                (
+                    &args.profile,
+                    "chat.group.create.preview",
+                    json!({
+                        "members": parse_csv_strings(args.members.as_deref()),
+                        "name": args.name,
+                        "description": args.description,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::GroupAdd(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.group.add.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.group.add.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                        "members": parse_csv_strings(args.members.as_deref()),
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::GroupLeave(args) => {
+            if args.confirm {
+                let id = require_plan_id(args.plan_id.as_deref())?;
+                (
+                    &args.profile,
+                    "chat.group.leave.execute",
+                    json!({ "plan_id": id }),
+                    CommandSemantics::Write,
+                )
+            } else {
+                let (target, target_by_id) = require_target(
+                    args.conversation_id.as_deref(),
+                    None,
+                    args.conversation.as_deref(),
+                )?;
+                (
+                    &args.profile,
+                    "chat.group.leave.preview",
+                    json!({
+                        "target": target,
+                        "target_by_id": target_by_id,
+                        "dissolve": args.dissolve,
+                    }),
+                    CommandSemantics::Read,
+                )
+            }
+        }
+        ChatCommand::AudioText(args) => {
+            let (target, target_by_id) = require_target(
+                args.conversation_id.as_deref(),
+                None,
+                args.conversation.as_deref(),
+            )?;
+            (
+                &args.profile,
+                "chat.message.audio_text",
+                json!({
+                    "target": target,
+                    "target_by_id": target_by_id,
+                    "message": args.message,
+                }),
+                CommandSemantics::Read,
+            )
+        }
+        ChatCommand::ReadIndex(args) => {
+            let (target, target_by_id) = require_target(
+                args.conversation_id.as_deref(),
+                None,
+                args.conversation.as_deref(),
+            )?;
+            (
+                &args.profile,
+                "chat.conversation.read_index",
+                json!({
+                    "target": target,
+                    "target_by_id": target_by_id,
+                }),
+                CommandSemantics::Read,
+            )
+        }
+        ChatCommand::CoreInfo(args) => {
+            let (target, target_by_id) = require_target(
+                args.conversation_id.as_deref(),
+                None,
+                args.conversation.as_deref(),
+            )?;
+            (
+                &args.profile,
+                "chat.conversation.core_info",
+                json!({
+                    "target": target,
+                    "target_by_id": target_by_id,
+                }),
+                CommandSemantics::Read,
+            )
+        }
+        ChatCommand::Watch(args) => {
+            if !args.timeout.is_finite() || args.timeout <= 0.0 {
+                return Err(DoudouError::new(
+                    "INVALID_PARAMS",
+                    "--timeout must be a positive number of seconds.",
+                ));
+            }
+            let event_types: Vec<String> = args
+                .event_types
+                .as_deref()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_ascii_lowercase)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let client = build_broker_client(home, data_root, &args.profile, false)?;
+            if args.follow {
+                let poll_timeout = args.timeout.clamp(1.0, 300.0);
+                let rpc_timeout =
+                    (poll_timeout + 45.0).clamp(15.0, doudou_runtime::MAX_COMMAND_TIMEOUT_SECONDS);
+                let mut cursor = args.since_cursor;
+                let mut include_buffered = args.include_buffered;
+                let mut total_events: usize = 0;
+                loop {
+                    let params = json!({
+                        "conversation_id": args.conversation_id,
+                        "timeout_seconds": poll_timeout,
+                        "limit": args.limit.clamp(1, 500),
+                        "include_buffered": include_buffered,
+                        "since_cursor": cursor,
+                        "eager": true,
+                        "event_types": if event_types.is_empty() { Value::Null } else { json!(event_types) },
+                    });
+                    include_buffered = false;
+                    let resp = tokio::select! {
+                        res = client.request_async_with_timeout(
+                            "chat.watch",
+                            params,
+                            CommandSemantics::Read,
+                            None,
+                            true,
+                            Some(rpc_timeout),
+                        ) => res?,
+                        _ = tokio::signal::ctrl_c() => {
+                            return Ok(json!({
+                                "status": "stopped",
+                                "follow": true,
+                                "total_events": total_events,
+                                "next_cursor": cursor,
+                            }));
+                        }
+                    };
+                    let batch = broker_result(&resp);
+                    if let Some(next) = batch.get("next_cursor").and_then(Value::as_u64) {
+                        cursor = Some(next);
+                    }
+                    if batch.get("gap_detected").and_then(Value::as_bool) == Some(true) {
+                        emit(&json!({
+                            "event": "cursor_gap",
+                            "oldest_cursor": batch["oldest_cursor"],
+                            "next_cursor": batch["next_cursor"],
+                            "dropped_frames": batch["dropped_frames"],
+                        }));
+                    }
+                    if let Some(items) = batch.get("events").and_then(Value::as_array) {
+                        for item in items {
+                            emit(item);
+                            total_events += 1;
+                        }
+                    }
+                }
+            }
+            let watch_timeout = args.timeout.clamp(0.1, 300.0);
+            let rpc_timeout =
+                (watch_timeout + 45.0).clamp(15.0, doudou_runtime::MAX_COMMAND_TIMEOUT_SECONDS);
+            let params = json!({
+                "conversation_id": args.conversation_id,
+                "timeout_seconds": watch_timeout,
+                "limit": args.limit.clamp(1, 500),
+                "include_buffered": args.include_buffered,
+                "since_cursor": args.since_cursor,
+                "eager": true,
+                "event_types": if event_types.is_empty() { Value::Null } else { json!(event_types) },
+            });
+            let resp = client
+                .request_async_with_timeout(
+                    "chat.watch",
+                    params,
                     CommandSemantics::Read,
                     None,
                     true,
+                    Some(rpc_timeout),
                 )
                 .await?;
-            Ok(broker_result(&resp))
+            return Ok(broker_result(&resp));
         }
-        ChatCommand::Send(args) => handle_send(home, data_root, args).await,
-        ChatCommand::Reply(args) => handle_reply(home, data_root, args).await,
-        ChatCommand::SendBatch(args) => handle_send_batch(home, data_root, args).await,
-        ChatCommand::Diagnose(args) => handle_page_doctor(home, data_root, args).await,
-    }
+    };
+    let client = build_broker_client(home, data_root, profile, false)?;
+    let resp = client
+        .request_async(rpc_cmd, params, semantics, None, true)
+        .await?;
+    Ok(broker_result(&resp))
 }
 
 async fn handle_identity(
@@ -1359,7 +1775,8 @@ async fn handle_videos(home: &Path, data_root: &Path, command: &VideosCommand) -
 
 fn publish_json(raw: &str) -> Result<Value> {
     let contents = if let Some(path) = raw.strip_prefix('@') {
-        std::fs::read_to_string(path).map_err(|err| {
+        let expanded = expand_tilde(Path::new(path));
+        std::fs::read_to_string(&expanded).map_err(|err| {
             DoudouError::new("INVALID_PARAMS", format!("Cannot read {path}: {err}"))
         })?
     } else {
@@ -1375,6 +1792,7 @@ async fn resolve_mix_by_name(
     profile: &str,
     query: &str,
 ) -> Result<(String, String, u64)> {
+    const MAX_MIX_LIST_PAGES: usize = 50;
     let needle = query.trim();
     if needle.is_empty() {
         return Err(DoudouError::new(
@@ -1384,27 +1802,72 @@ async fn resolve_mix_by_name(
     }
     let client = build_broker_client(home, data_root, profile, false)?;
     let mut cursor = 0u64;
+    let mut seen_cursors = std::collections::BTreeSet::from([cursor]);
+    let mut seen_mix_ids = std::collections::BTreeSet::new();
     let mut all_mixes = Vec::new();
-    for _ in 0..5 {
+    let mut completed = false;
+    for _ in 0..MAX_MIX_LIST_PAGES {
         let resp = client
             .request_async(
                 "video.mixes.list",
-                json!({ "status": 2, "count": 50, "cursor": cursor }),
+                json!({ "all": true, "count": 50, "cursor": cursor }),
                 CommandSemantics::Read,
                 None,
                 true,
             )
             .await?;
         let res = broker_result(&resp);
-        if let Some(items) = res["mixes"].as_array() {
-            all_mixes.extend(items.iter().cloned());
+        let page_items = res["mixes"].as_array().ok_or_else(|| {
+            DoudouError::new(
+                "PROTOCOL_SCHEMA_DRIFTED",
+                "Creator mix list omitted normalized `mixes` array.",
+            )
+        })?;
+        for item in page_items {
+            if let Some(id) = item["mix_id"].as_str()
+                && seen_mix_ids.insert(id.to_owned())
+            {
+                all_mixes.push(item.clone());
+            }
         }
         let has_more = res["has_more"].as_bool().unwrap_or(false);
-        let next_cursor = res["cursor"].as_u64().unwrap_or(0);
-        if !has_more || next_cursor == cursor {
+        if !has_more {
+            completed = true;
             break;
         }
+        let next_cursor = doudou_protocol::creator_u64(&res["cursor"]).ok_or_else(|| {
+            DoudouError::new(
+                "PROTOCOL_SCHEMA_DRIFTED",
+                "Creator mix list reported `has_more` without a numeric cursor.",
+            )
+        })?;
+        if page_items.is_empty() || !seen_cursors.insert(next_cursor) {
+            return Err(DoudouError::new(
+                "CREATOR_MIX_LIST_FAILED",
+                format!(
+                    "Creator Studio mix list pagination stalled at cursor {next_cursor} while resolving `{needle}`; pass explicit `--mix-id`."
+                ),
+            )
+            .with_details(json!({
+                "query": needle,
+                "cursor": next_cursor,
+                "fetched_mixes": all_mixes.len(),
+            })));
+        }
         cursor = next_cursor;
+    }
+    if !completed {
+        return Err(DoudouError::new(
+            "CREATOR_MIX_LIST_FAILED",
+            format!(
+                "Creator Studio mix list exceeded {MAX_MIX_LIST_PAGES} pages while resolving `{needle}`; pass explicit `--mix-id`."
+            ),
+        )
+        .with_details(json!({
+            "query": needle,
+            "fetched_mixes": all_mixes.len(),
+            "max_pages": MAX_MIX_LIST_PAGES,
+        })));
     }
     let needle_lower = needle.to_lowercase();
     let exact: Vec<&Value> = all_mixes
@@ -1415,6 +1878,18 @@ async fn resolve_mix_by_name(
                 .is_some_and(|name| name.trim().to_lowercase() == needle_lower)
         })
         .collect();
+    if exact.len() > 1 {
+        return Err(DoudouError::new(
+            "MIX_AMBIGUOUS",
+            format!(
+                "Multiple Creator Studio mixes share the exact name `{needle}`. Pass an explicit `--mix-id`."
+            ),
+        )
+        .with_details(json!({
+            "query": needle,
+            "candidates": exact.iter().map(|m| json!({"mix_id": m["mix_id"], "mix_name": m["mix_name"], "status": m["status"], "status_label": m["status_label"]})).collect::<Vec<_>>(),
+        })));
+    }
     let chosen = if exact.len() == 1 {
         exact[0]
     } else {
@@ -1430,11 +1905,11 @@ async fn resolve_mix_by_name(
             0 => {
                 return Err(DoudouError::new(
                     "MIX_NOT_FOUND",
-                    format!("No active Creator Studio mix matched `{needle}`."),
+                    format!("No Creator Studio mix matched `{needle}`."),
                 )
                 .with_details(json!({
                     "query": needle,
-                    "available": all_mixes.iter().map(|m| json!({"mix_id": m["mix_id"], "mix_name": m["mix_name"]})).collect::<Vec<_>>(),
+                    "available": all_mixes.iter().map(|m| json!({"mix_id": m["mix_id"], "mix_name": m["mix_name"], "status": m["status"], "status_label": m["status_label"]})).collect::<Vec<_>>(),
                 })));
             }
             1 => partial[0],
@@ -1447,7 +1922,7 @@ async fn resolve_mix_by_name(
                 )
                 .with_details(json!({
                     "query": needle,
-                    "candidates": partial.iter().map(|m| json!({"mix_id": m["mix_id"], "mix_name": m["mix_name"]})).collect::<Vec<_>>(),
+                    "candidates": partial.iter().map(|m| json!({"mix_id": m["mix_id"], "mix_name": m["mix_name"], "status": m["status"], "status_label": m["status_label"]})).collect::<Vec<_>>(),
                 })));
             }
         }
@@ -1458,9 +1933,8 @@ async fn resolve_mix_by_name(
         .ok_or_else(|| DoudouError::new("MIX_NOT_FOUND", "Matched mix is missing mix_id."))?
         .to_owned();
     let mix_name = chosen["mix_name"].as_str().unwrap_or(needle).to_owned();
-    let next_order = chosen["next_mix_order"]
-        .as_u64()
-        .or_else(|| chosen["episode_count"].as_u64())
+    let next_order = doudou_protocol::creator_u64(&chosen["next_mix_order"])
+        .or_else(|| doudou_protocol::creator_u64(&chosen["episode_count"]))
         .unwrap_or(0);
     Ok((mix_id, mix_name, next_order))
 }
@@ -1607,12 +2081,32 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
             let path = a.file.as_ref().ok_or_else(|| {
                 DoudouError::new("VIDEO_FILE_NOT_FOUND", "Preview requires --file.")
             })?;
+            let video_path = absolutize_path(&expand_tilde(path));
+            if !video_path.is_file() {
+                return Err(DoudouError::new(
+                    "VIDEO_FILE_NOT_FOUND",
+                    format!(
+                        "Expected a readable regular file at {}",
+                        video_path.display()
+                    ),
+                ));
+            }
+            let cover_path = a
+                .cover
+                .as_deref()
+                .map(|p| absolutize_path(&expand_tilde(p)));
+            let horizontal_cover_path = a
+                .horizontal_cover
+                .as_deref()
+                .map(|p| absolutize_path(&expand_tilde(p)));
+            let (_, profile_paths) = load_profile(home, data_root, profile)?;
+            let canonical_profile = profile_paths.profile_id.as_str();
             let mut mix_id = a.mix_id.clone();
             let mut mix_name = a.mix_name.clone();
             let mut mix_order = a.mix_order.unwrap_or(0);
             if let Some(name_query) = a.mix_name.as_deref() {
                 let (resolved_id, resolved_name, next_order) =
-                    resolve_mix_by_name(home, data_root, profile, name_query).await?;
+                    resolve_mix_by_name(home, data_root, canonical_profile, name_query).await?;
                 mix_id = Some(resolved_id);
                 mix_name = Some(resolved_name);
                 if a.mix_order.is_none() {
@@ -1623,14 +2117,17 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
             let mut poi_name = a.poi_name.clone();
             if let Some(pq) = a.poi_query.as_deref() {
                 let (resolved_id, resolved_name) =
-                    resolve_poi_by_query(home, data_root, profile, pq).await?;
+                    resolve_poi_by_query(home, data_root, canonical_profile, pq).await?;
                 poi_id = Some(resolved_id);
                 if poi_name.is_none() {
                     poi_name = Some(resolved_name);
                 }
             }
             let anchor = if let Some(game_query) = a.game.as_deref() {
-                Some(resolve_game_anchor_by_name(home, data_root, profile, game_query).await?)
+                Some(
+                    resolve_game_anchor_by_name(home, data_root, canonical_profile, game_query)
+                        .await?,
+                )
             } else if let Some(raw_anchor) = a.anchor_json.as_deref() {
                 let value = publish_json(raw_anchor)?;
                 if value.is_null() {
@@ -1640,7 +2137,7 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
             } else {
                 None
             };
-            let mut payload = json!({"video_path":path,"cover_path":a.cover,"horizontal_cover_path":a.horizontal_cover,
+            let mut payload = json!({"video_path":video_path,"cover_path":cover_path,"horizontal_cover_path":horizontal_cover_path,
                 "title":a.title,"caption":a.caption,"tags":a.tags,"cover_delay":a.cover_delay,"visibility":a.visibility.as_str(),
                 "allow_download":a.allow_download,"schedule_at":a.schedule_at,"poi_id":poi_id,"poi_name":poi_name,
                 "mix_id":mix_id,"mix_name":mix_name,"mix_order":mix_order,"anchor":anchor,"hotspot":a.hotspot,"music_id":a.music_id,"sync_toutiao":a.sync_toutiao});
@@ -1660,7 +2157,12 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                     payload[key] = value;
                 }
             }
-            doudou_runtime::features::video::plan_publish(home, data_root, profile, &payload)
+            doudou_runtime::features::video::plan_publish(
+                home,
+                data_root,
+                canonical_profile,
+                &payload,
+            )
         }
         VideoCommand::Works(a) => {
             let client = build_broker_client(home, data_root, &a.profile, false)?;
@@ -1680,7 +2182,211 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
             let response = client
                 .request_async(
                     "video.mixes.list",
-                    json!({"status":a.status,"count":a.count,"cursor":a.cursor}),
+                    json!({"status":a.status,"all":a.all,"count":a.count,"cursor":a.cursor}),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixDetail(a) => {
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.detail",
+                    json!({"mix_id":a.mix_id,"mix_name":a.mix_name}),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixItems(a) => {
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.items",
+                    json!({
+                        "mix_id": a.mix_id,
+                        "mix_name": a.mix_name,
+                        "count": a.count,
+                        "cursor": a.cursor,
+                    }),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixCreate(a) => {
+            if a.confirm {
+                let id = require_plan_id(a.plan_id.as_deref())?;
+                let client = build_broker_client(home, data_root, &a.profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.mix.create.execute",
+                        json!({"plan_id": id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let cover_path = a
+                .cover
+                .as_deref()
+                .map(|p| absolutize_path(&expand_tilde(p)).display().to_string());
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.create.preview",
+                    json!({
+                        "title": a.title,
+                        "desc": a.desc,
+                        "cover_path": cover_path,
+                        "cover_uri": a.cover_uri,
+                        "items": a.items,
+                    }),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixUpdate(a) => {
+            if a.confirm {
+                let id = require_plan_id(a.plan_id.as_deref())?;
+                let client = build_broker_client(home, data_root, &a.profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.mix.update.execute",
+                        json!({"plan_id": id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let cover_path = a
+                .cover
+                .as_deref()
+                .map(|p| absolutize_path(&expand_tilde(p)).display().to_string());
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.update.preview",
+                    json!({
+                        "mix_id": a.mix_id,
+                        "mix_name": a.mix_name,
+                        "title": a.title,
+                        "desc": a.desc,
+                        "clear_desc": a.clear_desc,
+                        "cover_path": cover_path,
+                        "cover_uri": a.cover_uri,
+                        "visibility": a.visibility.map(crate::args::CreatorMixVisibilityArg::as_str),
+                    }),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixItemsEdit(a) => {
+            if a.confirm {
+                let id = require_plan_id(a.plan_id.as_deref())?;
+                let client = build_broker_client(home, data_root, &a.profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.mix.items.edit.execute",
+                        json!({"plan_id": id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.items.edit.preview",
+                    json!({
+                        "mix_id": a.mix_id,
+                        "mix_name": a.mix_name,
+                        "items": if a.items.is_empty() { Value::Null } else { json!(a.items) },
+                        "add": a.add,
+                        "remove": a.remove,
+                        "position": a.position,
+                    }),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixReorder(a) => {
+            if a.confirm {
+                let id = require_plan_id(a.plan_id.as_deref())?;
+                let client = build_broker_client(home, data_root, &a.profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.mix.reorder.execute",
+                        json!({"plan_id": id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.reorder.preview",
+                    json!({
+                        "mix_id_a": a.mix_id_a,
+                        "mix_name_a": a.mix_name_a,
+                        "mix_id_b": a.mix_id_b,
+                        "mix_name_b": a.mix_name_b,
+                    }),
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                )
+                .await?;
+            Ok(broker_result(&response))
+        }
+        VideoCommand::MixDelete(a) => {
+            if a.confirm {
+                let id = require_plan_id(a.plan_id.as_deref())?;
+                let client = build_broker_client(home, data_root, &a.profile, false)?;
+                let response = client
+                    .request_async(
+                        "video.mix.delete.execute",
+                        json!({"plan_id": id}),
+                        CommandSemantics::Write,
+                        None,
+                        true,
+                    )
+                    .await?;
+                return Ok(broker_result(&response));
+            }
+            let client = build_broker_client(home, data_root, &a.profile, false)?;
+            let response = client
+                .request_async(
+                    "video.mix.delete.preview",
+                    json!({
+                        "mix_id": a.mix_id,
+                        "mix_name": a.mix_name,
+                    }),
                     CommandSemantics::Read,
                     None,
                     true,
@@ -1755,11 +2461,18 @@ async fn handle_video(home: &Path, data_root: &Path, command: &VideoCommand) -> 
                     .await?;
                 return Ok(broker_result(&response));
             }
+            let aweme_id = a
+                .aweme_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| DoudouError::new("VIDEO_TARGET_REQUIRED", "Missing aweme_id."))?;
+            let (_, profile_paths) = load_profile(home, data_root, &a.profile)?;
             doudou_runtime::features::video::plan_delete_work(
                 home,
                 data_root,
-                &a.profile,
-                &json!({"aweme_id": a.aweme_id}),
+                &profile_paths.profile_id,
+                &json!({"aweme_id": aweme_id}),
             )
         }
         VideoCommand::Comments(a) => {

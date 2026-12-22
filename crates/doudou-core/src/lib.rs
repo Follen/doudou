@@ -238,4 +238,102 @@ mod tests {
         let err = assert_supported_identity_records(&home, &data_root, "work").unwrap_err();
         assert_eq!(err.code, "LEGACY_UNSUPPORTED");
     }
+
+    #[test]
+    fn identity_cache_bridges_split_partial_records_and_atomic_write_replaces_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let home = dir.path().join("appdata");
+        let data_root = dir.path().join("proj");
+        initialize_roots(&home, &data_root).unwrap();
+
+        let mut cache = IdentityCache::load(&home, &data_root, "work").unwrap();
+        cache.merge(&json!({"uid": "777", "nickname": "FromIm"}), "im-msg");
+        cache.merge(
+            &json!({"sec_uid": "MS4w_bridge", "unique_id": "bridge.user"}),
+            "web-search",
+        );
+        assert_eq!(cache.records.len(), 2);
+
+        // Merging a record containing both uid and sec_uid must fold the two partial slots into one!
+        let unified = cache.merge(
+            &json!({"uid": "777", "sec_uid": "MS4w_bridge"}),
+            "im-user-info",
+        );
+        cache.save().unwrap();
+        assert_eq!(cache.records.len(), 1);
+        let reloaded = IdentityCache::load(&home, &data_root, "work").unwrap();
+        assert_eq!(reloaded.records.len(), 1);
+        assert_eq!(unified["uid"], "777");
+        assert_eq!(unified["sec_uid"], "MS4w_bridge");
+        assert_eq!(unified["unique_id"], "bridge.user");
+        assert_eq!(unified["nickname"], "FromIm");
+        assert_eq!(
+            cache.get_by_sec_uid("MS4w_bridge").unwrap()["uid"],
+            json!("777")
+        );
+        assert_eq!(
+            cache.exact_unique_id("bridge.user").unwrap()["uid"],
+            json!("777")
+        );
+
+        let target = dir.path().join("atomic.bin");
+        atomic_write_bytes(&target, b"first", None).unwrap();
+        atomic_write_bytes(&target, b"second-payload", None).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"second-payload");
+
+        // Handle rename + handle recycle: User A renames `old_handle` -> `new_handle`, and User B
+        // (`uid: "888"`) later claims `old_handle`. User A and User B must never be merged!
+        cache.merge(
+            &json!({"uid": "10", "sec_uid": "MS4w_userA", "unique_id": "old_handle", "nickname": "UserA"}),
+            "web-1",
+        );
+        cache.merge(
+            &json!({"uid": "10", "sec_uid": "MS4w_userA", "unique_id": "new_handle", "nickname": "UserA"}),
+            "web-2",
+        );
+        assert!(cache.exact_unique_id("old_handle").is_none());
+        assert_eq!(cache.exact_unique_id("new_handle").unwrap()["uid"], "10");
+
+        cache.merge(
+            &json!({"uid": "20", "sec_uid": "MS4w_userB", "unique_id": "old_handle", "nickname": "UserB"}),
+            "web-3",
+        );
+        assert_eq!(cache.get_by_sec_uid("MS4w_userA").unwrap()["uid"], "10");
+        assert_eq!(
+            cache.get_by_sec_uid("MS4w_userA").unwrap()["unique_id"],
+            "new_handle"
+        );
+        assert_eq!(cache.get_by_sec_uid("MS4w_userB").unwrap()["uid"], "20");
+        assert_eq!(
+            cache.get_by_sec_uid("MS4w_userB").unwrap()["unique_id"],
+            "old_handle"
+        );
+        assert!(!identity_matches(
+            &json!({"uid": "10", "unique_id": "shared_handle"}),
+            &json!({"uid": "20", "unique_id": "shared_handle"}),
+        ));
+
+        // Legacy unversioned identity inside `property_list.<reaction>.items[..]` must be rejected
+        let legacy_home = dir.path().join("legacy-home");
+        let legacy_data = dir.path().join("legacy-data");
+        let legacy_paths = profile_paths(&legacy_home, &legacy_data, "p1").unwrap();
+        std::fs::create_dir_all(&legacy_paths.conversations).unwrap();
+        atomic_write_json(
+            &legacy_paths.conversations.join("messages.json"),
+            &json!({
+                "messages": [{
+                    "property_list": {
+                        "se:[爱心]": {
+                            "items": [{ "uid": "99", "nickname": "Unversioned" }]
+                        }
+                    }
+                }]
+            }),
+            None,
+        )
+        .unwrap();
+        let legacy_err =
+            assert_supported_identity_records(&legacy_home, &legacy_data, "p1").unwrap_err();
+        assert_eq!(legacy_err.code, "LEGACY_UNSUPPORTED");
+    }
 }

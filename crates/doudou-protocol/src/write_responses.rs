@@ -399,29 +399,48 @@ pub fn parse_page_write_response_with_context(
     }
 
     let status_code = obj.get("status_code").or_else(|| obj.get("statusCode"));
-    let business_ok = match status_code {
-        None | Some(Value::Null) => true,
-        Some(Value::Number(n)) => n.as_i64() == Some(0),
-        _ => false,
+    let explicit_business_error = match status_code {
+        None | Some(Value::Null) => false,
+        Some(Value::Number(n)) => n.as_i64() != Some(0),
+        _ => true,
     };
-    if !(200..300).contains(&http_status) || !business_ok {
+    if explicit_business_error {
+        metadata.remove("write_started");
         metadata.insert("result_known".to_owned(), json!(true));
         metadata.insert(
             "status_code".to_owned(),
             status_code.cloned().unwrap_or(Value::Null),
         );
-        if let Some(msg) = obj
+        let status_msg = obj
             .get("status_msg")
             .or_else(|| obj.get("statusMsg"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        if let Some(msg) = status_msg {
             metadata.insert("status_msg".to_owned(), json!(msg));
+        }
+        let is_creator_endpoint = context
+            .endpoint_path
+            .is_some_and(|p| p.starts_with("/web/api/") || p.starts_with("/aweme/janus/creator/"));
+        if is_creator_endpoint && status_code.and_then(Value::as_i64) == Some(8) {
+            return Err(DoudouError::new(
+                "CREATOR_AUTH_UNAVAILABLE",
+                status_msg.unwrap_or("Creator Studio session is not logged in."),
+            )
+            .with_details(Value::Object(metadata)));
         }
         return Err(DoudouError::new(
             "VIDEO_WRITE_FAILED",
-            "The page write returned a business error.",
+            status_msg.unwrap_or("The page write returned a business error."),
+        )
+        .with_details(Value::Object(metadata)));
+    }
+    if !(200..300).contains(&http_status) {
+        metadata.insert("result_known".to_owned(), json!(false));
+        return Err(DoudouError::new(
+            "WRITE_RESULT_UNKNOWN",
+            format!("The page write returned non-success HTTP status {http_status} without a business status_code."),
         )
         .with_details(Value::Object(metadata)));
     }
@@ -610,5 +629,27 @@ mod tests {
             err3.details.as_ref().unwrap()["gateway_decision"],
             "VERIFY_PASSPORT"
         );
+
+        // Non-2xx gateway JSON without `status_code` must be WRITE_RESULT_UNKNOWN (result_known=false).
+        let err_502 = parse_page_write_response_with_context(
+            br#"{"error":"bad_gateway"}"#,
+            502,
+            "video.comment.create",
+            PageWriteResponseContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_502.code, "WRITE_RESULT_UNKNOWN");
+        assert_eq!(err_502.details.as_ref().unwrap()["result_known"], false);
+
+        // Explicit non-zero `status_code` is a deterministic business rejection (result_known=true).
+        let err_biz = parse_page_write_response_with_context(
+            br#"{"status_code":3002290,"status_msg":"comment rejected"}"#,
+            200,
+            "video.comment.create",
+            PageWriteResponseContext::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err_biz.code, "VIDEO_WRITE_FAILED");
+        assert_eq!(err_biz.details.as_ref().unwrap()["result_known"], true);
     }
 }

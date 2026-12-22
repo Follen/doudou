@@ -14,10 +14,10 @@ use serde_json::{Value, json};
 
 pub use args::{
     BrokerCommand, ChatCommand, Cli, CliMetaCommand, CliTreeFilter, Commands,
-    ConversationKindFilter, ConversationsCommand, DoctorArgs, IdentityCommand, InboxFilter,
-    MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs,
-    SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand, VideoVisibility,
-    VideosCommand,
+    ConversationKindFilter, ConversationsCommand, CreatorMixVisibilityArg, DoctorArgs,
+    IdentityCommand, InboxFilter, MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand,
+    ReplyArgs, SendArgs, SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand,
+    VideoVisibility, VideosCommand,
 };
 pub use dispatch::{
     command_name, dispatch, dispatch_with_options, dispatch_with_roots, resolve_roots,
@@ -44,11 +44,14 @@ where
         if arg == "--" {
             break;
         }
-        if arg == "--home" || arg == "--data-root" {
+        if arg == "--home" || arg == "--data-root" || arg == "--chrome-flags" {
             idx += 2;
             continue;
         }
-        if arg.starts_with("--home=") || arg.starts_with("--data-root=") {
+        if arg.starts_with("--home=")
+            || arg.starts_with("--data-root=")
+            || arg.starts_with("--chrome-flags=")
+        {
             idx += 1;
             continue;
         }
@@ -64,7 +67,7 @@ where
     out
 }
 
-fn is_root_overview_request(args: &[std::ffi::OsString]) -> bool {
+pub(crate) fn is_root_overview_request(args: &[std::ffi::OsString]) -> bool {
     if args.len() <= 1 {
         return true;
     }
@@ -173,7 +176,7 @@ pub fn run_sync() -> i32 {
     };
 
     match runtime {
-        Ok(rt) => rt.block_on(run_parsed(&cli)),
+        Ok(rt) => rt.block_on(Box::pin(run_parsed(&cli))),
         Err(err) => {
             let error = doudou_core::DoudouError::new(
                 "RUNTIME_INIT_FAILED",
@@ -192,7 +195,7 @@ pub async fn run() -> i32 {
         Ok(cli) => cli,
         Err(code) => return code,
     };
-    run_parsed(&cli).await
+    Box::pin(run_parsed(&cli)).await
 }
 
 /// Prevent detached child processes (such as `doudou broker serve` or Chrome) from inheriting
@@ -232,7 +235,12 @@ pub async fn run_parsed(cli: &Cli) -> i32 {
         return run_meta(command);
     }
     if matches!(&cli.command, Commands::Stdio) {
-        return stdio::run_stdio_session(cli.home.as_deref(), cli.data_root.as_deref()).await;
+        return stdio::run_stdio_session_with_options(
+            cli.home.as_deref(),
+            cli.data_root.as_deref(),
+            cli.chrome_flags.as_deref(),
+        )
+        .await;
     }
 
     let (home, data_root) = match resolve_roots(cli) {

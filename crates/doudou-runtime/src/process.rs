@@ -84,6 +84,60 @@ pub fn proc_stat_is_zombie(stat_content: &str) -> bool {
     rest.split_whitespace().next() == Some("Z")
 }
 
+/// Compute a kernel-immutable UTC RFC 3339 process creation timestamp from Linux
+/// `/proc/<pid>/stat` field 22 (`starttime` in clock ticks since boot), `/proc/stat`
+/// `btime` (boot epoch seconds), and `sysconf(_SC_CLK_TCK)` (`clk_tck`).
+///
+/// Unlike `/proc/<pid>` VFS inode `mtime` (which Linux `proc_pid_make_inode` resets to
+/// `current_time` whenever the `/proc/<pid>` dentry is evicted and re-instantiated in
+/// `dcache`), `task->start_time` + `btime` is immutable for the entire lifetime of `pid`.
+#[must_use]
+pub fn parse_proc_stat_start_rfc3339(
+    pid_stat_content: &str,
+    system_stat_content: &str,
+    clk_tck: u64,
+) -> Option<String> {
+    if clk_tck == 0 {
+        return None;
+    }
+    let close_paren = pid_stat_content.rfind(')')?;
+    let rest = pid_stat_content.get(close_paren + 2..)?;
+    // After `(comm)`, `rest.split_whitespace()` starts at field 3 (`state`), so field 22
+    // (`starttime`) is at 0-based index `22 - 3 = 19`.
+    let starttime_ticks: u64 = rest.split_whitespace().nth(19)?.parse().ok()?;
+    let btime_secs: i64 = system_stat_content.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        if parts.next()? == "btime" {
+            parts.next()?.parse::<i64>().ok().filter(|&secs| secs > 0)
+        } else {
+            None
+        }
+    })?;
+
+    let offset_ms = (u128::from(starttime_ticks) * 1000) / u128::from(clk_tck);
+    let total_ms = i128::from(btime_secs)
+        .checked_mul(1000)?
+        .checked_add(i128::try_from(offset_ms).ok()?)?;
+    let total_ms_i64 = i64::try_from(total_ms).ok()?;
+    DateTime::<Utc>::from_timestamp_millis(total_ms_i64).map(|dt| dt.to_rfc3339())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clk_tck() -> Option<u64> {
+    // `_SC_CLK_TCK` is ABI-fixed to `2` across all Linux architectures in both glibc and musl.
+    const SC_CLK_TCK: std::ffi::c_int = 2;
+    static CLK_TCK: OnceLock<Option<u64>> = OnceLock::new();
+    unsafe extern "C" {
+        fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
+    }
+    *CLK_TCK.get_or_init(|| {
+        // SAFETY: `sysconf(_SC_CLK_TCK)` is a thread-safe POSIX libc query taking a plain integer
+        // constant with no pointers or side effects beyond `errno` on failure (`-1`).
+        let raw = unsafe { sysconf(SC_CLK_TCK) };
+        u64::try_from(raw).ok().filter(|&v| v > 0)
+    })
+}
+
 /// Return a cached [`ProcessIdentity`] for the current running process.
 pub fn current_process_identity() -> ProcessIdentity {
     static CURRENT: OnceLock<ProcessIdentity> = OnceLock::new();
@@ -247,6 +301,29 @@ pub fn parse_ps_state_lstart(stdout: &str) -> Option<(bool, Option<String>)> {
 }
 
 #[cfg(not(windows))]
+fn query_ps_process_identity(pid: u32) -> Option<ProcessIdentity> {
+    let output = Command::new("ps")
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC")
+        .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (is_zombie, start) = parse_ps_state_lstart(&stdout)?;
+    if is_zombie {
+        return None;
+    }
+    Some(ProcessIdentity {
+        pid,
+        start,
+        command: None,
+    })
+}
+
+#[cfg(not(windows))]
 fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
     use std::fs;
     use std::path::Path;
@@ -261,40 +338,34 @@ fn query_process_identity_uncached(pid: u32) -> Option<ProcessIdentity> {
         if proc_stat_is_zombie(&stat_text) {
             return None;
         }
-        let start = fs::metadata(proc_path)
-            .and_then(|meta| meta.modified().or_else(|_| meta.created()))
-            .ok()
-            .map(|ts| {
-                let dt: DateTime<Utc> = ts.into();
-                dt.to_rfc3339()
+        #[cfg(target_os = "linux")]
+        let proc_start = linux_clk_tck().and_then(|clk_tck| {
+            let system_stat = fs::read_to_string("/proc/stat").ok()?;
+            parse_proc_stat_start_rfc3339(&stat_text, &system_stat, clk_tck)
+        });
+        #[cfg(not(target_os = "linux"))]
+        let proc_start: Option<String> = None;
+
+        if let Some(start) = proc_start {
+            return Some(ProcessIdentity {
+                pid,
+                start: Some(start),
+                command: None,
             });
+        }
+        if let Some(ps_identity) = query_ps_process_identity(pid) {
+            return Some(ps_identity);
+        }
         return Some(ProcessIdentity {
             pid,
-            start,
+            start: None,
             command: None,
         });
     }
 
     // Unix platforms without /proc (e.g. macOS): query state and UTC start time via `ps`.
-    if let Ok(output) = Command::new("ps")
-        .env("LC_ALL", "C")
-        .env("TZ", "UTC")
-        .args(["-p", &pid.to_string(), "-o", "state=,lstart="])
-        .output()
-    {
-        if !output.status.success() {
-            return None;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let (is_zombie, start) = parse_ps_state_lstart(&stdout)?;
-        if is_zombie {
-            return None;
-        }
-        return Some(ProcessIdentity {
-            pid,
-            start,
-            command: None,
-        });
+    if let Some(ps_identity) = query_ps_process_identity(pid) {
+        return Some(ps_identity);
     }
 
     // Final fallback when `ps` is unavailable: probe via `kill -0`.
@@ -392,6 +463,27 @@ mod tests {
     fn proc_stat_detects_zombies() {
         assert!(proc_stat_is_zombie("1234 (chrome (1)) Z 1 2 3"));
         assert!(!proc_stat_is_zombie("1234 (chrome) S 1 2 3"));
+    }
+
+    #[test]
+    fn proc_stat_starttime_and_btime_produce_dcache_invariant_utc_timestamp() {
+        // Field 2 `(comm)` intentionally includes spaces and nested `)` to test `rfind(')')`.
+        // Fields 3..=21 (19 fields): S 1 1234 1234 0 -1 4194304 100 0 1 0 12 3 0 0 20 0 4 0
+        // Field 22 (`starttime`): 36_050 ticks @ 100 Hz = 360.500s after `btime 1700000000`
+        let pid_stat = "1234 (doudou (broker) worker) S 1 1234 1234 0 -1 4194304 100 0 1 0 12 3 0 0 20 0 4 0 36050 12345678 1024";
+        let sys_stat = "cpu  100 0 50 1000\nctxt 99999\nbtime 1700000000\nprocesses 2048\n";
+        let ts = parse_proc_stat_start_rfc3339(pid_stat, sys_stat, 100)
+            .expect("valid Linux /proc/<pid>/stat + /proc/stat timestamp");
+        let parsed = DateTime::parse_from_rfc3339(&ts).expect("rfc3339");
+        assert_eq!(parsed.timestamp_millis(), 1_700_000_360_500);
+
+        let id1 = ProcessIdentity::new(1234, Some(ts.clone()), None);
+        let id2 = ProcessIdentity::new(1234, Some(ts), None);
+        assert!(same_process(Some(&id1), Some(&id2)));
+
+        assert!(parse_proc_stat_start_rfc3339(pid_stat, sys_stat, 0).is_none());
+        assert!(parse_proc_stat_start_rfc3339("1234 (short) S 1 2", sys_stat, 100).is_none());
+        assert!(parse_proc_stat_start_rfc3339(pid_stat, "cpu 1 2 3\n", 100).is_none());
     }
 
     #[test]

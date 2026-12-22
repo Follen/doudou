@@ -241,12 +241,42 @@ async fn legacy_at_mention_fails_before_broker_start() {
             "--at",
             "member-a",
         ])
-        .expect("parse send with --at");
+        .expect("parse send with protocol-direct --at");
+        let _ = cli;
+    }
 
-        let err = dispatch(&cli)
-            .await
-            .expect_err("--at must fail closed with MENTION_UNSUPPORTED");
-        assert_eq!(err.code, "MENTION_UNSUPPORTED");
+    let send_schema = run_doudou(&["cli", "schema", "chat", "send"]);
+    assert!(send_schema.status.success());
+    let send_doc: Value = serde_json::from_slice(&send_schema.stdout).unwrap();
+    let send_flags: Vec<&str> = send_doc["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["long"].as_str())
+        .collect();
+    for flag in ["at", "video", "cover", "image", "reply"] {
+        assert!(
+            send_flags.contains(&flag),
+            "`chat send` schema missing --{flag}: {send_flags:?}"
+        );
+    }
+
+    for sub in [
+        "recall",
+        "delete-message",
+        "delete-conversation",
+        "mark-read",
+        "setting",
+        "group-create",
+        "group-add",
+        "group-leave",
+        "audio-text",
+        "read-index",
+        "core-info",
+        "watch",
+    ] {
+        let out = run_doudou(&["cli", "schema", "chat", sub]);
+        assert!(out.status.success(), "`cli schema chat {sub}` failed");
     }
 }
 
@@ -257,11 +287,25 @@ async fn confirm_without_plan_id_fails_with_plan_id_required() {
     let data_root = dir.path().join("project");
     create_profile(&home, &data_root, "work", None).expect("create profile");
 
-    let cases: [&[&str]; 6] = [
+    let cases: [&[&str]; 14] = [
         &["protocol", "send", "--profile", "work", "--confirm"],
         &["protocol", "reply", "--profile", "work", "--confirm"],
         &["protocol", "send-batch", "--profile", "work", "--confirm"],
         &["chat", "like", "--profile", "work", "--confirm"],
+        &["chat", "recall", "--profile", "work", "--confirm"],
+        &["chat", "delete-message", "--profile", "work", "--confirm"],
+        &[
+            "chat",
+            "delete-conversation",
+            "--profile",
+            "work",
+            "--confirm",
+        ],
+        &["chat", "mark-read", "--profile", "work", "--confirm"],
+        &["chat", "setting", "--profile", "work", "--confirm"],
+        &["chat", "group-create", "--profile", "work", "--confirm"],
+        &["chat", "group-add", "--profile", "work", "--confirm"],
+        &["chat", "group-leave", "--profile", "work", "--confirm"],
         &["video", "comment", "--profile", "work", "--confirm"],
         &["video", "like", "--profile", "work", "--confirm"],
     ];
@@ -1154,6 +1198,20 @@ fn new_video_and_comment_capabilities_are_discoverable_and_preview_safely() {
         "`video comment` schema missing --image: {cmt_flags:?}"
     );
 
+    let reply_schema = run_doudou(&["cli", "schema", "protocol", "reply"]);
+    assert!(reply_schema.status.success());
+    let reply_doc: Value = serde_json::from_slice(&reply_schema.stdout).unwrap();
+    let reply_flags: Vec<&str> = reply_doc["command"]["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["long"].as_str())
+        .collect();
+    assert!(
+        reply_flags.contains(&"image"),
+        "`protocol reply` schema missing --image: {reply_flags:?}"
+    );
+
     // 3. Offline preview locks `--anchor-json` and `video delete` plan
     let dir = TempDir::new().unwrap();
     let home = dir.path().join("home");
@@ -1200,4 +1258,89 @@ fn new_video_and_comment_capabilities_are_discoverable_and_preview_safely() {
     let del_event = parse_ndjson(&del_out.stdout).pop().unwrap();
     assert_eq!(del_event["result"]["status"], "confirmation_required");
     assert_eq!(del_event["result"]["plan"]["operation"], "video.delete");
+
+    // 4. Offline `video publish` and `video delete` against a nonexistent profile reject with
+    //    `PROFILE_NOT_FOUND` without creating orphan plan directories on disk.
+    for bad_args in [
+        vec![
+            "video",
+            "publish",
+            "--profile",
+            "ghost_profile",
+            "--file",
+            clip.to_str().unwrap(),
+        ],
+        vec![
+            "video",
+            "delete",
+            "--profile",
+            "ghost_profile",
+            "--aweme-id",
+            "7721101384430439689",
+        ],
+    ] {
+        let bad_out = Command::new(doudou_bin())
+            .args(home_data_args(&home, &data))
+            .args(&bad_args)
+            .output()
+            .unwrap();
+        assert!(!bad_out.status.success());
+        let bad_ev = parse_ndjson(&bad_out.stdout).pop().unwrap();
+        assert_eq!(bad_ev["code"], "PROFILE_NOT_FOUND", "{bad_ev}");
+        assert!(
+            !data.join("message/profiles/ghost_profile").exists(),
+            "orphan plan dir must not be created for nonexistent profile"
+        );
+    }
+}
+
+#[test]
+fn creator_mix_management_cli_search_schema_and_stdio_contracts() {
+    let search = run_doudou(&["cli", "search", "合集编辑", "--json"]);
+    assert!(search.status.success());
+    let doc: Value = serde_json::from_slice(&search.stdout).unwrap();
+    let paths: Vec<&str> = doc["matches"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["path"].as_str())
+        .collect();
+    for expected in [
+        "video mix-create",
+        "video mix-update",
+        "video mix-items-edit",
+    ] {
+        assert!(
+            paths.contains(&expected),
+            "expected `{expected}` in `cli search 合集编辑`, got {paths:?}"
+        );
+    }
+
+    for (sub, two_phase) in [
+        ("mix-detail", false),
+        ("mix-items", false),
+        ("mix-create", true),
+        ("mix-update", true),
+        ("mix-items-edit", true),
+        ("mix-reorder", true),
+        ("mix-delete", true),
+    ] {
+        let schema_out = run_doudou(&["cli", "schema", "video", sub]);
+        assert!(schema_out.status.success(), "schema failed for video {sub}");
+        let schema_doc: Value = serde_json::from_slice(&schema_out.stdout).unwrap();
+        assert_eq!(
+            schema_doc["command"]["two_phase_write"],
+            json!(two_phase),
+            "mismatch for video {sub}"
+        );
+    }
+
+    // Legacy `-version` works even after `--chrome-flags`, and `--chrome-flags "-version"` is not corrupted.
+    let ver_out = run_doudou(&["--chrome-flags", "--no-sandbox", "-version"]);
+    assert!(ver_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver_out.stdout).starts_with("doudou "),
+        "unexpected stdout: {:?}",
+        String::from_utf8_lossy(&ver_out.stdout)
+    );
 }

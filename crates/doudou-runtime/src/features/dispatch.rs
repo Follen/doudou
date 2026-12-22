@@ -9,7 +9,7 @@ use doudou_core::{DoudouError, Result};
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
-use crate::broker::server::BrokerHandler;
+use crate::broker::server::{BrokerDispatchContext, BrokerHandler};
 use crate::features::{auth, auth_transfer, chat, diagnostics, video};
 use crate::reads::chat::refresh_session_index;
 
@@ -28,6 +28,33 @@ impl BrokerHandler for DefaultBrokerHandler {
         data_root: &Path,
         profile_name: &str,
     ) -> Result<Option<Value>> {
+        self.handle_with_context(
+            command,
+            params,
+            BrokerDispatchContext {
+                session,
+                creator_session: None,
+                home,
+                data_root,
+                profile_name,
+            },
+        )
+        .await
+    }
+
+    async fn handle_with_context(
+        &self,
+        command: &str,
+        params: &Value,
+        ctx: BrokerDispatchContext<'_>,
+    ) -> Result<Option<Value>> {
+        let BrokerDispatchContext {
+            session,
+            creator_session,
+            home,
+            data_root,
+            profile_name,
+        } = ctx;
         let result = match command {
             "session.auth.start" => {
                 auth::auth_start(session, home, data_root, profile_name, params).await?
@@ -104,6 +131,68 @@ impl BrokerHandler for DefaultBrokerHandler {
             "chat.like.execute" => {
                 chat::execute_like(session, home, data_root, profile_name, params).await?
             }
+            "chat.message.recall.preview" => {
+                chat::plan_recall(session, home, data_root, profile_name, params).await?
+            }
+            "chat.message.recall.execute" => {
+                chat::execute_recall(session, home, data_root, profile_name, params).await?
+            }
+            "chat.message.delete.preview" => {
+                chat::plan_delete_message(session, home, data_root, profile_name, params).await?
+            }
+            "chat.message.delete.execute" => {
+                chat::execute_delete_message(session, home, data_root, profile_name, params).await?
+            }
+            "chat.conversation.delete.preview" => {
+                chat::plan_delete_conversation(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "chat.conversation.delete.execute" => {
+                chat::execute_delete_conversation(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "chat.conversation.mark_read.preview" => {
+                chat::plan_mark_read(session, home, data_root, profile_name, params).await?
+            }
+            "chat.conversation.mark_read.execute" => {
+                chat::execute_mark_read(session, home, data_root, profile_name, params).await?
+            }
+            "chat.conversation.setting.preview" => {
+                chat::plan_conversation_setting(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "chat.conversation.setting.execute" => {
+                chat::execute_conversation_setting(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "chat.group.create.preview" => {
+                chat::plan_group_create(home, data_root, profile_name, params)?
+            }
+            "chat.group.create.execute" => {
+                chat::execute_group_create(session, home, data_root, profile_name, params).await?
+            }
+            "chat.group.add.preview" => {
+                chat::plan_group_add(session, home, data_root, profile_name, params).await?
+            }
+            "chat.group.add.execute" => {
+                chat::execute_group_add(session, home, data_root, profile_name, params).await?
+            }
+            "chat.group.leave.preview" => {
+                chat::plan_group_leave(session, home, data_root, profile_name, params).await?
+            }
+            "chat.group.leave.execute" => {
+                chat::execute_group_leave(session, home, data_root, profile_name, params).await?
+            }
+            "chat.message.audio_text" => {
+                chat::audio_text(session, home, data_root, profile_name, params).await?
+            }
+            "chat.conversation.read_index" => {
+                chat::read_index(session, home, data_root, profile_name, params).await?
+            }
+            "chat.conversation.core_info" => {
+                chat::core_info(session, home, data_root, profile_name, params).await?
+            }
+            "chat.watch" => chat::watch(session, params).await?,
             "identity.resolve" => {
                 let douyin_id = params
                     .get("douyin_id")
@@ -139,6 +228,45 @@ impl BrokerHandler for DefaultBrokerHandler {
             "video.mixes.list" => {
                 video::list_creator_mixes(session, home, data_root, profile_name, params).await?
             }
+            "video.mix.detail" => {
+                video::get_creator_mix_detail(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "video.mix.items" => {
+                video::list_creator_mix_items(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "video.mix.create.preview" => {
+                video::plan_mix_create(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.create.execute" => {
+                video::execute_mix_create(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.update.preview" => {
+                video::plan_mix_update(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.update.execute" => {
+                video::execute_mix_update(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.items.edit.preview" => {
+                video::plan_mix_edit_items(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.items.edit.execute" => {
+                video::execute_mix_edit_items(session, home, data_root, profile_name, params)
+                    .await?
+            }
+            "video.mix.reorder.preview" => {
+                video::plan_mix_reorder(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.reorder.execute" => {
+                video::execute_mix_reorder(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.delete.preview" => {
+                video::plan_mix_delete(session, home, data_root, profile_name, params).await?
+            }
+            "video.mix.delete.execute" => {
+                video::execute_mix_delete(session, home, data_root, profile_name, params).await?
+            }
             "video.games.search" => {
                 video::search_creator_games(session, home, data_root, profile_name, params).await?
             }
@@ -168,8 +296,9 @@ impl BrokerHandler for DefaultBrokerHandler {
                     .get("operation")
                     .and_then(Value::as_str)
                     .ok_or_else(|| DoudouError::new("INVALID_PARAMS", "Missing operation."))?;
-                video::execute_interaction(
+                video::execute_interaction_with_creator(
                     session,
+                    creator_session,
                     home,
                     data_root,
                     profile_name,

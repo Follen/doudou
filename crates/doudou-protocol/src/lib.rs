@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod creator;
 pub use creator::*;
 pub mod im;
+pub mod im_ops;
 pub mod media;
 pub mod protobuf;
 pub mod responses;
@@ -12,20 +13,53 @@ pub mod write_responses;
 
 pub use contracts::{WEB_PROTOCOL_VERSION, contract_list, contract_value, field_aliases, web_path};
 pub use im::{
-    DEFAULT_LIKE_PROPERTY_KEY, INIT_V2_CMD, ImResponse, SEND_MESSAGE_CMD, SET_PROPERTY_CMD,
-    SendMessageReference, SendTextMessageParams, SetPropertyParams, build_command_request,
-    build_init_v2_request, build_reference_hint, build_send_text_message_request,
+    DEFAULT_LIKE_PROPERTY_KEY, INIT_V2_CMD, ImResponse, MentionSpan, SEND_MESSAGE_CMD,
+    SET_PROPERTY_CMD, SendImageMessageParams, SendImagePayload, SendMessageReference,
+    SendTextMessageParams, SendVideoMessageParams, SendVideoPayload, SetPropertyParams,
+    build_command_request, build_command_request_with_body_field, build_init_v2_request,
+    build_reference_hint, build_send_image_message_request, build_send_text_message_request,
+    build_send_text_message_with_mentions_request, build_send_video_message_request,
     build_set_property_request, extract_messages, find_conversation_tickets, find_conversations,
-    map_entry_field, messages_request, normalize_message, normalize_system_event,
-    parse_map_entries, parse_participants_page, parse_property_list, parse_reference_info,
-    parse_send_request, parse_send_response, parse_set_property_response,
-    parse_stranger_conversations, parse_stranger_messages, participants_request, property_has_user,
-    response_body, stranger_body_field, stranger_conversations_request, stranger_messages_request,
-    stranger_request, stranger_response_body, structured_field,
+    map_entry_field, messages_request, normalize_message, normalize_message_any,
+    normalize_system_event, parse_map_entries, parse_participants_page, parse_property_list,
+    parse_reference_info, parse_referenced_message_info, parse_send_request, parse_send_response,
+    parse_set_property_response, parse_stranger_conversations, parse_stranger_messages,
+    participants_request, property_has_user, response_body, stranger_body_field,
+    stranger_conversations_request, stranger_messages_request, stranger_request,
+    stranger_response_body, structured_field, with_envelope_inbox_type,
+};
+pub use im_ops::{
+    ADD_PARTICIPANTS_CMD, AudioRecognitionParams, BATCH_GET_READ_INDEX_CMD,
+    BATCH_MARK_CONVERSATION_READ_CMD, CREATE_CONVERSATION_V2_CMD, ConversationRef,
+    CreateConversationParams, DELETE_CONVERSATION_CMD, DELETE_MESSAGE_CMD,
+    DELETE_STRANGER_CONVERSATION_CMD, DELETE_STRANGER_MESSAGE_CMD, DISSOLVE_CONVERSATION_CMD,
+    FrontierFrame, GET_CONVERSATION_CORE_INFO_CMD, GET_CONVERSATION_INFO_LIST_V2_CMD,
+    GET_MESSAGE_BY_ID_CMD, GET_READ_INDEX_V3_CMD, GET_TICKET_CMD, IM_FRONTIER_DATA_METHOD_ID,
+    IM_FRONTIER_SERVICE_ID, LEAVE_CONVERSATION_CMD, MARK_ALL_STRANGER_READ_CMD,
+    MARK_CONVERSATION_READ_CMD, MARK_STRANGER_READ_CMD, MarkConversationReadParams,
+    NEW_MSG_NOTIFY_CMD, NEW_P2P_MSG_NOTIFY_CMD, RECALL_MESSAGE_CMD, SET_CONVERSATION_SETTING_CMD,
+    STRANGER_NEW_MSG_NOTIFY_CMD, SetConversationSettingParams, build_add_participants_request,
+    build_audio_recognition_request_json, build_batch_get_read_index_request,
+    build_batch_mark_conversation_read_request, build_create_conversation_request,
+    build_delete_conversation_request, build_delete_message_request,
+    build_delete_stranger_conversation_request, build_delete_stranger_message_request,
+    build_dissolve_conversation_request, build_get_conversation_core_info_request,
+    build_get_conversation_info_list_v2_request, build_get_message_by_id_request,
+    build_get_read_index_v3_request, build_get_ticket_request, build_leave_conversation_request,
+    build_mark_all_stranger_read_request, build_mark_conversation_read_request,
+    build_mark_stranger_read_request, build_recall_message_request,
+    build_set_conversation_setting_request, decompress_lz4_block, decompress_lz4_frame,
+    im_endpoint, is_frontier_heartbeat_bytes, parse_add_participants_response,
+    parse_audio_recognition_response, parse_batch_get_read_index_response,
+    parse_conversation_core_info_response, parse_create_conversation_response,
+    parse_frontier_frame, parse_frontier_push_notify, parse_get_conversation_info_list_v2_response,
+    parse_get_message_by_id_response, parse_get_read_index_v3_response, parse_get_ticket_response,
+    parse_im_ack_response, parse_recall_message_response, parse_set_conversation_setting_response,
 };
 pub use media::{
-    decrypt_image, detect_image, download_message_images, exact_md5, first_image_url,
-    match_image_md5, process_downloaded_image,
+    MAX_MEDIA_DOWNLOAD_BYTES, decrypt_image, detect_image, download_message_images, exact_md5,
+    fetch_bounded_media_bytes, first_image_url, is_allowed_douyin_media_url, match_image_md5,
+    process_downloaded_image,
 };
 pub use protobuf::{
     Field, FieldValue, bytes_field, decode_fields, encode_fields, encode_signed_varint,

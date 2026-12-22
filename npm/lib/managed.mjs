@@ -45,8 +45,40 @@ export function recordManagedSkill(target, doudouHome) {
   });
 }
 
-function npmCommand(platform = process.platform) {
-  return platform === "win32" ? "npm.cmd" : "npm";
+const SAFE_NPM_ARG_RE = /^[A-Za-z0-9@._/-]+$/;
+const STRICT_SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function isValidSemver(value) {
+  return typeof value === "string" && STRICT_SEMVER_RE.test(value.trim());
+}
+
+export function runNpmSync(args, platform = process.platform) {
+  if (!Array.isArray(args) || args.length === 0 || !args.every((arg) => typeof arg === "string" && SAFE_NPM_ARG_RE.test(arg))) {
+    throw new Error("Refusing to invoke npm with unsafe arguments.");
+  }
+  if (platform === "win32") {
+    const candidates = [
+      process.env.npm_execpath,
+      path.join(path.dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+    ].filter((item) => typeof item === "string" && item.endsWith(".js") && fs.existsSync(item));
+    if (candidates.length > 0) {
+      return spawnSync(process.execPath, [candidates[0], ...args], {
+        encoding: "utf8",
+        windowsHide: true,
+        shell: false,
+      });
+    }
+    return spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm.cmd", ...args], {
+      encoding: "utf8",
+      windowsHide: true,
+      shell: false,
+    });
+  }
+  return spawnSync("npm", args, {
+    encoding: "utf8",
+    windowsHide: true,
+    shell: false,
+  });
 }
 
 function isNpxInstall(packageRoot) {
@@ -65,11 +97,7 @@ function normalizePathForCompare(dir, platform = process.platform) {
 
 function isGlobalNpmInstall(packageRoot, platform = process.platform) {
   if (isNpxInstall(packageRoot)) return false;
-  const probe = spawnSync(npmCommand(platform), ["root", "-g"], {
-    encoding: "utf8",
-    windowsHide: true,
-    shell: platform === "win32",
-  });
+  const probe = runNpmSync(["root", "-g"], platform);
   if (probe.status !== 0) return false;
   const globalRoot = (probe.stdout || "").trim();
   if (!globalRoot) return false;
@@ -116,15 +144,14 @@ export function compareSemver(a, b) {
 }
 
 export function runUpdate({ currentVersion, check, packageRoot, platform = process.platform }) {
-  const view = spawnSync(npmCommand(platform), ["view", PACKAGE_NAME, "version"], {
-    encoding: "utf8",
-    windowsHide: true,
-    shell: platform === "win32",
-  });
+  const view = runNpmSync(["view", PACKAGE_NAME, "version"], platform);
   if (view.status !== 0) {
     throw new Error(`Failed querying npm registry: ${view.stderr || view.stdout || "npm view failed"}`);
   }
-  const latest = view.stdout.trim();
+  const latest = (view.stdout || "").trim();
+  if (!isValidSemver(latest)) {
+    throw new Error(`Invalid version returned by npm registry: ${JSON.stringify(latest)}`);
+  }
   const updateAvailable = compareSemver(latest, currentVersion) > 0;
   const npxMode = isNpxInstall(packageRoot);
   const globalMode = !npxMode && isGlobalNpmInstall(packageRoot, platform);
@@ -140,11 +167,7 @@ export function runUpdate({ currentVersion, check, packageRoot, platform = proce
     };
   }
 
-  const install = spawnSync(npmCommand(platform), ["install", "-g", `${PACKAGE_NAME}@${latest}`], {
-    encoding: "utf8",
-    windowsHide: true,
-    shell: platform === "win32",
-  });
+  const install = runNpmSync(["install", "-g", `${PACKAGE_NAME}@${latest}`], platform);
   if (install.status !== 0) {
     throw new Error(`Global update failed: ${install.stderr || install.stdout}`);
   }
@@ -503,11 +526,7 @@ export function runUninstall({
   let npmUninstallError;
   if (isGlobalNpmInstall(packageRoot, platform)) {
     npmAttempted = true;
-    const uninstall = spawnSync(npmCommand(platform), ["uninstall", "-g", PACKAGE_NAME], {
-      encoding: "utf8",
-      windowsHide: true,
-      shell: platform === "win32",
-    });
+    const uninstall = runNpmSync(["uninstall", "-g", PACKAGE_NAME], platform);
     npmRemoved = uninstall.status === 0;
     if (!npmRemoved) {
       npmUninstallError =

@@ -266,6 +266,20 @@ fn is_zero_or_empty(v: Option<&Value>) -> bool {
     }
 }
 
+fn normalize_optional_i64(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => Value::Null,
+        Some(val) => crate::creator::creator_i64(val).map_or_else(|| val.clone(), |n| json!(n)),
+    }
+}
+
+fn normalize_optional_u64(v: Option<&Value>) -> Value {
+    match v {
+        None | Some(Value::Null) => Value::Null,
+        Some(val) => crate::creator::creator_u64(val).map_or_else(|| val.clone(), |n| json!(n)),
+    }
+}
+
 /// Normalize one comment record into `doudou.comment.v1`.
 pub fn normalize_comment(raw: &Value, aweme_id: &str) -> Value {
     let cid = str_or_empty(raw.get("cid"));
@@ -279,11 +293,9 @@ pub fn normalize_comment(raw: &Value, aweme_id: &str) -> Value {
     } else {
         Some(str_or_empty(raw.get("reply_to_reply_id")))
     };
-    let user_digged = match raw.get("user_digged") {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0) != 0,
-        _ => false,
-    };
+    let user_digged = raw
+        .get("user_digged")
+        .is_some_and(crate::creator::creator_bool);
     let images: Vec<Value> = raw
         .get("image_list")
         .and_then(Value::as_array)
@@ -318,10 +330,10 @@ pub fn normalize_comment(raw: &Value, aweme_id: &str) -> Value {
         "aweme_id": aweme_id,
         "cid": cid,
         "text": raw.get("text").and_then(Value::as_str).unwrap_or(""),
-        "create_time": raw.get("create_time").cloned().unwrap_or(Value::Null),
-        "digg_count": raw.get("digg_count").cloned().unwrap_or(Value::Null),
+        "create_time": normalize_optional_i64(raw.get("create_time")),
+        "digg_count": normalize_optional_i64(raw.get("digg_count")),
         "user_digged": user_digged,
-        "reported_reply_count": raw.get("reply_comment_total").cloned().unwrap_or(Value::Null),
+        "reported_reply_count": normalize_optional_u64(raw.get("reply_comment_total")),
         "reply_id": root_id,
         "reply_to_reply_id": direct_parent,
         "parent_resolved": direct_parent.is_none(),

@@ -1,13 +1,16 @@
 //! High-level Douyin browser session managing headed/headless Chrome lifecycle,
 //! authentication detection, interactive takeover, in-page fetch, and network capture.
 
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use doudou_core::{DoudouError, ProfilePaths, Result, atomic_write_json, read_json, utc_now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info};
 
 use crate::cdp::{
@@ -190,18 +193,64 @@ pub struct NavigationResult {
     pub title: String,
 }
 
+/// Logical task domain owning a dedicated browser tab inside a profile session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabDomain {
+    /// Dedicated `https://www.douyin.com/chat` tab for IM Protobuf & Frontier WebSocket push.
+    Chat,
+    /// Dedicated `https://creator.douyin.com/...` tab for Creator Studio APIs and publishing.
+    Creator,
+    /// Dedicated `https://www.douyin.com/...` work tab for video/comment/user/search tasks.
+    Web,
+}
+
+impl TabDomain {
+    /// Canonical domain order (`Chat -> Creator -> Web`) used for lock acquisition and status.
+    pub const ALL: [Self; 3] = [Self::Chat, Self::Creator, Self::Web];
+
+    /// Return the wire/telemetry domain label (`"chat"`, `"creator"`, or `"web"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Creator => "creator",
+            Self::Web => "web",
+        }
+    }
+}
+
+/// Snapshot of one domain tab's runtime telemetry inside [`SessionStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabStatus {
+    /// Logical task domain (`chat`, `creator`, or `web`).
+    pub domain: TabDomain,
+    /// Whether this domain tab is currently attached and alive.
+    pub open: bool,
+    /// Current URL of this tab, if responsive within the status probe timeout.
+    pub page_url: Option<String>,
+    /// CDP target identifier when backed by live Chrome.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    /// Requests aborted by media blocking on this tab.
+    pub blocked_media_requests: usize,
+    /// Captured HTTP exchanges buffered on this tab.
+    pub captured_exchange_count: usize,
+    /// Active WebSocket URLs currently open on this tab (e.g. Frontier IM WS on `chat`).
+    pub active_ws_urls: Vec<String>,
+}
+
 /// Snapshot of runtime telemetry for [`ChromeSession`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatus {
-    /// Whether a browser/page handle is currently active.
+    /// Whether at least one browser/page tab handle is currently active.
     pub running: bool,
     /// Active session mode.
     pub mode: SessionMode,
     /// Timestamp when the session started.
     pub started_at: Option<String>,
-    /// Current page URL if available.
+    /// Primary active page URL if available.
     pub page_url: Option<String>,
-    /// Count of requests aborted by media blocking.
+    /// Total requests aborted by media blocking across open tabs.
     pub blocked_media_requests: usize,
     /// Count of browser context generations launched.
     pub context_generation: u64,
@@ -209,8 +258,11 @@ pub struct SessionStatus {
     pub mode_transition_count: u64,
     /// Current interactive takeover state.
     pub takeover: TakeoverState,
-    /// Count of buffered network exchanges.
+    /// Total buffered network exchanges across open tabs.
     pub captured_exchange_count: usize,
+    /// Per-domain tab telemetry (`chat`, `creator`, `web`).
+    #[serde(default)]
+    pub tabs: BTreeMap<TabDomain, TabStatus>,
 }
 
 /// Configuration for creating a [`ChromeSession`].
@@ -301,166 +353,456 @@ pub enum AuthPolicy {
     },
 }
 
-/// High-level browser session orchestrating Chrome lifecycle, stealth CDP page operations,
-/// Douyin authentication/takeover, in-page fetch, and network capture.
-pub struct ChromeSession {
-    config: SessionConfig,
-    mode: SessionMode,
-    fake_backend: bool,
-    browser: Option<CdpBrowser>,
-    page: Option<Arc<dyn CdpPageOps>>,
+/// Factory used by multi-tab fake sessions to allocate (or recreate) a [`CdpPageOps`] per [`TabDomain`].
+pub type DomainPageFactory = Arc<dyn Fn(TabDomain) -> Arc<dyn CdpPageOps> + Send + Sync>;
+
+#[derive(Clone)]
+struct DomainTabEntry {
+    page: Arc<dyn CdpPageOps>,
+    target_id: Option<String>,
     capture_buffer: NetworkCaptureBuffer,
+    context_generation: u64,
+}
+
+struct SharedSessionMeta {
+    mode: SessionMode,
     started_at: Option<String>,
     context_generation: u64,
-    navigation_generation: u64,
-    pointer_primed_generation: Option<u64>,
-    web_write_ready_generation: Option<u64>,
     verified_session_generation: Option<u64>,
     mode_transition_count: u64,
     last_transition: Option<ModeTransition>,
     takeover: TakeoverState,
+    tabs: BTreeMap<TabDomain, DomainTabEntry>,
+}
+
+struct SharedSessionCore {
+    config: SessionConfig,
+    fake_backend: bool,
+    single_fake_page: bool,
+    fake_page_factory: Option<DomainPageFactory>,
+    ws_sequence_counter: Arc<AtomicU64>,
+    browser: AsyncMutex<Option<CdpBrowser>>,
+    meta: Mutex<SharedSessionMeta>,
+}
+
+/// High-level browser session orchestrating Chrome lifecycle, per-domain tab isolation
+/// (`Chat` / `Creator` / `Web`), stealth CDP page operations, Douyin authentication/takeover,
+/// in-page fetch, and network capture.
+pub struct ChromeSession {
+    core: Arc<SharedSessionCore>,
+    domain: TabDomain,
+    observed_context_generation: u64,
+    navigation_generation: u64,
+    pointer_primed_generation: Option<u64>,
+    web_write_ready_generation: Option<u64>,
 }
 
 impl std::fmt::Debug for ChromeSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        let has_page = meta
+            .tabs
+            .get(&self.domain)
+            .is_some_and(|t| !t.page.is_closed() || self.core.single_fake_page);
         f.debug_struct("ChromeSession")
-            .field("profile_id", &self.config.paths.profile_id)
-            .field("mode", &self.mode)
-            .field("fake_backend", &self.fake_backend)
-            .field("has_page", &self.page.is_some())
-            .field("context_generation", &self.context_generation)
-            .field("takeover", &self.takeover)
+            .field("profile_id", &self.core.config.paths.profile_id)
+            .field("domain", &self.domain)
+            .field("mode", &meta.mode)
+            .field("fake_backend", &self.core.fake_backend)
+            .field("has_page", &has_page)
+            .field("context_generation", &meta.context_generation)
+            .field("open_tabs", &meta.tabs.keys().collect::<Vec<_>>())
+            .field("takeover", &meta.takeover)
             .finish_non_exhaustive()
     }
 }
 
 impl ChromeSession {
-    /// Create a new unstarted [`ChromeSession`].
+    /// Create a new unstarted [`ChromeSession`] bound by default to [`TabDomain::Chat`].
+    ///
+    /// Use [`Self::for_domain`] to derive lightweight sibling handles sharing the same
+    /// underlying [`CdpBrowser`] across independent [`TabDomain::Chat`], [`TabDomain::Creator`],
+    /// and [`TabDomain::Web`] tabs.
     pub fn new(config: SessionConfig) -> Self {
         let mode = config.initial_mode;
         let fake_backend = mode == SessionMode::Fake;
-        Self {
+        let core = Arc::new(SharedSessionCore {
             config,
-            mode,
             fake_backend,
-            browser: None,
-            page: None,
-            capture_buffer: NetworkCaptureBuffer::new(),
-            started_at: None,
-            context_generation: 0,
+            single_fake_page: false,
+            fake_page_factory: None,
+            ws_sequence_counter: Arc::new(AtomicU64::new(0)),
+            browser: AsyncMutex::new(None),
+            meta: Mutex::new(SharedSessionMeta {
+                mode,
+                started_at: None,
+                context_generation: 0,
+                verified_session_generation: None,
+                mode_transition_count: 0,
+                last_transition: None,
+                takeover: TakeoverState::default(),
+                tabs: BTreeMap::new(),
+            }),
+        });
+        Self {
+            core,
+            domain: TabDomain::Chat,
+            observed_context_generation: 0,
             navigation_generation: 0,
             pointer_primed_generation: None,
             web_write_ready_generation: None,
-            verified_session_generation: None,
-            mode_transition_count: 0,
-            last_transition: None,
-            takeover: TakeoverState::default(),
         }
     }
 
-    /// Create a [`ChromeSession`] pre-wired with an injected [`CdpPageOps`] backend (e.g. `FakeCdpPage`).
+    /// Create a [`ChromeSession`] pre-wired with a single injected [`CdpPageOps`] backend
+    /// (shared across domains for backward-compatible single-page fake tests).
     pub fn with_page(paths: ProfilePaths, page: Arc<dyn CdpPageOps>, mode: SessionMode) -> Self {
         let config = SessionConfig::new(paths).with_mode(mode);
         let capture_buffer = page.capture_buffer();
-        Self {
+        let factory_page = Arc::clone(&page);
+        let factory: DomainPageFactory = Arc::new(move |_| Arc::clone(&factory_page));
+        let ws_sequence_counter = Arc::new(AtomicU64::new(0));
+        capture_buffer.bind_ws_sequence_counter(Arc::clone(&ws_sequence_counter));
+        let mut tabs = BTreeMap::new();
+        tabs.insert(
+            TabDomain::Chat,
+            DomainTabEntry {
+                page,
+                target_id: None,
+                capture_buffer,
+                context_generation: 1,
+            },
+        );
+        let core = Arc::new(SharedSessionCore {
             config,
-            mode,
             fake_backend: true,
-            browser: None,
-            page: Some(page),
-            capture_buffer,
-            started_at: Some(utc_now()),
-            context_generation: 1,
+            single_fake_page: true,
+            fake_page_factory: Some(factory),
+            ws_sequence_counter,
+            browser: AsyncMutex::new(None),
+            meta: Mutex::new(SharedSessionMeta {
+                mode,
+                started_at: Some(utc_now()),
+                context_generation: 1,
+                verified_session_generation: None,
+                mode_transition_count: 0,
+                last_transition: None,
+                takeover: TakeoverState::default(),
+                tabs,
+            }),
+        });
+        Self {
+            core,
+            domain: TabDomain::Chat,
+            observed_context_generation: 1,
             navigation_generation: 0,
             pointer_primed_generation: None,
             web_write_ready_generation: None,
-            verified_session_generation: None,
-            mode_transition_count: 0,
-            last_transition: None,
-            takeover: TakeoverState::default(),
+        }
+    }
+
+    /// Create a multi-tab fake [`ChromeSession`] where each [`TabDomain`] lazily obtains (and
+    /// recreates if closed) its own independent [`CdpPageOps`] from `factory`.
+    pub fn with_domain_page_factory(
+        paths: ProfilePaths,
+        factory: DomainPageFactory,
+        mode: SessionMode,
+    ) -> Self {
+        let config = SessionConfig::new(paths).with_mode(mode);
+        let core = Arc::new(SharedSessionCore {
+            config,
+            fake_backend: true,
+            single_fake_page: false,
+            fake_page_factory: Some(factory),
+            ws_sequence_counter: Arc::new(AtomicU64::new(0)),
+            browser: AsyncMutex::new(None),
+            meta: Mutex::new(SharedSessionMeta {
+                mode,
+                started_at: Some(utc_now()),
+                context_generation: 1,
+                verified_session_generation: None,
+                mode_transition_count: 0,
+                last_transition: None,
+                takeover: TakeoverState::default(),
+                tabs: BTreeMap::new(),
+            }),
+        });
+        Self {
+            core,
+            domain: TabDomain::Chat,
+            observed_context_generation: 1,
+            navigation_generation: 0,
+            pointer_primed_generation: None,
+            web_write_ready_generation: None,
+        }
+    }
+
+    /// Derive a lightweight sibling [`ChromeSession`] handle sharing the same underlying browser
+    /// process and authentication metadata, but bound to its own dedicated `domain` tab.
+    #[must_use]
+    pub fn for_domain(&self, domain: TabDomain) -> Self {
+        let current_gen = self
+            .core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .context_generation;
+        Self {
+            core: Arc::clone(&self.core),
+            domain,
+            observed_context_generation: current_gen,
+            navigation_generation: 0,
+            pointer_primed_generation: None,
+            web_write_ready_generation: None,
+        }
+    }
+
+    /// Return the task domain this handle operates on.
+    pub const fn domain(&self) -> TabDomain {
+        self.domain
+    }
+
+    /// Return `true` when `domain` currently has a live open tab attached.
+    pub fn has_open_tab(&self, domain: TabDomain) -> bool {
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        meta.tabs.get(&domain).is_some_and(|entry| {
+            entry.context_generation == meta.context_generation
+                && (self.core.single_fake_page || !entry.page.is_closed())
+        })
+    }
+
+    fn sync_context_generation(&mut self, current_gen: u64) {
+        if self.observed_context_generation != current_gen {
+            self.observed_context_generation = current_gen;
+            self.navigation_generation = self.navigation_generation.wrapping_add(1);
+            self.pointer_primed_generation = None;
+            self.web_write_ready_generation = None;
         }
     }
 
     /// Return the resolved profile paths.
     pub fn paths(&self) -> &ProfilePaths {
-        &self.config.paths
+        &self.core.config.paths
     }
 
     /// Return the current session mode.
     pub fn mode(&self) -> SessionMode {
-        self.mode
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .mode
     }
 
     /// Return `true` when this browser context generation has already passed login verification.
     pub fn is_session_verified(&self) -> bool {
-        self.page.is_some() && self.verified_session_generation == Some(self.context_generation)
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        !meta.tabs.is_empty()
+            && meta.context_generation > 0
+            && meta.verified_session_generation == Some(meta.context_generation)
     }
 
-    /// Return the current interactive takeover state.
-    pub fn takeover(&self) -> &TakeoverState {
-        &self.takeover
+    /// Return a snapshot of the current interactive takeover state.
+    pub fn takeover(&self) -> TakeoverState {
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .takeover
+            .clone()
     }
 
     /// Return the last headless/headed mode transition, if any.
-    pub fn last_transition(&self) -> Option<&ModeTransition> {
-        self.last_transition.as_ref()
+    pub fn last_transition(&self) -> Option<ModeTransition> {
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .last_transition
+            .clone()
     }
 
-    /// Return the live page handle, launching Chrome and attaching a stealth page if needed.
+    /// Return the live page handle for [`Self::domain`], launching Chrome and/or lazily opening
+    /// a dedicated domain tab if needed.
     ///
-    /// Automatically detects dead Chrome processes or closed CDP `WebSockets` and relaunches
-    /// cleanly instead of returning a wedged page handle.
+    /// Automatically detects dead Chrome processes, closed CDP `WebSockets`, or individually
+    /// closed/crashed tabs and recreates them cleanly without disturbing healthy sibling tabs.
     pub async fn ensure_page(&mut self) -> Result<Arc<dyn CdpPageOps>> {
-        if !self.fake_backend {
-            let browser_dead = self.browser.as_mut().is_some_and(|browser| {
-                browser.connection().is_closed() || !browser.process_mut().is_running()
-            });
-            if browser_dead {
-                debug!(
-                    profile = %self.config.paths.profile_id,
-                    "detected dead Chrome/CDP handle; resetting browser session"
-                );
-                let _ = self.close_browser_only().await;
+        // Fast lock-free check when live browser & domain tab are already healthy.
+        if self.core.fake_backend {
+            let existing = {
+                let meta = self.core.meta.lock().expect("session meta lock poisoned");
+                meta.tabs.get(&self.domain).and_then(|entry| {
+                    let alive = self.core.single_fake_page || !entry.page.is_closed();
+                    (alive && entry.context_generation == meta.context_generation)
+                        .then(|| (Arc::clone(&entry.page), entry.context_generation))
+                })
+            };
+            if let Some((page, ctx_gen)) = existing {
+                self.sync_context_generation(ctx_gen);
+                return Ok(page);
             }
+            let Some(factory) = &self.core.fake_page_factory else {
+                return Err(DoudouError::new(
+                    "BROKER_BROWSER_UNAVAILABLE",
+                    "Fake session was created without a FakeCdpPage backend.",
+                ));
+            };
+            let page = factory(self.domain);
+            let capture_buffer = page.capture_buffer();
+            if self.domain == TabDomain::Chat {
+                capture_buffer.bind_ws_sequence_counter(Arc::clone(&self.core.ws_sequence_counter));
+            }
+            let ctx_gen = {
+                let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+                if meta.context_generation == 0 {
+                    meta.context_generation = 1;
+                }
+                if meta.started_at.is_none() {
+                    meta.started_at = Some(utc_now());
+                }
+                let g = meta.context_generation;
+                meta.tabs.insert(
+                    self.domain,
+                    DomainTabEntry {
+                        page: Arc::clone(&page),
+                        target_id: None,
+                        capture_buffer,
+                        context_generation: g,
+                    },
+                );
+                g
+            };
+            self.navigation_generation = self.navigation_generation.wrapping_add(1);
+            self.pointer_primed_generation = None;
+            self.web_write_ready_generation = None;
+            self.sync_context_generation(ctx_gen);
+            return Ok(page);
         }
 
-        if let Some(page) = &self.page {
-            return Ok(Arc::clone(page));
+        let core = Arc::clone(&self.core);
+        let mut browser_guard = core.browser.lock().await;
+        let browser_dead = browser_guard.as_mut().is_some_and(|browser| {
+            browser.connection().is_closed() || !browser.process_mut().is_running()
+        });
+        if browser_dead {
+            debug!(
+                profile = %core.config.paths.profile_id,
+                domain = self.domain.as_str(),
+                "detected dead Chrome/CDP handle; resetting browser session"
+            );
+            Self::teardown_locked_browser(&core, &mut browser_guard).await?;
         }
 
-        if self.mode == SessionMode::Fake {
+        let mut dead_tab: Option<DomainTabEntry> = None;
+        let existing_live = {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            if let Some(entry) = meta.tabs.get(&self.domain) {
+                if !entry.page.is_closed() && entry.context_generation == meta.context_generation {
+                    Some((Arc::clone(&entry.page), entry.context_generation))
+                } else {
+                    dead_tab = meta.tabs.remove(&self.domain);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(stale) = dead_tab {
+            debug!(
+                profile = %self.core.config.paths.profile_id,
+                domain = self.domain.as_str(),
+                "detected closed domain tab; recreating tab cleanly"
+            );
+            if let (Some(browser), Some(tid)) = (browser_guard.as_ref(), stale.target_id.as_deref())
+            {
+                browser.release_target(tid);
+            }
+            let _ = stale.page.close().await;
+            self.pointer_primed_generation = None;
+            self.web_write_ready_generation = None;
+        }
+        if let Some((page, ctx_gen)) = existing_live {
+            self.sync_context_generation(ctx_gen);
+            return Ok(page);
+        }
+
+        let mode = self.mode();
+        if mode == SessionMode::Fake {
             return Err(DoudouError::new(
                 "BROKER_BROWSER_UNAVAILABLE",
                 "Fake session was created without a FakeCdpPage backend.",
             ));
         }
 
-        let mut options = ChromeLaunchOptions::new(
-            self.config.paths.browser_data.clone(),
-            self.mode.to_launch_mode(),
-        )
-        .with_startup_timeout(self.config.startup_timeout)
-        .with_extra_args(self.config.chrome_flags.iter().cloned());
-        if let Some(bin) = &self.config.chrome_binary {
-            options = options.with_binary(bin.clone());
+        if browser_guard.is_none() {
+            let mut options = ChromeLaunchOptions::new(
+                self.core.config.paths.browser_data.clone(),
+                mode.to_launch_mode(),
+            )
+            .with_startup_timeout(self.core.config.startup_timeout)
+            .with_extra_args(self.core.config.chrome_flags.iter().cloned());
+            if let Some(bin) = &self.core.config.chrome_binary {
+                options = options.with_binary(bin.clone());
+            }
+            let browser = CdpBrowser::launch(options).await?;
+            *browser_guard = Some(browser);
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.context_generation += 1;
+            if meta.started_at.is_none() {
+                meta.started_at = Some(utc_now());
+            }
+            meta.verified_session_generation = None;
+            meta.tabs.clear();
         }
 
-        let browser = CdpBrowser::launch(options).await?;
-        let page = browser.open_page().await?;
-        if let Some(media_mode) = self.config.media_block {
+        let browser = browser_guard.as_ref().expect("browser initialized above");
+        let page = browser.open_new_tab().await?;
+        let target_id = page.target_id().to_owned();
+        if let Some(media_mode) = self.core.config.media_block {
             page.enable_media_abort(media_mode).await?;
         }
-        let buffer = page
-            .enable_network_capture(self.config.capture_url_patterns.clone())
-            .await?;
-
+        let mut patterns = self.core.config.capture_url_patterns.clone();
+        if self.domain == TabDomain::Chat
+            && !patterns.is_empty()
+            && !patterns.iter().any(|p| p.contains("frontier-im"))
+        {
+            patterns.push("frontier-im.douyin.com".to_owned());
+        }
+        let buffer = page.enable_network_capture(patterns).await?;
+        if self.domain == TabDomain::Chat {
+            buffer.bind_ws_sequence_counter(Arc::clone(&core.ws_sequence_counter));
+        }
         let page_arc: Arc<dyn CdpPageOps> = Arc::new(page);
-        self.browser = Some(browser);
-        self.page = Some(Arc::clone(&page_arc));
-        self.capture_buffer = buffer;
-        self.started_at = Some(utc_now());
-        self.context_generation += 1;
+
+        let ctx_gen = {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            let g = meta.context_generation;
+            meta.tabs.insert(
+                self.domain,
+                DomainTabEntry {
+                    page: Arc::clone(&page_arc),
+                    target_id: Some(target_id),
+                    capture_buffer: buffer,
+                    context_generation: g,
+                },
+            );
+            g
+        };
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.pointer_primed_generation = None;
+        self.web_write_ready_generation = None;
+        self.sync_context_generation(ctx_gen);
         Ok(page_arc)
+    }
+
+    fn current_domain_page(&self) -> Option<Arc<dyn CdpPageOps>> {
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        meta.tabs
+            .get(&self.domain)
+            .or_else(|| meta.tabs.get(&TabDomain::Chat))
+            .or_else(|| meta.tabs.values().next())
+            .map(|e| Arc::clone(&e.page))
     }
 
     /// Switch between headless and headed Chrome modes while reusing the same `user_data_dir`.
@@ -469,9 +811,9 @@ impl ChromeSession {
         target: SessionMode,
         preserve_url: PreserveUrl,
     ) -> Result<ModeTransition> {
-        let previous_mode = self.mode;
+        let previous_mode = self.mode();
         let previous_url = if preserve_url == PreserveUrl::KeepDouyinUrl {
-            match &self.page {
+            match self.current_domain_page() {
                 Some(page) => page.current_url().await.ok(),
                 None => None,
             }
@@ -479,21 +821,21 @@ impl ChromeSession {
             None
         };
 
-        if self.fake_backend {
-            // In fake mode keep the injected FakeCdpPage so tests can verify takeover transitions.
-            self.mode = target;
-            self.mode_transition_count += 1;
+        if self.core.fake_backend {
             let transition = ModeTransition {
                 at: utc_now(),
                 from: previous_mode,
                 to: target,
                 page_url: previous_url,
             };
-            self.last_transition = Some(transition.clone());
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.mode = target;
+            meta.mode_transition_count += 1;
+            meta.last_transition = Some(transition.clone());
             return Ok(transition);
         }
 
-        if previous_mode == target && self.page.is_some() {
+        if previous_mode == target && self.has_open_tab(self.domain) {
             return Ok(ModeTransition {
                 at: utc_now(),
                 from: previous_mode,
@@ -502,29 +844,32 @@ impl ChromeSession {
             });
         }
 
-        // Tear down existing Chrome process before relaunching with the same profile directory.
+        // Tear down existing tabs and Chrome process before relaunching with the same profile dir.
         self.close_browser_only().await?;
-        self.mode = target;
-        let _ = self.ensure_page().await?;
+        {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.mode = target;
+        }
+        let page = self.ensure_page().await?;
 
         if let Some(url) = previous_url.as_deref()
-            && url.starts_with(DOUYIN_WEB_ORIGIN)
+            && resolve_douyin_url(url).is_ok()
         {
             let _ = self.navigate_douyin(url).await?;
         }
 
-        self.mode_transition_count += 1;
-        let current_url = match &self.page {
-            Some(p) => p.current_url().await.ok(),
-            None => None,
-        };
+        let current_url = page.current_url().await.ok();
         let transition = ModeTransition {
             at: utc_now(),
             from: previous_mode,
             to: target,
             page_url: current_url,
         };
-        self.last_transition = Some(transition.clone());
+        {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.mode_transition_count += 1;
+            meta.last_transition = Some(transition.clone());
+        }
         Ok(transition)
     }
 
@@ -559,23 +904,19 @@ impl ChromeSession {
         Ok(true)
     }
 
-    /// Dispatch benign native CDP `mouseMoved` events once per loaded document so Douyin's `bdms`
-    /// anti-bot telemetry has non-empty pointer samples before endpoints such as
-    /// `/aweme/v1/web/comment/list/reply/` are invoked.
+    /// Dispatch benign native CDP `mouseMoved` events along a smooth randomized Bezier trajectory
+    /// once per loaded document so Douyin's `bdms` anti-bot telemetry receives natural pointer
+    /// samples before endpoints such as `/aweme/v1/web/comment/list/reply/` are invoked.
     pub async fn ensure_pointer_telemetry(&mut self) -> Result<()> {
         if self.pointer_primed_generation == Some(self.navigation_generation) {
             return Ok(());
         }
         let page = self.ensure_page().await?;
-        let pause = if self.fake_backend {
-            Duration::from_millis(0)
-        } else {
-            Duration::from_millis(25)
-        };
-        for (x, y) in [(120.0, 120.0), (260.0, 210.0), (340.0, 260.0)] {
+        let trajectory = generate_natural_pointer_trajectory();
+        for (x, y, delay_ms) in trajectory {
             page.mouse_move(x, y).await?;
-            if !pause.is_zero() {
-                tokio::time::sleep(pause).await;
+            if !self.core.fake_backend && delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         }
         self.pointer_primed_generation = Some(self.navigation_generation);
@@ -590,7 +931,7 @@ impl ChromeSession {
         if self.web_write_ready_generation == Some(self.navigation_generation) {
             return self.ensure_pointer_telemetry().await;
         }
-        if !self.fake_backend {
+        if !self.core.fake_backend {
             let page = self.ensure_page().await?;
             let deadline = Instant::now() + Duration::from_secs(4);
             while Instant::now() < deadline {
@@ -673,24 +1014,55 @@ impl ChromeSession {
         let im_initialized = self.captured_im_init().is_some();
         let im_sync_verified = self.has_authenticated_im_sync();
         let chat_loaded = check_chat_loaded(page.as_ref()).await;
-        let direct_session_valid = im_initialized || im_sync_verified || chat_loaded;
+        let on_creator_page = current_url.starts_with("https://creator.douyin.com");
+        let on_non_chat_douyin_page = (current_url.starts_with(DOUYIN_WEB_ORIGIN)
+            && !is_chat_url(&current_url))
+            || on_creator_page;
 
-        if verification_kind == Some(VerificationKind::QrLogin)
-            || (!self.fake_backend && !has_auth_cookie)
+        let already_verified_in_context = {
+            let meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.verified_session_generation == Some(meta.context_generation)
+        };
+
+        // On dedicated `TabDomain::Web` or `TabDomain::Creator`, never navigate to `/chat`
+        // (which would open a second competing Frontier IM WebSocket). When cold-started before
+        // `Chat`, validate the authenticated cookie jar directly on `www.douyin.com` or
+        // `creator.douyin.com`.
+        let non_chat_domain_direct_valid = if self.domain != TabDomain::Chat
+            && verification_kind.is_none()
+            && !already_verified_in_context
+            && has_auth_cookie
         {
-            self.verified_session_generation = None;
-        } else if verification_kind.is_none() && direct_session_valid {
-            self.verified_session_generation = Some(self.context_generation);
-        }
+            if self.core.fake_backend {
+                !self.core.single_fake_page
+                    && (current_url.starts_with(DOUYIN_WEB_ORIGIN) || on_creator_page)
+            } else if on_creator_page {
+                verify_creator_session(page.as_ref()).await
+            } else if current_url.starts_with(DOUYIN_WEB_ORIGIN) {
+                verify_web_passport_session(page.as_ref()).await
+            } else {
+                false
+            }
+        } else {
+            false
+        };
 
-        // On non-/chat Douyin pages (e.g. /video/{id}, /user/{sec_uid}), CHAT_LOADED_DETECT_JS
-        // always returns false. Preserve an already-verified session in the same browser context
-        // as long as no login/verification modal is visible and auth cookies remain intact.
-        let on_non_chat_douyin_page =
-            current_url.starts_with(DOUYIN_WEB_ORIGIN) && !is_chat_url(&current_url);
-        let carried_session_valid = on_non_chat_douyin_page
-            && self.verified_session_generation == Some(self.context_generation)
-            && (self.fake_backend || has_auth_cookie);
+        let direct_session_valid =
+            im_initialized || im_sync_verified || chat_loaded || non_chat_domain_direct_valid;
+
+        let carried_session_valid = {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            if verification_kind == Some(VerificationKind::QrLogin)
+                || (!self.core.fake_backend && !has_auth_cookie)
+            {
+                meta.verified_session_generation = None;
+            } else if verification_kind.is_none() && direct_session_valid {
+                meta.verified_session_generation = Some(meta.context_generation);
+            }
+            on_non_chat_douyin_page
+                && meta.verified_session_generation == Some(meta.context_generation)
+                && (self.core.fake_backend || has_auth_cookie)
+        };
         let account_session_valid = direct_session_valid || carried_session_valid;
 
         let (status, reason_code) = match verification_kind {
@@ -727,18 +1099,35 @@ impl ChromeSession {
 
     /// Ensure the session is authenticated on Douyin.
     ///
-    /// When login or verification is required:
-    /// - Under [`AuthPolicy::FailFast`], returns `LOGIN_REQUIRED` or `VERIFICATION_REQUIRED`.
-    /// - Under [`AuthPolicy::InteractiveTakeover`], switches to headed mode so the user can
-    ///   complete login/captcha, waits until authenticated, and returns to headless mode.
+    /// - On [`TabDomain::Chat`], uses `/chat` SPA hydration and IM capture.
+    /// - On [`TabDomain::Creator`] and [`TabDomain::Web`], validates on `creator.douyin.com` or
+    ///   `www.douyin.com` without ever opening `/chat`, so `TabDomain::Chat`'s long-lived
+    ///   Frontier WebSocket is never duplicated or disrupted.
     pub async fn ensure_authenticated(
         &mut self,
         policy: AuthPolicy,
     ) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
         let mut current = page.current_url().await.unwrap_or_default();
-        if !current.starts_with(DOUYIN_WEB_ORIGIN) {
-            current = self.navigate_douyin("/chat").await?.url;
+        match self.domain {
+            TabDomain::Chat => {
+                if !current.starts_with(DOUYIN_WEB_ORIGIN) {
+                    current = self.navigate_douyin("/chat").await?.url;
+                }
+            }
+            TabDomain::Web => {
+                if !current.starts_with(DOUYIN_WEB_ORIGIN) {
+                    current = self.navigate_douyin("/").await?.url;
+                }
+            }
+            TabDomain::Creator => {
+                if !current.starts_with("https://creator.douyin.com") {
+                    current = self
+                        .navigate_douyin("https://creator.douyin.com/creator-micro/content/upload")
+                        .await?
+                        .url;
+                }
+            }
         }
 
         let mut initial = self.classify_login().await?;
@@ -746,10 +1135,12 @@ impl ChromeSession {
             return Ok(initial);
         }
 
-        // If the page was parked on a non-/chat Douyin page (for example /video/...) without a
-        // verified session in this browser context, navigate back to /chat before settling so
-        // chat DOM hydration and IM capture can verify the session instead of stalling on /video/.
-        if !initial.verification_visible && !is_chat_url(&current) {
+        // Only `TabDomain::Chat` (or legacy single-page fake sessions) redirects non-/chat pages
+        // to `/chat` for IM hydration; `TabDomain::Creator` and `TabDomain::Web` never open `/chat`.
+        if (self.domain == TabDomain::Chat || self.core.single_fake_page)
+            && !initial.verification_visible
+            && !is_chat_url(&current)
+        {
             let _ = self.navigate_douyin("/chat").await?;
             initial = self.classify_login().await?;
             if initial.valid {
@@ -757,10 +1148,9 @@ impl ChromeSession {
             }
         }
 
-        // After navigating to /chat in a freshly launched headless Chrome, Douyin's SPA
-        // needs a short hydration window to fire `get_by_user_init` and render chat DOM
-        // even when valid auth cookies are already persisted in the profile.
-        if !self.fake_backend
+        // After navigating in a freshly launched headless Chrome, Douyin's SPA may need a short
+        // hydration window even when valid auth cookies are already persisted in the profile.
+        if !self.core.fake_backend
             && !initial.verification_visible
             && self.has_douyin_auth_cookie().await
         {
@@ -791,20 +1181,24 @@ impl ChromeSession {
             .with_details(serde_json::to_value(&initial).unwrap_or(Value::Null)));
         };
 
-        let previous_mode = self.mode;
+        let previous_mode = self.mode();
         let reason = initial
             .reason_code
             .clone()
             .unwrap_or_else(|| "LOGIN_REQUIRED".to_owned());
-        self.takeover = TakeoverState {
-            active: true,
-            reason: Some(reason),
-            verification_kind: initial.verification_kind,
-            started_at: Some(utc_now()),
-        };
+        {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.takeover = TakeoverState {
+                active: true,
+                reason: Some(reason),
+                verification_kind: initial.verification_kind,
+                started_at: Some(utc_now()),
+            };
+        }
 
         info!(
-            profile = %self.config.paths.profile_id,
+            profile = %self.core.config.paths.profile_id,
+            domain = self.domain.as_str(),
             verification_kind = ?initial.verification_kind,
             "switching to headed takeover for interactive authentication"
         );
@@ -817,7 +1211,11 @@ impl ChromeSession {
         while Instant::now() < deadline {
             let classification = self.classify_login().await?;
             if classification.valid {
-                self.takeover = TakeoverState::default();
+                self.core
+                    .meta
+                    .lock()
+                    .expect("session meta lock poisoned")
+                    .takeover = TakeoverState::default();
                 let restore_mode = if previous_mode == SessionMode::Fake {
                     SessionMode::Fake
                 } else {
@@ -828,15 +1226,14 @@ impl ChromeSession {
                     .await;
                 return Ok(classification);
             }
-            // Only redirect back to `/chat` AFTER authenticated cookies are set.
-            // Never reload `/chat` while unauthenticated, because scanning a QR code briefly
-            // hides the QR `<img>` ("扫描成功，请在手机上确认") before cookies arrive and a
-            // premature reload would invalidate the active QR session.
-            if !self.fake_backend && !classification.verification_visible {
+            if !self.core.fake_backend
+                && self.domain == TabDomain::Chat
+                && !classification.verification_visible
+            {
                 let has_auth_cookie = self.has_douyin_auth_cookie().await;
                 if has_auth_cookie {
-                    let current_url = match &self.page {
-                        Some(page) => page.current_url().await.unwrap_or_default(),
+                    let current_url = match self.current_domain_page() {
+                        Some(p) => p.current_url().await.unwrap_or_default(),
                         None => String::new(),
                     };
                     let on_chat = current_url.starts_with("https://www.douyin.com/chat");
@@ -851,6 +1248,20 @@ impl ChromeSession {
             last_classification = classification;
             tokio::time::sleep(poll_interval).await;
         }
+
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .takeover = TakeoverState::default();
+        let restore_mode = if previous_mode == SessionMode::Fake {
+            SessionMode::Fake
+        } else {
+            SessionMode::Headless
+        };
+        let _ = self
+            .switch_mode(restore_mode, PreserveUrl::KeepDouyinUrl)
+            .await;
 
         let code = match last_classification.verification_kind {
             None | Some(VerificationKind::QrLogin) => "LOGIN_TIMEOUT",
@@ -977,12 +1388,50 @@ impl ChromeSession {
 
     /// Acquire a `ByteDance` secsdk CSRF token for `endpoint_url` via an in-page `HEAD` request.
     ///
+    /// On `https://creator.douyin.com/`, if a POST-only endpoint returns HTTP 404/405 or omits
+    /// `x-ware-csrf-token` on `HEAD`, falls back once to Creator Studio's configured
+    /// `secsdk.csrf.setProtectedHost` `TOKEN_PATH` (`/web/api/media/anchor/search`).
     /// This is a pre-send read-only handshake (`write_started` stays `false` on failure).
     pub async fn fetch_csrf_token(&mut self, endpoint_url: &str) -> Result<String> {
-        let request = FetchRequest::head(endpoint_url)
-            .with_header("x-secsdk-csrf-request", "1")
-            .with_header("x-secsdk-csrf-version", "1.2.22");
-        let resp = self.page_fetch(&request).await?;
+        const CREATOR_CSRF_FALLBACK_URL: &str =
+            "https://creator.douyin.com/web/api/media/anchor/search";
+        let head_once = |url: &str| {
+            FetchRequest::head(url)
+                .with_header("x-secsdk-csrf-request", "1")
+                .with_header("x-secsdk-csrf-version", "1.2.22")
+        };
+        let extract_ware_token = |resp: &FetchResponse| -> Option<String> {
+            if !(200..300).contains(&resp.status) {
+                return None;
+            }
+            let raw = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("x-ware-csrf-token"))
+                .map_or("", |(_, v)| v.as_str());
+            raw.split(',')
+                .nth(1)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+
+        let mut resp = self.page_fetch(&head_once(endpoint_url)).await?;
+        if let Some(tok) = extract_ware_token(&resp) {
+            return Ok(tok);
+        }
+        if endpoint_url.starts_with("https://creator.douyin.com/")
+            && endpoint_url != CREATOR_CSRF_FALLBACK_URL
+            && matches!(resp.status, 404 | 405)
+        {
+            resp = self
+                .page_fetch(&head_once(CREATOR_CSRF_FALLBACK_URL))
+                .await?;
+            if let Some(tok) = extract_ware_token(&resp) {
+                return Ok(tok);
+            }
+        }
+
         if !(200..300).contains(&resp.status) {
             return Err(DoudouError::new(
                 "CSRF_TOKEN_UNAVAILABLE",
@@ -1007,37 +1456,39 @@ impl ChromeSession {
             .headers
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("x-tt-logid") && !v.trim().is_empty());
-        let token = raw_header
-            .split(',')
-            .nth(1)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match token {
-            Some(tok) => Ok(tok.to_owned()),
-            None => Err(DoudouError::new(
-                "CSRF_TOKEN_UNAVAILABLE",
-                "Failed to obtain x-ware-csrf-token from Douyin HEAD handshake.",
-            )
-            .with_details(json!({
-                "url": endpoint_url,
-                "http_status": resp.status,
-                "csrf_status": csrf_status,
-                "has_logid": has_logid,
-            }))),
-        }
+        Err(DoudouError::new(
+            "CSRF_TOKEN_UNAVAILABLE",
+            "Failed to obtain x-ware-csrf-token from Douyin HEAD handshake.",
+        )
+        .with_details(json!({
+            "url": endpoint_url,
+            "http_status": resp.status,
+            "csrf_status": csrf_status,
+            "has_logid": has_logid,
+        })))
     }
 
-    /// Send an in-page form `POST` carrying `x-secsdk-csrf-token` exactly once without retries.
+    /// Send an in-page form `POST` carrying `x-secsdk-csrf-token` (and Creator Studio's
+    /// `X-CSRF-Token` cookie header when present) exactly once without retries.
     pub async fn post_form_with_csrf(
         &mut self,
         url: &str,
         form_pairs: &[(String, String)],
         csrf_token: &str,
     ) -> Result<FetchResponse> {
-        let request = FetchRequest::post_form(url, form_pairs)
+        let mut request = FetchRequest::post_form(url, form_pairs)
             .with_header("Accept", "application/json, text/plain, */*")
             .with_header("x-secsdk-csrf-token", csrf_token)
             .with_no_redirect();
+        if url.starts_with("https://creator.douyin.com/")
+            && let Some(page) = self.current_domain_page()
+            && let Ok(cookies) = page.cookies(&["https://creator.douyin.com/"]).await
+            && let Some(xsrf) = cookies
+                .iter()
+                .find(|c| c.name == "csrf_token" && !c.value.trim().is_empty())
+        {
+            request = request.with_header("X-CSRF-Token", xsrf.value.trim());
+        }
         self.submit_once(&request).await
     }
 
@@ -1084,25 +1535,42 @@ impl ChromeSession {
         })
     }
 
-    /// Return a snapshot of all captured network exchanges.
+    fn domain_capture_buffer(&self) -> Option<NetworkCaptureBuffer> {
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        meta.tabs
+            .get(&self.domain)
+            .map(|e| e.capture_buffer.clone())
+    }
+
+    fn im_capture_buffer(&self) -> Option<NetworkCaptureBuffer> {
+        let meta = self.core.meta.lock().expect("session meta lock poisoned");
+        meta.tabs
+            .get(&TabDomain::Chat)
+            .or_else(|| meta.tabs.get(&self.domain))
+            .map(|e| e.capture_buffer.clone())
+    }
+
+    /// Return a snapshot of all captured network exchanges on this handle's domain tab.
     pub fn captured_exchanges(&self) -> Vec<CapturedNetworkExchange> {
-        self.capture_buffer.snapshot()
+        self.domain_capture_buffer()
+            .map_or_else(Vec::new, |b| b.snapshot())
     }
 
-    /// Drain and return all captured network exchanges.
+    /// Drain and return all captured network exchanges on this handle's domain tab.
     pub fn take_captured_exchanges(&self) -> Vec<CapturedNetworkExchange> {
-        self.capture_buffer.take_all()
+        self.domain_capture_buffer()
+            .map_or_else(Vec::new, |b| b.take_all())
     }
 
-    /// Access the shared [`NetworkCaptureBuffer`].
+    /// Access the [`NetworkCaptureBuffer`] of this handle's domain tab (or an empty buffer if unstarted).
     pub fn capture_buffer(&self) -> NetworkCaptureBuffer {
-        self.capture_buffer.clone()
+        self.domain_capture_buffer().unwrap_or_default()
     }
 
     /// Clear stale captured IM init responses, reload `/chat`, and wait for a fresh
     /// `get_by_user_init` Protobuf exchange so `--force` refreshes observe newly joined chats.
     pub async fn refresh_im_init(&mut self) -> Result<(Vec<u8>, Vec<u8>)> {
-        if self.fake_backend {
+        if self.core.fake_backend {
             return self.captured_im_init().ok_or_else(|| {
                 DoudouError::new(
                     "IM_INITIALIZATION_MISSING",
@@ -1110,7 +1578,9 @@ impl ChromeSession {
                 )
             });
         }
-        self.capture_buffer.clear();
+        let _ = self.ensure_page().await?;
+        let buf = self.capture_buffer();
+        buf.clear();
         let _ = self.navigate_douyin("/chat").await?;
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
@@ -1127,9 +1597,7 @@ impl ChromeSession {
                     "The Profile requires login or verification during IM refresh.",
                 ));
             }
-            self.capture_buffer
-                .wait_change(Duration::from_millis(300))
-                .await;
+            buf.wait_change(Duration::from_millis(300)).await;
         }
         Err(DoudouError::new(
             "IM_INITIALIZATION_MISSING",
@@ -1139,7 +1607,8 @@ impl ChromeSession {
 
     /// Return the age of the latest captured valid binary IM init exchange, if any.
     pub fn captured_im_init_age(&self) -> Option<Duration> {
-        self.capture_buffer.find_rev_map_with_age(|ex, age| {
+        let buf = self.im_capture_buffer()?;
+        buf.find_rev_map_with_age(|ex, age| {
             let is_init =
                 ex.url.contains(IM_INIT_PATH_MARKER) || ex.url.contains(IM_INIT_V2_PATH_MARKER);
             if !is_init || ex.status != Some(200) {
@@ -1156,7 +1625,8 @@ impl ChromeSession {
 
     /// Return the latest captured binary IM init `(request_body, response_body)` if valid Protobuf.
     pub fn captured_im_init(&self) -> Option<(Vec<u8>, Vec<u8>)> {
-        self.capture_buffer.find_rev_map(|ex| {
+        let buf = self.im_capture_buffer()?;
+        buf.find_rev_map(|ex| {
             let is_init =
                 ex.url.contains(IM_INIT_PATH_MARKER) || ex.url.contains(IM_INIT_V2_PATH_MARKER);
             if !is_init || ex.status != Some(200) {
@@ -1174,32 +1644,31 @@ impl ChromeSession {
     /// Return `true` when any captured `imapi.douyin.com` POST returned HTTP 200 binary Protobuf
     /// (covering warm-IndexedDB `/v3/message/get_user_message` syncs that skip `get_by_user_init`).
     fn has_authenticated_im_sync(&self) -> bool {
-        self.capture_buffer
-            .find_rev_map(|ex| {
-                if !ex.url.starts_with(DOUYIN_IM_ORIGIN)
-                    || !ex.method.eq_ignore_ascii_case("POST")
-                    || ex.status != Some(200)
-                {
-                    return None;
-                }
-                let req = ex.request_body.as_ref()?;
-                let resp = ex.response_body.as_ref()?;
-                if req.is_empty()
-                    || resp.is_empty()
-                    || looks_like_json(req)
-                    || looks_like_json(resp)
-                {
-                    return None;
-                }
-                Some(())
-            })
-            .is_some()
+        let Some(buf) = self.im_capture_buffer() else {
+            return false;
+        };
+        buf.find_rev_map(|ex| {
+            if !ex.url.starts_with(DOUYIN_IM_ORIGIN)
+                || !ex.method.eq_ignore_ascii_case("POST")
+                || ex.status != Some(200)
+            {
+                return None;
+            }
+            let req = ex.request_body.as_ref()?;
+            let resp = ex.response_body.as_ref()?;
+            if req.is_empty() || resp.is_empty() || looks_like_json(req) || looks_like_json(resp) {
+                return None;
+            }
+            Some(())
+        })
+        .is_some()
     }
 
     /// Return the latest captured outer IM Protobuf request envelope from any `imapi.douyin.com`
     /// POST exchange (including warm-IndexedDB `/v3/message/get_user_message` syncs).
     pub fn captured_im_envelope(&self) -> Option<Vec<u8>> {
-        self.capture_buffer.find_rev_map(|ex| {
+        let buf = self.im_capture_buffer()?;
+        buf.find_rev_map(|ex| {
             if !ex.url.starts_with(DOUYIN_IM_ORIGIN) || !ex.method.eq_ignore_ascii_case("POST") {
                 return None;
             }
@@ -1213,7 +1682,10 @@ impl ChromeSession {
 
     /// Return all captured binary IM user-info response bodies.
     pub fn captured_user_info_responses(&self) -> Vec<Vec<u8>> {
-        self.capture_buffer.collect_map(|ex| {
+        let Some(buf) = self.im_capture_buffer() else {
+            return Vec::new();
+        };
+        buf.collect_map(|ex| {
             if ex.url.contains(IM_USER_INFO_PATH_MARKER) && ex.status == Some(200) {
                 ex.response_body.clone()
             } else {
@@ -1222,55 +1694,152 @@ impl ChromeSession {
         })
     }
 
-    /// Collect current session telemetry with a bounded URL probe so hung pages cannot stall status.
+    /// Collect current multi-tab session telemetry with bounded per-tab URL probes so hung pages
+    /// or long-running sibling domain commands never stall status inspection.
     pub async fn status(&self) -> SessionStatus {
-        let (page_url, blocked_media_requests) = match &self.page {
-            Some(page) => {
-                let url = tokio::time::timeout(Duration::from_secs(2), page.current_url())
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                (url, page.blocked_media_requests())
-            }
-            None => (None, 0),
+        let (
+            mode,
+            started_at,
+            context_generation,
+            mode_transition_count,
+            takeover,
+            tab_snapshot,
+            single_fake_page,
+        ) = {
+            let meta = self.core.meta.lock().expect("session meta lock poisoned");
+            (
+                meta.mode,
+                meta.started_at.clone(),
+                meta.context_generation,
+                meta.mode_transition_count,
+                meta.takeover.clone(),
+                meta.tabs.clone(),
+                self.core.single_fake_page,
+            )
         };
+
+        let probes = tab_snapshot.iter().map(|(&domain, entry)| {
+            let entry = entry.clone();
+            async move {
+                let open = single_fake_page || !entry.page.is_closed();
+                let url = if open {
+                    tokio::time::timeout(Duration::from_secs(2), entry.page.current_url())
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                } else {
+                    None
+                };
+                let page_ptr = Arc::as_ptr(&entry.page).cast::<()>() as usize;
+                let status = TabStatus {
+                    domain,
+                    open,
+                    page_url: url,
+                    target_id: entry.target_id.clone(),
+                    blocked_media_requests: entry.page.blocked_media_requests(),
+                    captured_exchange_count: entry.capture_buffer.len(),
+                    active_ws_urls: entry.capture_buffer.active_ws_urls(),
+                };
+                (domain, page_ptr, status)
+            }
+        });
+
+        let probe_results = futures_util::future::join_all(probes).await;
+        let mut tabs = BTreeMap::new();
+        let mut seen_pages = HashSet::new();
+        let mut total_blocked = 0usize;
+        let mut total_captured = 0usize;
+        for (domain, page_ptr, st) in probe_results {
+            if st.open && seen_pages.insert(page_ptr) {
+                total_blocked = total_blocked.saturating_add(st.blocked_media_requests);
+                total_captured = total_captured.saturating_add(st.captured_exchange_count);
+            }
+            tabs.insert(domain, st);
+        }
+
+        let running = tabs.values().any(|t| t.open);
+        let page_url = tabs
+            .get(&self.domain)
+            .and_then(|t| t.page_url.clone())
+            .or_else(|| {
+                [TabDomain::Chat, TabDomain::Web, TabDomain::Creator]
+                    .into_iter()
+                    .find_map(|d| tabs.get(&d).and_then(|t| t.page_url.clone()))
+            });
+
         SessionStatus {
-            running: self.page.is_some(),
-            mode: self.mode,
-            started_at: self.started_at.clone(),
+            running,
+            mode,
+            started_at,
             page_url,
-            blocked_media_requests,
-            context_generation: self.context_generation,
-            mode_transition_count: self.mode_transition_count,
-            takeover: self.takeover.clone(),
-            captured_exchange_count: self.capture_buffer.len(),
+            blocked_media_requests: total_blocked,
+            context_generation,
+            mode_transition_count,
+            takeover,
+            captured_exchange_count: total_captured,
+            tabs,
         }
     }
 
-    /// Close the active page and cleanly shut down the Chrome process.
+    /// Reset any active takeover metadata and ensure headless mode is restored after an
+    /// aborted or timed-out interactive command.
+    pub async fn ensure_headless_restored(&mut self) {
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .takeover = TakeoverState::default();
+        if !self.core.fake_backend && self.mode() == SessionMode::HeadedTakeover {
+            let _ = self
+                .switch_mode(SessionMode::Headless, PreserveUrl::KeepDouyinUrl)
+                .await;
+        }
+    }
+
+    /// Close all open domain tabs and cleanly shut down the Chrome process.
     pub async fn close(&mut self) -> Result<()> {
         self.close_browser_only().await?;
-        self.takeover = TakeoverState::default();
+        self.core
+            .meta
+            .lock()
+            .expect("session meta lock poisoned")
+            .takeover = TakeoverState::default();
         Ok(())
     }
 
-    async fn close_browser_only(&mut self) -> Result<()> {
-        self.verified_session_generation = None;
-        self.pointer_primed_generation = None;
-        self.web_write_ready_generation = None;
-        self.navigation_generation = self.navigation_generation.wrapping_add(1);
-        if let Some(page) = self.page.take() {
-            let _ = page.close().await;
+    async fn teardown_locked_browser(
+        core: &SharedSessionCore,
+        browser_guard: &mut Option<CdpBrowser>,
+    ) -> Result<()> {
+        let drained_tabs: Vec<DomainTabEntry> = {
+            let mut meta = core.meta.lock().expect("session meta lock poisoned");
+            meta.verified_session_generation = None;
+            std::mem::take(&mut meta.tabs).into_values().collect()
+        };
+        let mut closed_ptrs = HashSet::new();
+        for entry in drained_tabs {
+            let ptr = Arc::as_ptr(&entry.page).cast::<()>() as usize;
+            if closed_ptrs.insert(ptr) {
+                let _ = entry.page.close().await;
+            }
         }
-        if let Some(mut browser) = self.browser.take() {
+        if let Some(mut browser) = browser_guard.take() {
             browser.close().await?;
         }
         Ok(())
     }
 
+    async fn close_browser_only(&mut self) -> Result<()> {
+        self.pointer_primed_generation = None;
+        self.web_write_ready_generation = None;
+        self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        let mut browser_guard = self.core.browser.lock().await;
+        Self::teardown_locked_browser(&self.core, &mut browser_guard).await
+    }
+
     /// Return `true` when Douyin auth session cookies (`sessionid` / `sid_tt` / `uid_tt`) exist.
     pub async fn has_douyin_auth_cookie(&self) -> bool {
-        let Some(page) = &self.page else {
+        let Some(page) = self.current_domain_page() else {
             return false;
         };
         let Ok(cookies) = page.cookies(DOUYIN_COOKIE_URLS).await else {
@@ -1293,7 +1862,8 @@ impl ChromeSession {
             .collect())
     }
 
-    /// Replace Douyin cookies with a pre-validated Douyin cookie set and clear stale captures.
+    /// Replace Douyin cookies with a pre-validated Douyin cookie set and clear stale captures
+    /// across all open domain tabs.
     pub async fn import_douyin_cookies(&mut self, cookies: &[crate::cdp::Cookie]) -> Result<usize> {
         for cookie in cookies {
             if cookie.name.trim().is_empty()
@@ -1314,13 +1884,22 @@ impl ChromeSession {
             }
         }
         page.set_cookies(cookies).await?;
-        self.capture_buffer.clear();
-        self.verified_session_generation = None;
+        let buffers: Vec<NetworkCaptureBuffer> = {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.verified_session_generation = None;
+            meta.tabs
+                .values()
+                .map(|entry| entry.capture_buffer.clone())
+                .collect()
+        };
+        for buf in buffers {
+            buf.clear();
+        }
         Ok(cookies.len())
     }
 
     fn record_login_state(&self, login: &LoginClassification) {
-        let Ok(Some(mut metadata)) = read_json(&self.config.paths.metadata, true) else {
+        let Ok(Some(mut metadata)) = read_json(&self.core.config.paths.metadata, true) else {
             return;
         };
         let Some(obj) = metadata.as_object_mut() else {
@@ -1343,7 +1922,7 @@ impl ChromeSession {
             obj.insert("last_login_verified_at".to_owned(), json!(utc_now()));
         }
         obj.insert("updated_at".to_owned(), json!(utc_now()));
-        let _ = atomic_write_json(&self.config.paths.metadata, &metadata, None);
+        let _ = atomic_write_json(&self.core.config.paths.metadata, &metadata, None);
     }
 }
 
@@ -1415,6 +1994,50 @@ fn looks_like_json(bytes: &[u8]) -> bool {
 }
 
 /// Isolated-world DOM probe detecting Douyin auth/captcha/verification modals.
+/// Generate a natural-looking quadratic Bezier pointer warmup trajectory `(x, y, delay_ms)`
+/// with randomized start/end points, gentle curvature, micro-jitter, and human-like step delays.
+fn generate_natural_pointer_trajectory() -> Vec<(f64, f64, u64)> {
+    use rand::Rng as _;
+
+    let mut rng = rand::rng();
+    let x0: f64 = rng.random_range(80.0..=220.0);
+    let y0: f64 = rng.random_range(90.0..=220.0);
+    let x1: f64 = rng.random_range(340.0..=680.0);
+    let y1: f64 = rng.random_range(210.0..=440.0);
+    let cx = f64::midpoint(x0, x1) + rng.random_range(-45.0..=45.0);
+    let cy = f64::midpoint(y0, y1) + rng.random_range(-35.0..=35.0);
+    let steps: usize = rng.random_range(6..=10);
+
+    let mut points = Vec::with_capacity(steps);
+    for idx in 0..steps {
+        let u = (idx as f64) / ((steps - 1) as f64);
+        // Smoothstep ease-in-out curve for realistic acceleration/deceleration.
+        let t = u * u * (3.0 - 2.0 * u);
+        let omt = 1.0 - t;
+        let jitter_x = if idx == 0 || idx + 1 == steps {
+            0.0
+        } else {
+            rng.random_range(-1.5..=1.5)
+        };
+        let jitter_y = if idx == 0 || idx + 1 == steps {
+            0.0
+        } else {
+            rng.random_range(-1.5..=1.5)
+        };
+        let x =
+            ((omt * omt * x0 + 2.0 * omt * t * cx + t * t * x1 + jitter_x) * 10.0).round() / 10.0;
+        let y =
+            ((omt * omt * y0 + 2.0 * omt * t * cy + t * t * y1 + jitter_y) * 10.0).round() / 10.0;
+        let delay_ms = if idx + 1 == steps {
+            0
+        } else {
+            rng.random_range(12..=38)
+        };
+        points.push((x.clamp(10.0, 1200.0), y.clamp(10.0, 760.0), delay_ms));
+    }
+    points
+}
+
 const VERIFICATION_DETECT_JS: &str = r#"(() => {
   const isVisible = (el) => {
     if (!el) return false;
@@ -1440,7 +2063,7 @@ const VERIFICATION_DETECT_JS: &str = r#"(() => {
       isVisible(el) && (el.innerText || '').trim() === '接收短信验证码');
     return hasSmsAction ? 'sms_code' : 'generic_verification';
   }
-  const qr = anyVisible('#douyin_login_comp_scan_code_qrcode img, [id*="qrcode" i] img, [class*="login" i] img[src*="qr" i], [class*="login" i] canvas[class*="qr" i], [class*="qrcode" i] img, [class*="qr-code" i] img');
+  const qr = anyVisible('#douyin_login_comp_scan_code_qrcode, #douyin_login_comp_scan_code_qrcode img, [id*="qrcode" i] img, [class*="login" i] img[src*="qr" i], [class*="login" i] canvas[class*="qr" i], [class*="qrcode" i] img, [class*="qr-code" i] img');
   if (qr) {
     return 'qr_login';
   }
@@ -1495,6 +2118,58 @@ async fn check_chat_loaded(page: &dyn CdpPageOps) -> bool {
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
+}
+
+/// Lightweight read-only passport session check executed on `https://www.douyin.com/` for
+/// [`TabDomain::Web`] cold starts so Web tasks never need to open a duplicate `/chat` tab.
+async fn verify_web_passport_session(page: &dyn CdpPageOps) -> bool {
+    let req = FetchRequest::get_text("https://www.douyin.com/passport/web/account/info/")
+        .with_timeout_ms(6_000);
+    let Ok(resp) = page.fetch_in_page(&req).await else {
+        return false;
+    };
+    if !resp.ok {
+        return false;
+    }
+    let Ok(parsed) = resp.parse_json() else {
+        return false;
+    };
+    if parsed.get("message").and_then(Value::as_str) != Some("success") {
+        return false;
+    }
+    parsed
+        .pointer("/data/user_id")
+        .and_then(Value::as_i64)
+        .is_some_and(|id| id > 0)
+        || parsed
+            .pointer("/data/user_id_str")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "0")
+        || parsed
+            .pointer("/data/sec_user_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+}
+
+async fn verify_creator_session(page: &dyn CdpPageOps) -> bool {
+    let req = FetchRequest::get_text(
+        "https://creator.douyin.com/web/api/media/user/info/?device_platform=web",
+    )
+    .with_timeout_ms(6_000);
+    let Ok(resp) = page.fetch_in_page(&req).await else {
+        return false;
+    };
+    if !resp.ok {
+        return false;
+    }
+    let Ok(parsed) = resp.parse_json() else {
+        return false;
+    };
+    let status_code = parsed
+        .get("status_code")
+        .or_else(|| parsed.get("statusCode"))
+        .and_then(Value::as_i64);
+    status_code == Some(0)
 }
 
 #[cfg(test)]
@@ -1686,5 +2361,20 @@ mod tests {
         let g2 = buf.generation();
         assert!(g1 > g0);
         assert!(g2 > g1);
+    }
+
+    #[test]
+    fn natural_pointer_trajectory_is_smooth_bounded_and_non_constant() {
+        let first = generate_natural_pointer_trajectory();
+        let second = generate_natural_pointer_trajectory();
+        assert!((6..=10).contains(&first.len()));
+        assert!((6..=10).contains(&second.len()));
+        for &(x, y, delay_ms) in &first {
+            assert!(x.is_finite() && (10.0..=1200.0).contains(&x));
+            assert!(y.is_finite() && (10.0..=760.0).contains(&y));
+            assert!(delay_ms <= 38);
+        }
+        assert_eq!(first.last().unwrap().2, 0);
+        assert_ne!(first, second, "trajectory should randomize per navigation");
     }
 }

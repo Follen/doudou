@@ -127,14 +127,33 @@ pub fn normalize_identity(value: Option<&Value>, source: &str) -> Value {
     Value::Object(out)
 }
 
-/// Merge a candidate identity onto an existing identity, preferring non-null candidate fields.
+fn explicit_custom_display_name(value: Option<&Value>) -> Option<String> {
+    let raw = value.and_then(Value::as_object)?;
+    let dn = opt_text(raw.get("display_name"))?;
+    let natural = first_text(raw, &["remark_name", "remarkName", "alias"])
+        .or_else(|| first_text(raw, &["nickname", "nick_name", "name"]))
+        .or_else(|| first_text(raw, &["unique_id", "uniqueId"]));
+    (Some(dn.as_str()) != natural.as_deref()).then_some(dn)
+}
+
+/// Merge a candidate identity onto an existing identity, preferring non-null candidate fields
+/// and recomputing `display_name` according to `remark_name > nickname > unique_id` unless an
+/// explicit custom `display_name` override was provided.
 pub fn merge_identity(current: Option<&Value>, candidate: Option<&Value>) -> Value {
     let left = normalize_identity(current, "existing");
     let right = normalize_identity(candidate, "candidate");
     let mut merged = Map::new();
     for key in IDENTITY_FIELDS {
+        if *key == "display_name" {
+            continue;
+        }
         let chosen = opt_text(right.get(*key)).or_else(|| opt_text(left.get(*key)));
         merged.insert((*key).to_owned(), chosen.map_or(Value::Null, Value::String));
+    }
+    if let Some(custom_dn) =
+        explicit_custom_display_name(candidate).or_else(|| explicit_custom_display_name(current))
+    {
+        merged.insert("display_name".to_owned(), Value::String(custom_dn));
     }
     let mut seen = HashSet::new();
     let mut sources = Vec::new();
@@ -189,8 +208,28 @@ pub fn merge_identity(current: Option<&Value>, candidate: Option<&Value>) -> Val
     value
 }
 
-/// Return true if two identity records share any non-empty `uid`, `sec_uid`, or `unique_id`.
+fn immutable_ids_conflict(left: &Value, right: &Value) -> bool {
+    if let (Some(uid_a), Some(uid_b)) = (opt_text(left.get("uid")), opt_text(right.get("uid")))
+        && uid_a != uid_b
+    {
+        return true;
+    }
+    if let (Some(sec_a), Some(sec_b)) = (
+        opt_text(left.get("sec_uid")),
+        opt_text(right.get("sec_uid")),
+    ) && sec_a != sec_b
+    {
+        return true;
+    }
+    false
+}
+
+/// Return true if two identity records share any non-empty `uid`, `sec_uid`, or `unique_id`
+/// without conflicting on an immutable identifier (`uid` or `sec_uid`).
 pub fn identity_matches(left: &Value, right: &Value) -> bool {
+    if immutable_ids_conflict(left, right) {
+        return false;
+    }
     ["uid", "sec_uid", "unique_id"].iter().any(|key| {
         matches!(
             (opt_text(left.get(*key)), opt_text(right.get(*key))),
@@ -204,9 +243,9 @@ pub fn identity_matches(left: &Value, right: &Value) -> bool {
 pub struct IdentityCache {
     filename: PathBuf,
     pub records: Vec<Value>,
-    by_uid: HashMap<String, usize>,
-    by_sec_uid: HashMap<String, usize>,
-    by_unique_id: HashMap<String, usize>,
+    by_uid: HashMap<String, Vec<usize>>,
+    by_sec_uid: HashMap<String, Vec<usize>>,
+    by_unique_id: HashMap<String, Vec<usize>>,
     dirty: bool,
 }
 
@@ -235,71 +274,203 @@ impl IdentityCache {
         Ok(cache)
     }
 
-    fn index_record(&mut self, idx: usize) {
-        let record = &self.records[idx];
-        if let Some(uid) = opt_text(record.get("uid")) {
-            self.by_uid
-                .entry(uid)
-                .and_modify(|existing| *existing = (*existing).min(idx))
-                .or_insert(idx);
-        }
-        if let Some(sec_uid) = opt_text(record.get("sec_uid")) {
-            self.by_sec_uid
-                .entry(sec_uid)
-                .and_modify(|existing| *existing = (*existing).min(idx))
-                .or_insert(idx);
-        }
-        if let Some(unique_id) = opt_text(record.get("unique_id")) {
-            self.by_unique_id
-                .entry(unique_id)
-                .and_modify(|existing| *existing = (*existing).min(idx))
-                .or_insert(idx);
+    fn push_index_slot(slots: &mut Vec<usize>, idx: usize) {
+        if let Err(pos) = slots.binary_search(&idx) {
+            slots.insert(pos, idx);
         }
     }
 
-    /// Find the first record index matching any of `uid`, `sec_uid`, or `unique_id`,
-    /// preserving the exact first-match order of a linear scan in O(1) average time.
-    fn find_matching_index(&self, candidate: &Value) -> Option<usize> {
-        let mut best: Option<usize> = None;
+    fn index_record(&mut self, idx: usize) {
+        let record = &self.records[idx];
+        if let Some(uid) = opt_text(record.get("uid")) {
+            Self::push_index_slot(self.by_uid.entry(uid).or_default(), idx);
+        }
+        if let Some(sec_uid) = opt_text(record.get("sec_uid")) {
+            Self::push_index_slot(self.by_sec_uid.entry(sec_uid).or_default(), idx);
+        }
+        if let Some(unique_id) = opt_text(record.get("unique_id")) {
+            Self::push_index_slot(
+                self.by_unique_id
+                    .entry(unique_id.to_lowercase())
+                    .or_default(),
+                idx,
+            );
+        }
+    }
+
+    fn rebuild_indices(&mut self) {
+        self.by_uid.clear();
+        self.by_sec_uid.clear();
+        self.by_unique_id.clear();
+        for idx in 0..self.records.len() {
+            self.index_record(idx);
+        }
+    }
+
+    fn slots_have_pairwise_conflict(&self, slots: &[usize]) -> bool {
+        for i in 0..slots.len() {
+            for j in (i + 1)..slots.len() {
+                if immutable_ids_conflict(&self.records[slots[i]], &self.records[slots[j]]) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Clear a recycled `unique_id` from any older conflicting account once an authoritative record
+    /// (`uid` or `sec_uid` present) claims that handle, re-normalizing the evicted record so
+    /// `enrichment.status` transitions back to `"partial"` and `display_name` falls back to
+    /// `remark_name > nickname > null`.
+    fn evict_recycled_unique_id(&mut self, winner_idx: usize) -> bool {
+        let winner = &self.records[winner_idx];
+        let has_authoritative_id =
+            opt_text(winner.get("uid")).is_some() || opt_text(winner.get("sec_uid")).is_some();
+        let Some(handle) = opt_text(winner.get("unique_id")) else {
+            return false;
+        };
+        if !has_authoritative_id {
+            return false;
+        }
+        let handle_lower = handle.to_lowercase();
+        let winner_snapshot = winner.clone();
+        let mut evicted = false;
+        for (idx, rec) in self.records.iter_mut().enumerate() {
+            if idx == winner_idx {
+                continue;
+            }
+            let same_handle =
+                opt_text(rec.get("unique_id")).is_some_and(|u| u.to_lowercase() == handle_lower);
+            if same_handle && immutable_ids_conflict(rec, &winner_snapshot) {
+                let custom_dn = explicit_custom_display_name(Some(rec));
+                if let Some(obj) = rec.as_object_mut() {
+                    obj.insert("unique_id".to_owned(), Value::Null);
+                    match custom_dn {
+                        Some(custom) => {
+                            obj.insert("display_name".to_owned(), Value::String(custom));
+                        }
+                        None => {
+                            obj.insert("display_name".to_owned(), Value::Null);
+                        }
+                    }
+                    if let Some(enr) = obj.get_mut("enrichment").and_then(Value::as_object_mut) {
+                        enr.remove("updated_at");
+                    }
+                }
+                *rec = normalize_identity(Some(rec), "evict");
+                evicted = true;
+            }
+        }
+        evicted
+    }
+
+    /// Find all record indices matching `uid`, `sec_uid`, or case-insensitive `unique_id` in
+    /// ascending order, anchoring strictly on authoritative immutable (`uid`/`sec_uid`) matches
+    /// first so a mutable `by_unique_id` hit on an older handle owner can never evict or corrupt
+    /// an authoritative `uid`/`sec_uid` match.
+    fn find_matching_indices(&self, candidate: &Value) -> Vec<usize> {
+        let mut auth_indices = Vec::new();
         if let Some(uid) = opt_text(candidate.get("uid"))
-            && let Some(&idx) = self.by_uid.get(&uid)
+            && let Some(slots) = self.by_uid.get(&uid)
         {
-            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+            auth_indices.extend_from_slice(slots);
         }
         if let Some(sec_uid) = opt_text(candidate.get("sec_uid"))
-            && let Some(&idx) = self.by_sec_uid.get(&sec_uid)
+            && let Some(slots) = self.by_sec_uid.get(&sec_uid)
         {
-            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+            auth_indices.extend_from_slice(slots);
         }
+        auth_indices.sort_unstable();
+        auth_indices.dedup();
+        auth_indices.retain(|&idx| !immutable_ids_conflict(&self.records[idx], candidate));
+        if self.slots_have_pairwise_conflict(&auth_indices) {
+            return Vec::new();
+        }
+
+        let mut handle_indices = Vec::new();
         if let Some(unique_id) = opt_text(candidate.get("unique_id"))
-            && let Some(&idx) = self.by_unique_id.get(&unique_id)
+            && let Some(slots) = self.by_unique_id.get(&unique_id.to_lowercase())
         {
-            best = Some(best.map_or(idx, |curr| curr.min(idx)));
+            handle_indices.extend_from_slice(slots);
         }
-        best
+        handle_indices.sort_unstable();
+        handle_indices.dedup();
+        handle_indices.retain(|&idx| {
+            !auth_indices.contains(&idx) && !immutable_ids_conflict(&self.records[idx], candidate)
+        });
+        if !auth_indices.is_empty() {
+            handle_indices.retain(|&h| {
+                auth_indices
+                    .iter()
+                    .all(|&a| !immutable_ids_conflict(&self.records[a], &self.records[h]))
+            });
+        }
+        if self.slots_have_pairwise_conflict(&handle_indices) {
+            handle_indices.clear();
+        }
+
+        let mut indices = auth_indices;
+        indices.extend(handle_indices);
+        indices.sort_unstable();
+        indices.dedup();
+        indices
     }
 
     /// Look up a cached identity by exact `sec_uid` in O(1) time.
     pub fn get_by_sec_uid(&self, sec_uid: &str) -> Option<&Value> {
-        let idx = *self.by_sec_uid.get(sec_uid)?;
+        let idx = *self.by_sec_uid.get(sec_uid)?.first()?;
         self.records.get(idx)
     }
 
     /// Merge `value` into the cache and return the updated normalized record.
+    ///
+    /// When `value` bridges two previously separate partial records (e.g. `{uid}` and
+    /// `{sec_uid, unique_id}`), folds all matched records into the primary entry and compacts
+    /// duplicate slots so indices never shadow or split fields.
     pub fn merge(&mut self, value: &Value, source: &str) -> Value {
         let candidate = normalize_identity(Some(value), source);
-        if let Some(idx) = self.find_matching_index(&candidate) {
-            let updated = merge_identity(Some(&self.records[idx]), Some(&candidate));
-            if self.records[idx] != updated {
-                self.records[idx] = updated;
-                self.index_record(idx);
+        let matches = self.find_matching_indices(&candidate);
+        if let Some(&primary_idx) = matches.first() {
+            let mut combined = self.records[primary_idx].clone();
+            for &other_idx in &matches[1..] {
+                combined = merge_identity(Some(&self.records[other_idx]), Some(&combined));
+            }
+            let updated = merge_identity(Some(&combined), Some(&candidate));
+            if matches.len() > 1 {
+                self.records[primary_idx] = updated.clone();
+                for &remove_idx in matches[1..].iter().rev() {
+                    self.records.remove(remove_idx);
+                }
+                let _ = self.evict_recycled_unique_id(primary_idx);
+                self.rebuild_indices();
+                self.dirty = true;
+                return updated;
+            }
+            let record_changed = self.records[primary_idx] != updated;
+            let keys_changed = record_changed
+                && ["uid", "sec_uid", "unique_id"].iter().any(|k| {
+                    opt_text(self.records[primary_idx].get(*k)) != opt_text(updated.get(*k))
+                });
+            if record_changed {
+                self.records[primary_idx] = updated;
+            }
+            let evicted = self.evict_recycled_unique_id(primary_idx);
+            if keys_changed || evicted {
+                self.rebuild_indices();
+                self.dirty = true;
+            } else if record_changed {
+                self.index_record(primary_idx);
                 self.dirty = true;
             }
-            return self.records[idx].clone();
+            return self.records[primary_idx].clone();
         }
         let idx = self.records.len();
         self.records.push(candidate.clone());
-        self.index_record(idx);
+        if self.evict_recycled_unique_id(idx) {
+            self.rebuild_indices();
+        } else {
+            self.index_record(idx);
+        }
         self.dirty = true;
         candidate
     }
@@ -307,28 +478,34 @@ impl IdentityCache {
     /// Enrich `value` from matching cached records without mutating the cache.
     pub fn enrich(&self, value: &Value, source: &str) -> Value {
         let candidate = normalize_identity(Some(value), source);
-        if let Some(idx) = self.find_matching_index(&candidate) {
-            return merge_identity(Some(&self.records[idx]), Some(&candidate));
+        let matches = self.find_matching_indices(&candidate);
+        if matches.is_empty() {
+            return candidate;
         }
-        candidate
+        let mut combined = self.records[matches[0]].clone();
+        for &other_idx in &matches[1..] {
+            combined = merge_identity(Some(&self.records[other_idx]), Some(&combined));
+        }
+        merge_identity(Some(&combined), Some(&candidate))
     }
 
-    /// Look up a unique cached identity matching `unique_id` (case-insensitive) with a `sec_uid`.
+    /// Look up a unique cached identity matching `unique_id` (case-insensitive) with a `sec_uid`,
+    /// failing closed (`None`) if multiple cached accounts with conflicting immutable IDs share `unique_id`
+    /// (even if only one of them currently carries a `sec_uid`).
     pub fn exact_unique_id(&self, unique_id: &str) -> Option<Value> {
-        let needle = unique_id.to_lowercase();
-        let matches: Vec<&Value> = self
-            .records
-            .iter()
-            .filter(|rec| {
-                opt_text(rec.get("unique_id")).is_some_and(|u| u.to_lowercase() == needle)
-                    && opt_text(rec.get("sec_uid")).is_some()
-            })
-            .collect();
-        if matches.len() == 1 {
-            Some(matches[0].clone())
-        } else {
-            None
+        let needle = unique_id.trim().to_lowercase();
+        if needle.is_empty() {
+            return None;
         }
+        let slots = self.by_unique_id.get(&needle)?;
+        if slots.is_empty() || self.slots_have_pairwise_conflict(slots) {
+            return None;
+        }
+        let mut combined = self.records[slots[0]].clone();
+        for &idx in &slots[1..] {
+            combined = merge_identity(Some(&self.records[idx]), Some(&combined));
+        }
+        opt_text(combined.get("sec_uid")).map(|_| combined)
     }
 
     /// Atomically persist the sorted cache to disk when modified (or not yet created).
@@ -368,7 +545,11 @@ pub fn enrich_known_identities(value: &Value, cache: &IdentityCache, source: &st
             let has_id = ["uid", "sec_uid", "unique_id", "secUid"]
                 .iter()
                 .any(|k| opt_text(output.get(*k)).is_some());
-            if has_id {
+            let is_non_identity_schema = output
+                .get("schema")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s != CURRENT_IDENTITY_SCHEMA);
+            if has_id && !is_non_identity_schema {
                 let enriched = cache.enrich(&Value::Object(output.clone()), source);
                 if let Value::Object(enriched_map) = enriched {
                     for (k, v) in enriched_map {
@@ -400,13 +581,37 @@ pub fn enrich_known_identities(value: &Value, cache: &IdentityCache, source: &st
                     enrich_known_identities(&sys, cache, source),
                 );
             }
-            if let Some(props) = output.get("property_list").cloned()
-                && props.is_object()
-            {
-                output.insert(
-                    "property_list".to_owned(),
-                    enrich_known_identities(&props, cache, source),
-                );
+            if let Some(Value::Object(props)) = output.get("property_list").cloned() {
+                let mut enriched_props = serde_json::Map::with_capacity(props.len());
+                for (reaction_key, bucket) in props {
+                    let enriched_bucket = match bucket {
+                        Value::Array(items) => Value::Array(
+                            items
+                                .iter()
+                                .map(|item| enrich_known_identities(item, cache, source))
+                                .collect(),
+                        ),
+                        Value::Object(mut bucket_map) => {
+                            if let Some(Value::Array(items)) = bucket_map.get("items").cloned() {
+                                bucket_map.insert(
+                                    "items".to_owned(),
+                                    Value::Array(
+                                        items
+                                            .iter()
+                                            .map(|item| {
+                                                enrich_known_identities(item, cache, source)
+                                            })
+                                            .collect(),
+                                    ),
+                                );
+                            }
+                            Value::Object(bucket_map)
+                        }
+                        other => other,
+                    };
+                    enriched_props.insert(reaction_key, enriched_bucket);
+                }
+                output.insert("property_list".to_owned(), Value::Object(enriched_props));
             }
             Value::Object(output)
         }
@@ -450,10 +655,22 @@ pub fn known_identity_sec_uids(value: &Value) -> Vec<String> {
                 {
                     visit(sys, false, seen, out);
                 }
-                if let Some(props) = map.get("property_list")
-                    && props.is_object()
-                {
-                    visit(props, true, seen, out);
+                if let Some(Value::Object(props)) = map.get("property_list") {
+                    for bucket in props.values() {
+                        match bucket {
+                            Value::Array(items) => {
+                                for item in items {
+                                    visit(item, true, seen, out);
+                                }
+                            }
+                            Value::Object(bucket_map) => {
+                                if let Some(items) = bucket_map.get("items") {
+                                    visit(items, true, seen, out);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             _ => {}
@@ -535,4 +752,191 @@ pub fn enrich_message_identities(
         output.push(enrich_known_identities(&Value::Object(obj), cache, source));
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_identity_never_downgrades_display_name_and_upgrades_stale_unique_id_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = IdentityCache::load(dir.path(), dir.path(), "work").unwrap();
+
+        // 1. Merging a partial unique_id-only update onto remark/nickname must NOT downgrade display_name
+        cache.merge(
+            &json!({
+                "uid": "1001",
+                "sec_uid": "MS4w1001",
+                "nickname": "小王",
+                "remark_name": "王总"
+            }),
+            "im",
+        );
+        let after_partial = cache.merge(
+            &json!({
+                "sec_uid": "MS4w1001",
+                "unique_id": "wang_123"
+            }),
+            "web",
+        );
+        assert_eq!(after_partial["remark_name"], "王总");
+        assert_eq!(after_partial["nickname"], "小王");
+        assert_eq!(after_partial["unique_id"], "wang_123");
+        assert_eq!(after_partial["display_name"], "王总");
+
+        // 2. Enriching a previously normalized partial record whose display_name fell back to unique_id
+        //    must upgrade display_name to remark_name > nickname
+        let partial_norm = normalize_identity(
+            Some(&json!({
+                "uid": "1001",
+                "unique_id": "wang_123"
+            })),
+            "video",
+        );
+        assert_eq!(partial_norm["display_name"], "wang_123");
+        let enriched = cache.enrich(&partial_norm, "enrich");
+        assert_eq!(enriched["remark_name"], "王总");
+        assert_eq!(enriched["display_name"], "王总");
+
+        // 3. Order-independent split-record folding via bridge record
+        cache.merge(
+            &json!({
+                "sec_uid": "S_SPLIT",
+                "unique_id": "handle_split"
+            }),
+            "web",
+        );
+        cache.merge(
+            &json!({
+                "uid": "2002",
+                "nickname": "Alice"
+            }),
+            "im",
+        );
+        let folded = cache.merge(
+            &json!({
+                "uid": "2002",
+                "sec_uid": "S_SPLIT"
+            }),
+            "bridge",
+        );
+        assert_eq!(folded["nickname"], "Alice");
+        assert_eq!(folded["unique_id"], "handle_split");
+        assert_eq!(folded["display_name"], "Alice");
+
+        // 4. Explicit custom display_name distinct from remark_name/nickname/unique_id is preserved
+        let custom = merge_identity(
+            Some(&json!({"uid": "3003", "nickname": "Bob"})),
+            Some(&json!({"uid": "3003", "unique_id": "bob_id", "display_name": "Custom VIP"})),
+        );
+        assert_eq!(custom["display_name"], "Custom VIP");
+
+        // 5. Recycled unique_id (without prior rename) evicts stale handle, supports case-insensitive
+        // bridging, and enriches / extracts sec_uids inside `property_list.<reaction>.items[..]`
+        cache.merge(
+            &json!({"uid": "10", "sec_uid": "S10", "unique_id": "cool_id", "nickname": "OldOwner"}),
+            "web",
+        );
+        cache.merge(
+            &json!({"sec_uid": "S20", "unique_id": "cool_id", "nickname": "NewOwner"}),
+            "web",
+        );
+        assert_eq!(
+            cache.get_by_sec_uid("S10").unwrap()["unique_id"],
+            Value::Null,
+            "stale recycled unique_id must be cleared from prior owner"
+        );
+        assert_eq!(
+            cache.get_by_sec_uid("S10").unwrap()["enrichment"]["status"],
+            "partial",
+            "evicted record must downgrade enrichment.status from complete to partial so online lookup re-fetches new unique_id"
+        );
+        assert!(
+            cache.get_by_sec_uid("S10").unwrap()["enrichment"]["missing_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("unique_id"))
+        );
+        assert_eq!(
+            cache.exact_unique_id("COOL_ID").unwrap()["sec_uid"],
+            "S20",
+            "new owner must immediately resolve via case-insensitive exact_unique_id"
+        );
+        // Case-insensitive bridging of uid onto NewOwner (without touching OldOwner)
+        let bridged = cache.merge(&json!({"uid": "20", "unique_id": "Cool_ID"}), "im");
+        assert_eq!(bridged["sec_uid"], "S20");
+        assert_eq!(bridged["uid"], "20");
+
+        // 6. Immutable-ID priority over lower-index mutable `by_unique_id` match + null display_name fallback + loaded disk conflict guard
+        let mut cache2 = IdentityCache::load(dir.path(), dir.path(), "work2").unwrap();
+        // records[0]: prior handle owner with only `uid` and `unique_id` (no nickname/remark_name)
+        cache2.merge(&json!({"uid": "100", "unique_id": "recycled_h"}), "im");
+        // records[1]: new handle owner known by (uid, sec_uid) before handle was known
+        cache2.merge(
+            &json!({"uid": "200", "sec_uid": "S200", "nickname": "TrueOwner"}),
+            "im",
+        );
+        // Web lookup reports (sec_uid: "S200", unique_id: "recycled_h") without `uid`:
+        // MUST anchor on records[1] (`S200`), NEVER splice `S200` onto records[0] (`uid: "100"`)!
+        let merged_true = cache2.merge(
+            &json!({"sec_uid": "S200", "unique_id": "recycled_h", "nickname": "TrueOwner"}),
+            "web",
+        );
+        assert_eq!(merged_true["uid"], "200");
+        assert_eq!(merged_true["sec_uid"], "S200");
+        assert_eq!(merged_true["unique_id"], "recycled_h");
+        assert_eq!(cache2.records[0]["uid"], "100");
+        assert_eq!(cache2.records[0]["sec_uid"], Value::Null);
+        assert_eq!(cache2.records[0]["unique_id"], Value::Null);
+        assert_eq!(
+            cache2.records[0]["display_name"],
+            Value::Null,
+            "evicted record without remark_name/nickname must normalize display_name to null, not empty string"
+        );
+
+        // Simulate conflicting duplicate handle loaded from disk where one record lacks `sec_uid`:
+        // `exact_unique_id` must return None instead of ignoring the `sec_uid: null` conflict!
+        let disk_path = profile_paths(dir.path(), dir.path(), "work3")
+            .unwrap()
+            .identities
+            .join("index.json");
+        atomic_write_json(
+            &disk_path,
+            &json!({
+                "schema": "doudou.identity-cache.v1",
+                "updated_at": utc_now(),
+                "count": 2,
+                "identities": [
+                    normalize_identity(Some(&json!({"uid": "10", "sec_uid": "S10", "unique_id": "ambig_h"})), "disk"),
+                    normalize_identity(Some(&json!({"uid": "20", "unique_id": "ambig_h"})), "disk")
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        let loaded_conflict = IdentityCache::load(dir.path(), dir.path(), "work3").unwrap();
+        assert_eq!(loaded_conflict.exact_unique_id("ambig_h"), None);
+
+        let msg_with_reactions = json!({
+            "message_id": "m1",
+            "property_list": {
+                "se:[爱心]": {
+                    "items": [
+                        { "sec_uid": "S20" }
+                    ]
+                }
+            }
+        });
+        assert_eq!(known_identity_sec_uids(&msg_with_reactions), vec!["S20"]);
+        let enriched_msg = enrich_known_identities(&msg_with_reactions, &cache, "reaction");
+        assert_eq!(
+            enriched_msg["property_list"]["se:[爱心]"]["items"][0]["nickname"],
+            "NewOwner"
+        );
+        assert_eq!(
+            enriched_msg["property_list"]["se:[爱心]"]["items"][0]["uid"],
+            "20"
+        );
+    }
 }

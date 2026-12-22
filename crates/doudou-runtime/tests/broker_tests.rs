@@ -549,6 +549,7 @@ async fn read_login_recovery_switches_takeover_and_retries_command_once() {
 
     let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
         .with_fake_browser(true)
+        .with_auto_takeover_on_read(true)
         .with_takeover_timeout(Duration::from_secs(3))
         .with_idle_timeout(Duration::from_secs(60));
     let server = BrokerServer::start_with_session(config, session, Some(handler))
@@ -566,6 +567,54 @@ async fn read_login_recovery_switches_takeover_and_retries_command_once() {
     assert_eq!(resp["ok"], true, "response: {resp}");
     assert_eq!(resp["result"]["status"], "resumed");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn default_broker_does_not_auto_pop_takeover_on_read_login_required() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let page = Arc::new(FakeCdpPage::new());
+    page.set_url("https://www.douyin.com/chat");
+    page.push_eval_result("second-verify-mask", json!("qr_login"));
+    let session = FakeBrowserSession::from_page(paths, page).into_chrome_session();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let handler = Arc::new(FnBrokerHandler::new(
+        move |_command, _params, _session, _home, _root, _profile| {
+            let calls_ref = Arc::clone(&calls_ref);
+            async move {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                Err(DoudouError::new("LOGIN_REQUIRED", "login needed"))
+            }
+        },
+    ));
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = BrokerServer::start_with_session(config, session, Some(handler))
+        .await
+        .expect("start");
+
+    let resp = server
+        .execute(&json!({
+            "request_id": "no-popup-1",
+            "command": "messages.collect",
+            "semantics": "read",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(resp["ok"], false, "response: {resp}");
+    assert_eq!(resp["error"]["code"], "LOGIN_REQUIRED");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(server.session().lock().await.mode(), SessionMode::Fake);
 
     server.close().await;
 }
@@ -923,4 +972,994 @@ async fn broker_canonicalizes_encoded_profile_id_to_avoid_double_encoding_messag
     assert_eq!(observed_profile.lock().expect("lock").as_str(), "工作 A");
 
     server.close().await;
+}
+
+/// Verify that `chat.watch`:
+/// 1. Runs concurrently without blocking `command_lock` (other broker commands finish immediately).
+/// 2. Navigates from non-chat pages (`/video/...`) to `/chat` so Frontier WS is active.
+/// 3. Filters out non-Frontier WebSocket URLs and supports `since_cursor` & `event_types`.
+#[tokio::test]
+async fn chat_watch_runs_concurrently_without_blocking_broker_and_supports_cursor_resumption() {
+    use doudou_cdp::{CapturedWebSocketFrame, CdpPageOps as _};
+    use doudou_protocol::{
+        NEW_MSG_NOTIFY_CMD, bytes_field, encode_fields, string_field, varint_field,
+    };
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let fake = FakeBrowserSession::authenticated(paths);
+    let page = Arc::clone(fake.fake_page());
+    // Start on a /video page so chat.watch MUST navigate to /chat!
+    page.set_url("https://www.douyin.com/video/123456");
+    let capture = page.capture_buffer();
+    capture.record_ws_created("ws-1", "wss://frontier-im.douyin.com/ws/v2");
+
+    let build_frame = |mid: u64, text: &str| {
+        let msg_body = encode_fields(&[
+            string_field(1, "group-1"),
+            varint_field(3, mid),
+            varint_field(6, 7),
+            string_field(8, &json!({ "text": text }).to_string()),
+            varint_field(10, 1_700_000_000_000 + mid),
+        ]);
+        let notify = encode_fields(&[
+            string_field(2, "group-1"),
+            varint_field(3, 2),
+            bytes_field(5, msg_body),
+        ]);
+        let im_resp = encode_fields(&[
+            varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+            varint_field(3, 0),
+            bytes_field(6, encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify)])),
+        ]);
+        encode_fields(&[
+            varint_field(1, mid),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(8, im_resp),
+        ])
+    };
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = Arc::new(
+        BrokerServer::start_with_session(
+            config,
+            fake.into_chrome_session(),
+            Some(Arc::new(DefaultBrokerHandler)),
+        )
+        .await
+        .expect("start broker"),
+    );
+
+    // Launch a long-waiting chat.watch in the background.
+    let server_watch = Arc::clone(&server);
+    let watch_task = tokio::spawn(async move {
+        server_watch
+            .execute(&json!({
+                "request_id": "watch-1",
+                "command": "chat.watch",
+                "semantics": "read",
+                "params": {
+                    "timeout_seconds": 5.0,
+                    "limit": 1,
+                },
+            }))
+            .await
+    });
+
+    // Give watch_task a moment to enter its wait loop, then issue a concurrent `ping`!
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let ping_start = std::time::Instant::now();
+    let ping_resp = server
+        .execute(&json!({
+            "request_id": "ping-while-watching",
+            "command": "ping",
+            "semantics": "read",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(ping_resp["ok"], true);
+    assert!(
+        ping_start.elapsed() < Duration::from_secs(1),
+        "ping must NOT be blocked behind concurrent chat.watch"
+    );
+
+    // Push a non-Frontier frame (must be skipped) followed by a real Frontier frame.
+    capture.push_ws_frame(CapturedWebSocketFrame {
+        request_id: "ws-other".into(),
+        url: "wss://other.example.invalid/ws".into(),
+        opcode: 2,
+        payload: build_frame(1, "ignored"),
+        timestamp: "2026-01-01T00:00:00Z".into(),
+    });
+    capture.push_ws_frame(CapturedWebSocketFrame {
+        request_id: "ws-1".into(),
+        url: "wss://frontier-im.douyin.com/ws/v2".into(),
+        opcode: 2,
+        payload: build_frame(2, "live hello"),
+        timestamp: "2026-01-01T00:00:01Z".into(),
+    });
+
+    let watch_resp = watch_task.await.expect("join watch");
+    assert_eq!(watch_resp["ok"], true, "watch_resp={watch_resp}");
+    let res = &watch_resp["result"];
+    assert_eq!(res["event_count"], 1);
+    assert_eq!(res["frontier_connected"], true);
+    assert_eq!(res["events"][0]["message"]["text"], "live hello");
+    assert!(
+        page.navigations()
+            .iter()
+            .any(|u| u.starts_with("https://www.douyin.com/chat")),
+        "chat.watch must navigate to /chat from /video"
+    );
+    let next_cursor = res["next_cursor"].as_u64().expect("next_cursor");
+
+    // Push one more frame and resume from next_cursor — must see ONLY the new frame!
+    capture.push_ws_frame(CapturedWebSocketFrame {
+        request_id: "ws-1".into(),
+        url: "wss://frontier-im.douyin.com/ws/v2".into(),
+        opcode: 2,
+        payload: build_frame(3, "second message"),
+        timestamp: "2026-01-01T00:00:02Z".into(),
+    });
+    let watch_resp2 = server
+        .execute(&json!({
+            "request_id": "watch-2",
+            "command": "chat.watch",
+            "semantics": "read",
+            "params": {
+                "timeout_seconds": 1.0,
+                "limit": 5,
+                "since_cursor": next_cursor,
+            },
+        }))
+        .await;
+    assert_eq!(watch_resp2["ok"], true);
+    assert_eq!(watch_resp2["result"]["event_count"], 1);
+    assert_eq!(
+        watch_resp2["result"]["events"][0]["message"]["text"],
+        "second message"
+    );
+
+    server.close().await;
+}
+
+/// Verify that an active `chat.watch` prevents broker idle timeout shutdown until watching ends.
+#[tokio::test]
+async fn active_chat_watch_prevents_broker_idle_timeout_shutdown() {
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let fake = FakeBrowserSession::authenticated(paths);
+    fake.fake_page().set_url("https://www.douyin.com/chat");
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_millis(120));
+    let server = Arc::new(
+        BrokerServer::start_with_session(
+            config,
+            fake.into_chrome_session(),
+            Some(Arc::new(DefaultBrokerHandler)),
+        )
+        .await
+        .expect("start broker"),
+    );
+
+    // Watch for 350ms (> 120ms idle timeout): broker must stay alive throughout!
+    let resp = server
+        .execute(&json!({
+            "request_id": "watch-keepalive",
+            "command": "chat.watch",
+            "semantics": "read",
+            "params": {
+                "timeout_seconds": 0.35,
+                "limit": 1,
+            },
+        }))
+        .await;
+    assert_eq!(
+        resp["ok"], true,
+        "watch must not be killed by idle timeout: {resp}"
+    );
+    assert!(
+        !server.is_stopped(),
+        "broker should still be alive right after watch completes"
+    );
+
+    // Once watcher finishes, idle timeout kicks in and cleans up automatically.
+    tokio::time::timeout(Duration::from_secs(3), server.wait_stopped())
+        .await
+        .expect("broker should exit after idle timeout once watcher finishes");
+}
+
+#[tokio::test]
+async fn multi_tab_broker_isolates_chat_creator_web_flushes_watch_eagerly_and_recovers_dead_tabs() {
+    use std::collections::BTreeMap;
+
+    use doudou_cdp::{
+        CapturedWebSocketFrame, CdpPageOps as _, FetchResponse, MultiTabFakeSession, TabDomain,
+    };
+    use doudou_protocol::{
+        NEW_MSG_NOTIFY_CMD, bytes_field, encode_fields, string_field, varint_field,
+    };
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let multi = MultiTabFakeSession::authenticated(paths);
+    let chat_page = multi.chat_page();
+    let creator_page = multi.creator_page();
+    let web_page = multi.web_page();
+
+    let chat_capture = chat_page.capture_buffer();
+    chat_capture.record_ws_created("ws-frontier", "wss://frontier-im.douyin.com/ws/v2");
+
+    creator_page.push_fetch_result(
+        "/janus/douyin/creator/pc/work_list",
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: Some(
+                json!({
+                    "status_code": 0,
+                    "has_more": false,
+                    "max_cursor": 0,
+                    "aweme_list": [{
+                        "aweme_id": "7700000000000000001",
+                        "desc": "Creator work 1",
+                        "create_time": 1_700_000_000,
+                        "statistics": { "comment_count": 3 }
+                    }]
+                })
+                .to_string(),
+            ),
+            body_base64: None,
+        }),
+    );
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = Arc::new(
+        BrokerServer::start_with_session(
+            config,
+            multi.session().for_domain(TabDomain::Chat),
+            Some(Arc::new(DefaultBrokerHandler)),
+        )
+        .await
+        .expect("start multi-tab broker"),
+    );
+
+    // Watch with limit=20 and timeout_seconds=30.0 (simulating `chat watch --follow` defaults):
+    // when 1 event arrives after 35ms, eager micro-batch flush MUST return in < 600ms (never 30s!).
+    let watch_started = std::time::Instant::now();
+    let srv_watch = Arc::clone(&server);
+    let watch_handle = tokio::spawn(async move {
+        srv_watch
+            .execute(&json!({
+                "request_id": "eager-watch-1",
+                "command": "chat.watch",
+                "semantics": "read",
+                "params": {
+                    "timeout_seconds": 30.0,
+                    "limit": 20,
+                    "eager": true,
+                    "coalesce_ms": 25,
+                },
+            }))
+            .await
+    });
+
+    // Concurrently execute Creator Studio `video.works.list` and Web `page.open` while watching!
+    let creator_works_req = json!({
+        "request_id": "creator-works-1",
+        "command": "video.works.list",
+        "semantics": "read",
+        "params": { "count": 10 },
+    });
+    let web_open_req = json!({
+        "request_id": "web-open-1",
+        "command": "page.open",
+        "semantics": "control",
+        "params": { "url": "https://www.douyin.com/video/7700000000000000001" },
+    });
+    let (works_resp, web_open_resp) = tokio::join!(
+        server.execute(&creator_works_req),
+        server.execute(&web_open_req),
+    );
+    assert_eq!(works_resp["ok"], true, "works_resp={works_resp}");
+    assert_eq!(
+        works_resp["result"]["works"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(web_open_resp["ok"], true, "web_open_resp={web_open_resp}");
+
+    // Deliver a single Frontier WS message while limit=20 and timeout=30s.
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    let msg_body = encode_fields(&[
+        string_field(1, "group-1"),
+        varint_field(3, 888),
+        varint_field(6, 7),
+        string_field(8, r#"{"text":"instant follow flush"}"#),
+        varint_field(10, 1_700_000_000_888),
+    ]);
+    let notify = encode_fields(&[
+        string_field(2, "group-1"),
+        varint_field(3, 2),
+        bytes_field(5, msg_body),
+    ]);
+    let im_resp = encode_fields(&[
+        varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+        varint_field(3, 0),
+        bytes_field(6, encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify)])),
+    ]);
+    let ws_payload = encode_fields(&[
+        varint_field(1, 888),
+        varint_field(3, 5),
+        varint_field(4, 1),
+        bytes_field(8, im_resp),
+    ]);
+    chat_capture.push_ws_frame(CapturedWebSocketFrame {
+        request_id: "ws-frontier".into(),
+        url: "wss://frontier-im.douyin.com/ws/v2".into(),
+        opcode: 2,
+        payload: ws_payload,
+        timestamp: "2026-01-01T00:00:05Z".into(),
+    });
+
+    let watch_resp = watch_handle.await.expect("join eager watch");
+    let watch_elapsed = watch_started.elapsed();
+    assert_eq!(watch_resp["ok"], true, "watch_resp={watch_resp}");
+    assert_eq!(watch_resp["result"]["event_count"], 1);
+    assert_eq!(
+        watch_resp["result"]["events"][0]["message"]["text"],
+        "instant follow flush"
+    );
+    assert!(
+        watch_elapsed < Duration::from_secs(1),
+        "eager watch must flush in milliseconds instead of waiting 30s (elapsed={watch_elapsed:?})"
+    );
+
+    // Zero navigation stomping across all 3 tabs!
+    assert!(
+        chat_page.navigations().is_empty(),
+        "Chat tab must NEVER navigate away from /chat: {:?}",
+        chat_page.navigations()
+    );
+    assert!(
+        creator_page
+            .navigations()
+            .iter()
+            .all(|u| u.starts_with("https://creator.douyin.com/")),
+        "Creator tab must ONLY visit creator.douyin.com: {:?}",
+        creator_page.navigations()
+    );
+    assert_eq!(
+        web_page.navigations(),
+        vec!["https://www.douyin.com/video/7700000000000000001".to_owned()],
+        "Web tab must NEVER open /chat"
+    );
+
+    // Multi-tab status telemetry reports all 3 open tabs accurately.
+    let status_resp = server
+        .execute(&json!({
+            "request_id": "multi-status-1",
+            "command": "session.status",
+            "semantics": "read",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(status_resp["ok"], true);
+    let tabs = &status_resp["result"]["browser"]["tabs"];
+    assert_eq!(tabs["chat"]["open"], true);
+    assert_eq!(tabs["chat"]["page_url"], "https://www.douyin.com/chat");
+    assert_eq!(
+        tabs["chat"]["active_ws_urls"],
+        json!(["wss://frontier-im.douyin.com/ws/v2"])
+    );
+    assert_eq!(tabs["creator"]["open"], true);
+    assert_eq!(tabs["web"]["open"], true);
+
+    // Simulate dead/crashed Creator tab and verify automatic recreation without touching Chat or Web.
+    creator_page
+        .close()
+        .await
+        .expect("simulate creator tab crash");
+    assert!(creator_page.is_closed());
+    {
+        let mut creator_guard = server.domain_session(TabDomain::Creator).lock().await;
+        let recreated = creator_guard
+            .ensure_page()
+            .await
+            .expect("recreate creator tab");
+        assert!(!recreated.is_closed());
+    }
+    assert_eq!(multi.recreation_count(TabDomain::Creator), 1);
+    assert!(!chat_page.is_closed());
+    assert!(!web_page.is_closed());
+
+    let recreated_creator_page = multi.creator_page();
+    assert!(!recreated_creator_page.is_closed());
+
+    // Unified graceful shutdown closes every open domain tab cleanly.
+    server.close().await;
+    assert!(chat_page.is_closed());
+    assert!(recreated_creator_page.is_closed());
+    assert!(web_page.is_closed());
+}
+
+#[tokio::test]
+async fn cross_domain_commands_run_in_parallel_without_lock_contention_and_status_is_lock_free() {
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+
+    let creator_entered = Arc::new(Notify::new());
+    let creator_release = Arc::new(Notify::new());
+    let entered_ref = Arc::clone(&creator_entered);
+    let release_ref = Arc::clone(&creator_release);
+
+    let handler = Arc::new(FnBrokerHandler::new(
+        move |command, _params, session, _home, _root, _profile| {
+            let entered_ref = Arc::clone(&entered_ref);
+            let release_ref = Arc::clone(&release_ref);
+            async move {
+                let domain = session.lock().await.domain();
+                match command.as_str() {
+                    "video.works.list" => {
+                        entered_ref.notify_one();
+                        release_ref.notified().await;
+                        Ok(Some(json!({ "domain": domain.as_str() })))
+                    }
+                    "messages.collect" | "videos.collect" => {
+                        Ok(Some(json!({ "domain": domain.as_str() })))
+                    }
+                    _ => Ok(None),
+                }
+            }
+        },
+    ));
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = Arc::new(
+        BrokerServer::start(config, Some(handler))
+            .await
+            .expect("start broker"),
+    );
+
+    // Hold Creator domain lock on `video.works.list`.
+    let srv_creator = Arc::clone(&server);
+    let creator_task = tokio::spawn(async move {
+        srv_creator
+            .execute(&json!({
+                "request_id": "slow-creator-1",
+                "command": "video.works.list",
+                "semantics": "read",
+                "params": {},
+            }))
+            .await
+    });
+    creator_entered.notified().await;
+
+    // While Creator lock is held, Chat (`messages.collect`), Web (`videos.collect`), and `status`
+    // MUST complete immediately without waiting on Creator!
+    let fast_start = std::time::Instant::now();
+    let fast_chat_req = json!({
+        "request_id": "fast-chat-1",
+        "command": "messages.collect",
+        "semantics": "read",
+        "params": {},
+    });
+    let fast_web_req = json!({
+        "request_id": "fast-web-1",
+        "command": "videos.collect",
+        "semantics": "read",
+        "params": {},
+    });
+    let fast_status_req = json!({
+        "request_id": "fast-status-1",
+        "command": "status",
+        "semantics": "read",
+        "params": {},
+    });
+    let (chat_res, web_res, status_res) = tokio::join!(
+        server.execute(&fast_chat_req),
+        server.execute(&fast_web_req),
+        server.execute(&fast_status_req),
+    );
+    assert!(
+        fast_start.elapsed() < Duration::from_millis(500),
+        "Chat, Web, and status must not block behind Creator lock"
+    );
+    assert_eq!(chat_res["result"]["domain"], "chat");
+    assert_eq!(web_res["result"]["domain"], "web");
+    assert_eq!(status_res["result"]["domain_locks"]["creator"], true);
+    assert_eq!(
+        status_res["result"]["active_requests"],
+        json!(["slow-creator-1"])
+    );
+
+    creator_release.notify_one();
+    let creator_res = creator_task.await.expect("join creator");
+    assert_eq!(creator_res["result"]["domain"], "creator");
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn chat_watch_honors_timeouts_above_90s_and_flags_prior_session_cursor_gaps() {
+    use doudou_cdp::{CapturedWebSocketFrame, CdpPageOps as _};
+    use doudou_protocol::{
+        NEW_MSG_NOTIFY_CMD, bytes_field, encode_fields, string_field, varint_field,
+    };
+    use doudou_runtime::DefaultBrokerHandler;
+
+    assert!(
+        (command_timeout_seconds("chat.watch", &json!({ "timeout_seconds": 180.0 })) - 225.0).abs()
+            < f64::EPSILON
+    );
+    assert!(
+        (command_timeout_seconds("chat.watch", &json!({ "timeout_seconds": 300.0 })) - 345.0).abs()
+            < f64::EPSILON
+    );
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let fake = FakeBrowserSession::authenticated(paths);
+    let capture = fake.fake_page().capture_buffer();
+    capture.record_ws_created("ws-1", "wss://frontier-im.douyin.com/ws/v2");
+    let msg_body = encode_fields(&[
+        string_field(1, "group-1"),
+        varint_field(3, 55),
+        varint_field(6, 7),
+        string_field(8, r#"{"text":"after restart"}"#),
+        varint_field(10, 1_700_000_000_055),
+    ]);
+    let notify = encode_fields(&[
+        string_field(2, "group-1"),
+        varint_field(3, 2),
+        bytes_field(5, msg_body),
+    ]);
+    let im_resp = encode_fields(&[
+        varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+        varint_field(3, 0),
+        bytes_field(6, encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify)])),
+    ]);
+    capture.push_ws_frame(CapturedWebSocketFrame {
+        request_id: "ws-1".into(),
+        url: "wss://frontier-im.douyin.com/ws/v2".into(),
+        opcode: 2,
+        payload: encode_fields(&[
+            varint_field(1, 55),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(8, im_resp),
+        ]),
+        timestamp: "2026-01-01T00:00:01Z".into(),
+    });
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = BrokerServer::start_with_session(
+        config,
+        fake.into_chrome_session(),
+        Some(Arc::new(DefaultBrokerHandler)),
+    )
+    .await
+    .expect("start broker");
+
+    let client = BrokerClient::new(&home, &root, "work").expect("client");
+    // Pass timeout_seconds = 180.0 (> 90s) AND a stale high cursor from a prior session (999 > 1):
+    // must report gap_detected=true and still deliver frame 0 immediately via eager flush!
+    let resp = client
+        .request_async_with_timeout(
+            "chat.watch",
+            json!({
+                "timeout_seconds": 180.0,
+                "limit": 20,
+                "since_cursor": 999,
+                "eager": true,
+            }),
+            CommandSemantics::Read,
+            None,
+            false,
+            Some(225.0),
+        )
+        .await
+        .expect("chat.watch with >90s timeout must succeed");
+    assert_eq!(resp["result"]["gap_detected"], true);
+    assert_eq!(resp["result"]["event_count"], 1);
+    assert_eq!(
+        resp["result"]["events"][0]["message"]["text"],
+        "after restart"
+    );
+    assert_eq!(resp["result"]["next_cursor"], 1);
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn url_routing_write_error_classification_and_pre_send_connect_failure_are_sound() {
+    use doudou_cdp::MultiTabFakeSession;
+    use doudou_core::{atomic_write_json, atomic_write_text};
+    use doudou_runtime::{BROKER_DESCRIPTOR_SCHEMA, process_identity};
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    // 1. Pre-send TCP connect failure to an unused dead port must return BROKER_CONNECT_FAILED
+    // with write_started=false (never falsely poisoning a plan before sending bytes).
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+    let dead_port = dead_listener.local_addr().unwrap().port();
+    drop(dead_listener);
+    let self_pid = std::process::id();
+    let self_start = process_identity(self_pid).and_then(|p| p.start);
+    atomic_write_text(&paths.broker_token, "tok-1", None).unwrap();
+    atomic_write_json(
+        &paths.broker_descriptor,
+        &json!({
+            "schema": BROKER_DESCRIPTOR_SCHEMA,
+            "data_root": paths.data_root.display().to_string(),
+            "profile_id": paths.profile_id,
+            "pid": self_pid,
+            "process_start": self_start,
+            "endpoint": { "host": "127.0.0.1", "port": dead_port },
+        }),
+        None,
+    )
+    .unwrap();
+    let dead_client = BrokerClient::new(&home, &root, "work").expect("client");
+    let connect_err = dead_client
+        .request_async(
+            "chat.send.execute",
+            json!({ "plan_id": "plan-never-sent" }),
+            CommandSemantics::Write,
+            Some("req-dead-port"),
+            false,
+        )
+        .await
+        .expect_err("dead port must fail connect");
+    assert_eq!(connect_err.code, "BROKER_CONNECT_FAILED");
+    assert_ne!(
+        connect_err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("write_started"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+    let _ = std::fs::remove_file(&paths.broker_descriptor);
+    let _ = std::fs::remove_file(&paths.broker_token);
+
+    // 2. Multi-tab `page.open` URL path normalization + `result_known` write classification.
+    let multi = MultiTabFakeSession::authenticated(paths.clone());
+    let chat_page = multi.chat_page();
+    let creator_page = multi.creator_page();
+    let web_page = multi.web_page();
+
+    let handler = Arc::new(FnBrokerHandler::new(
+        |command, _params, _session, _home, _root, _profile| async move {
+            match command.as_str() {
+                "test.write.post_send_drift" => Err(DoudouError::new(
+                    "PROTOCOL_SCHEMA_DRIFTED",
+                    "post-send readback drifted",
+                )
+                .mark_write_started()),
+                "test.write.known_business_reject" => Err(DoudouError::new(
+                    "VIDEO_WRITE_FAILED",
+                    "explicit status_code != 0",
+                )
+                .with_details(json!({ "result_known": true, "status_code": 3_002_290 }))
+                .mark_write_started()),
+                _ => Ok(None),
+            }
+        },
+    ));
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server =
+        BrokerServer::start_with_session(config, multi.into_chrome_session(), Some(handler))
+            .await
+            .expect("start broker");
+
+    // `/./chat` normalizes to `/chat` -> must route strictly to TabDomain::Chat!
+    let open_dot_chat = server
+        .execute(&json!({
+            "request_id": "open-dot-chat",
+            "command": "page.open",
+            "semantics": "control",
+            "params": { "url": "https://www.douyin.com/./chat" },
+        }))
+        .await;
+    assert_eq!(open_dot_chat["ok"], true, "{open_dot_chat}");
+    assert!(
+        chat_page
+            .navigations()
+            .iter()
+            .any(|u| u == "https://www.douyin.com/chat" || u == "https://www.douyin.com/./chat")
+    );
+    assert!(
+        !web_page.navigations().iter().any(|u| u.contains("/chat")),
+        "web tab must never receive /./chat navigation"
+    );
+
+    // `/chat_other` does NOT have path `/chat` -> must route strictly to TabDomain::Web!
+    let open_chat_other = server
+        .execute(&json!({
+            "request_id": "open-chat-other",
+            "command": "page.open",
+            "semantics": "control",
+            "params": { "url": "https://www.douyin.com/chat_other" },
+        }))
+        .await;
+    assert_eq!(open_chat_other["ok"], true, "{open_chat_other}");
+    assert!(
+        web_page
+            .navigations()
+            .iter()
+            .any(|u| u == "https://www.douyin.com/chat_other")
+    );
+    assert!(
+        !chat_page
+            .navigations()
+            .iter()
+            .any(|u| u == "https://www.douyin.com/chat_other"),
+        "chat tab must never receive /chat_other navigation"
+    );
+
+    // `https://creator.douyin.com/...` routes strictly to TabDomain::Creator, while custom ports or untrusted hosts fail with BROKER_URL_NOT_ALLOWED!
+    let open_creator = server
+        .execute(&json!({
+            "request_id": "open-creator",
+            "command": "page.open",
+            "semantics": "control",
+            "params": { "url": "https://creator.douyin.com/creator-micro/content/collection/manage" },
+        }))
+        .await;
+    assert_eq!(open_creator["ok"], true, "{open_creator}");
+    assert!(
+        creator_page
+            .navigations()
+            .iter()
+            .any(|u| u == "https://creator.douyin.com/creator-micro/content/collection/manage")
+    );
+    assert!(
+        !chat_page
+            .navigations()
+            .iter()
+            .any(|u| u.contains("creator.douyin.com"))
+            && !web_page
+                .navigations()
+                .iter()
+                .any(|u| u.contains("creator.douyin.com")),
+        "creator.douyin.com navigation must stay isolated on TabDomain::Creator"
+    );
+    let open_bad_port = server
+        .execute(&json!({
+            "request_id": "open-bad-port",
+            "command": "page.open",
+            "semantics": "control",
+            "params": { "url": "https://www.douyin.com:8443/chat" },
+        }))
+        .await;
+    assert_eq!(open_bad_port["ok"], false);
+    assert_eq!(open_bad_port["error"]["code"], "BROKER_URL_NOT_ALLOWED");
+
+    // Post-send PROTOCOL_SCHEMA_DRIFTED without result_known=true MUST become WRITE_RESULT_UNKNOWN!
+    let drift_resp = server
+        .execute(&json!({
+            "request_id": "write-drift-1",
+            "command": "test.write.post_send_drift",
+            "semantics": "write",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(drift_resp["ok"], false);
+    assert_eq!(drift_resp["error"]["code"], "WRITE_RESULT_UNKNOWN");
+    assert_eq!(
+        drift_resp["error"]["details"]["cause_code"],
+        "PROTOCOL_SCHEMA_DRIFTED"
+    );
+
+    // Explicit business error with result_known=true stays deterministic VIDEO_WRITE_FAILED!
+    let biz_resp = server
+        .execute(&json!({
+            "request_id": "write-biz-1",
+            "command": "test.write.known_business_reject",
+            "semantics": "write",
+            "params": {},
+        }))
+        .await;
+    assert_eq!(biz_resp["ok"], false);
+    assert_eq!(biz_resp["error"]["code"], "VIDEO_WRITE_FAILED");
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn chat_watch_auto_takeover_recovery_downgrades_exclusive_lock_without_self_deadlock() {
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let page = Arc::new(FakeCdpPage::new());
+    page.set_url("https://www.douyin.com/chat");
+    // 1st call (`watch_with_domain_lock` -> `ensure_authenticated(FailFast)`): verification visible.
+    // 2nd call (`dispatch_with_read_recovery` -> `detect_verification_kind`): sms_code visible.
+    // 3rd call (`InteractiveTakeover`): challenge cleared, chat ready, then retry succeeds!
+    page.push_eval_result("second-verify-mask", json!("sms_code"));
+    page.push_eval_result("second-verify-mask", json!("sms_code"));
+    page.push_eval_result("second-verify-mask", Value::Null);
+    page.push_eval_result("conversation-item", json!(true));
+    page.push_eval_result("second-verify-mask", Value::Null);
+    page.push_eval_result("conversation-item", json!(true));
+    let session = FakeBrowserSession::from_page(paths, page).into_chrome_session();
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_auto_takeover_on_read(true)
+        .with_takeover_timeout(Duration::from_secs(3))
+        .with_idle_timeout(Duration::from_secs(60));
+    let server =
+        BrokerServer::start_with_session(config, session, Some(Arc::new(DefaultBrokerHandler)))
+            .await
+            .expect("start broker");
+
+    let started = std::time::Instant::now();
+    let resp = server
+        .execute(&json!({
+            "request_id": "watch-takeover-1",
+            "command": "chat.watch",
+            "semantics": "read",
+            "params": {
+                "timeout_seconds": 0.15,
+                "limit": 1,
+            },
+        }))
+        .await;
+    assert_eq!(resp["ok"], true, "watch recovery failed: {resp}");
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "chat.watch must not self-deadlock on chat_lock after ExclusiveAll takeover"
+    );
+    assert!(!server.is_command_locked());
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn video_interaction_never_bypasses_creator_lock_when_creator_tab_opens_concurrently() {
+    use std::collections::BTreeMap;
+
+    use doudou_cdp::{FetchResponse, MultiTabFakeSession, TabDomain};
+    use doudou_runtime::features::video::{execute_interaction_with_creator, plan_comment};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let multi = MultiTabFakeSession::authenticated(paths);
+    let creator_page = multi.creator_page();
+    let web_page = multi.web_page();
+
+    let web_sess = Arc::new(AsyncMutex::new(multi.session().for_domain(TabDomain::Web)));
+    let creator_sess = Arc::new(AsyncMutex::new(
+        multi.session().for_domain(TabDomain::Creator),
+    ));
+
+    // Simulate a concurrent Creator command opening `TabDomain::Creator` on `creator.douyin.com`
+    // and holding `creator_sess` locked right now!
+    {
+        let mut cg = creator_sess.lock().await;
+        cg.navigate_douyin("https://creator.douyin.com/creator-micro/content/manage")
+            .await
+            .expect("open creator tab");
+    }
+    let _held_creator_guard = creator_sess.lock().await;
+
+    // Script the main-site `www.douyin.com` comment create handshake + POST on `web_page`.
+    web_page.set_url("https://www.douyin.com/video/7700000000000000009");
+    web_page.push_fetch_result(
+        "/aweme/v1/web/comment/publish",
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::from([(
+                "x-ware-csrf-token".into(),
+                "0,fake_csrf_token_value".into(),
+            )]),
+            body_text: Some(String::new()),
+            body_base64: None,
+        }),
+    );
+    web_page.push_fetch_result(
+        "/aweme/v1/web/comment/publish",
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: Some(
+                json!({
+                    "status_code": 0,
+                    "comment": {
+                        "cid": "c-web-only",
+                        "text": "hello safe web",
+                        "aweme_id": "7700000000000000009",
+                    }
+                })
+                .to_string(),
+            ),
+            body_base64: None,
+        }),
+    );
+
+    let preview = plan_comment(
+        &home,
+        &root,
+        "work",
+        &json!({
+            "sec_uid": "MS4w_creator_owner",
+            "aweme_id": "7700000000000000009",
+            "text": "hello safe web",
+        }),
+    )
+    .expect("plan comment");
+    let plan_id = preview["plan"]["plan_id"].as_str().unwrap().to_owned();
+
+    // Passing `creator_session: None` (when `creator_lock` was NOT acquired) MUST NOT touch
+    // `creator_page` even though `has_open_tab(TabDomain::Creator)` is now `true`!
+    let exec = execute_interaction_with_creator(
+        &web_sess,
+        None,
+        &home,
+        &root,
+        "work",
+        "video.comment.create",
+        &json!({ "plan_id": plan_id }),
+    )
+    .await
+    .expect("execute on web tab without touching creator tab");
+    assert_eq!(exec["write_origin"], "www");
+    assert!(
+        creator_page.fetches().is_empty(),
+        "creator_page must receive zero fetches when creator_lock was not acquired"
+    );
 }

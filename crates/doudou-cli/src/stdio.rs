@@ -3,7 +3,7 @@
 //! Allows an agent or script to launch `doudou` once and execute multiple read-only
 //! commands over stdin/stdout without paying per-command OS process creation overhead.
 
-use std::io::{BufRead as _, Write as _};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::Parser as _;
@@ -17,6 +17,9 @@ use crate::args::{
 };
 use crate::dispatch::{command_name, dispatch_with_options};
 use crate::introspect::{build_schema, build_tree, query_errors, search_cli};
+
+/// Maximum bytes permitted for a single NDJSON request line in `doudou stdio` (1 MiB).
+const MAX_STDIO_LINE_BYTES: usize = 1024 * 1024;
 
 /// Single NDJSON request line consumed by `doudou stdio`.
 #[derive(Debug, Deserialize)]
@@ -42,8 +45,8 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
         | Commands::Messages { .. }
         | Commands::Identity { .. }
         | Commands::Videos { .. }
-        | Commands::PageDoctor(_)
         | Commands::Cli { .. } => true,
+        Commands::PageDoctor(args) => args.conversation.is_none(),
         Commands::Profile { command } => {
             matches!(
                 command,
@@ -66,13 +69,22 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
             VideoCommand::Collect(_)
                 | VideoCommand::Works(_)
                 | VideoCommand::Mixes(_)
+                | VideoCommand::MixDetail(_)
+                | VideoCommand::MixItems(_)
                 | VideoCommand::Games(_)
                 | VideoCommand::Pois(_)
                 | VideoCommand::Tags(_)
                 | VideoCommand::ItemInfo(_)
                 | VideoCommand::Comments(_)
         ),
-        Commands::Chat { command } => matches!(command, ChatCommand::Diagnose(_)),
+        Commands::Chat { command } => match command {
+            ChatCommand::Diagnose(args) => args.conversation.is_none(),
+            ChatCommand::AudioText(_) | ChatCommand::ReadIndex(_) | ChatCommand::CoreInfo(_) => {
+                true
+            }
+            ChatCommand::Watch(args) => !args.follow,
+            _ => false,
+        },
         Commands::Protocol { .. } | Commands::Stdio => false,
     }
 }
@@ -107,8 +119,28 @@ pub async fn execute_stdio_request(
     default_home: Option<&Path>,
     default_data_root: Option<&Path>,
 ) -> Value {
+    execute_stdio_request_with_options(req, default_home, default_data_root, None).await
+}
+
+/// Execute a single parsed [`StdioRequest`] with optional session-level `--chrome-flags`.
+pub async fn execute_stdio_request_with_options(
+    req: StdioRequest,
+    default_home: Option<&Path>,
+    default_data_root: Option<&Path>,
+    default_chrome_flags: Option<&str>,
+) -> Value {
     let id = req.id;
     let argv = crate::normalize_cli_args(std::iter::once("doudou".to_owned()).chain(req.args));
+    if crate::is_root_overview_request(&argv) {
+        return json!({
+            "id": id,
+            "ok": true,
+            "exit_code": 0,
+            "result": {
+                "output": crate::render_root_help(),
+            },
+        });
+    }
     let parsed = match Cli::try_parse_from(argv) {
         Ok(cli) => cli,
         Err(err) => {
@@ -237,21 +269,77 @@ pub async fn execute_stdio_request(
         &parsed.command,
         &home,
         &data_root,
-        parsed.chrome_flags.as_deref(),
+        parsed.chrome_flags.as_deref().or(default_chrome_flags),
     )
     .await
     {
         Ok(result) => {
-            let failed = result.get("status").and_then(Value::as_str) == Some("failed");
+            let non_ok = matches!(
+                result.get("status").and_then(Value::as_str),
+                Some("failed" | "unknown")
+            );
             json!({
                 "id": id,
                 "ok": true,
                 "command": cmd_name,
-                "exit_code": i32::from(failed),
+                "exit_code": i32::from(non_ok),
                 "result": result,
             })
         }
         Err(err) => error_response(&id, Some(cmd_name), &err),
+    }
+}
+
+enum BoundedLine {
+    Eof,
+    Line,
+    TooLong,
+}
+
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLine> {
+    buf.clear();
+    let mut over_limit = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if over_limit {
+                BoundedLine::TooLong
+            } else if buf.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line
+            });
+        }
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            if !over_limit {
+                if buf.len() + nl_pos > max_bytes {
+                    over_limit = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&available[..nl_pos]);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            return Ok(if over_limit {
+                BoundedLine::TooLong
+            } else {
+                BoundedLine::Line
+            });
+        }
+        let chunk_len = available.len();
+        if !over_limit {
+            if buf.len() + chunk_len > max_bytes {
+                over_limit = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(available);
+            }
+        }
+        reader.consume(chunk_len);
     }
 }
 
@@ -260,17 +348,57 @@ pub async fn run_stdio_session(
     default_home: Option<&Path>,
     default_data_root: Option<&Path>,
 ) -> i32 {
+    run_stdio_session_with_options(default_home, default_data_root, None).await
+}
+
+/// Run the persistent stdin/stdout NDJSON read-only session with optional session-level `--chrome-flags`.
+pub async fn run_stdio_session_with_options(
+    default_home: Option<&Path>,
+    default_data_root: Option<&Path>,
+    default_chrome_flags: Option<&str>,
+) -> i32 {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    let mut line = String::new();
+    let mut raw_buf = Vec::with_capacity(4096);
 
     loop {
-        line.clear();
-        match reader.read_line(&mut line) {
-            Ok(0) => return 0,
-            Ok(_) => {}
+        let line = match read_bounded_line(&mut reader, &mut raw_buf, MAX_STDIO_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => return 0,
+            Ok(BoundedLine::TooLong) => {
+                let mut doudou_err = DoudouError::new(
+                    "INVALID_REQUEST",
+                    format!(
+                        "Stdio NDJSON request line exceeded maximum size ({MAX_STDIO_LINE_BYTES} bytes)."
+                    ),
+                );
+                doudou_err.exit_code = 2;
+                let resp = error_response(&Value::Null, None, &doudou_err);
+                if let Ok(encoded) = serde_json::to_string(&resp)
+                    && (writeln!(writer, "{encoded}").is_err() || writer.flush().is_err())
+                {
+                    return 0;
+                }
+                continue;
+            }
+            Ok(BoundedLine::Line) => match std::str::from_utf8(&raw_buf) {
+                Ok(s) => s,
+                Err(err) => {
+                    let mut doudou_err = DoudouError::new(
+                        "INVALID_JSON",
+                        format!("Stdio NDJSON request line is not valid UTF-8: {err}"),
+                    );
+                    doudou_err.exit_code = 2;
+                    let resp = error_response(&Value::Null, None, &doudou_err);
+                    if let Ok(encoded) = serde_json::to_string(&resp)
+                        && (writeln!(writer, "{encoded}").is_err() || writer.flush().is_err())
+                    {
+                        return 0;
+                    }
+                    continue;
+                }
+            },
             Err(err) => {
                 let doudou_err =
                     DoudouError::new("IO_ERROR", format!("Failed reading stdio request: {err}"));
@@ -281,7 +409,7 @@ pub async fn run_stdio_session(
                 }
                 return doudou_err.exit_code;
             }
-        }
+        };
 
         let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
@@ -292,7 +420,15 @@ pub async fn run_stdio_session(
             Ok(raw) => {
                 let preserved_id = raw.get("id").cloned().unwrap_or(Value::Null);
                 match serde_json::from_value::<StdioRequest>(raw) {
-                    Ok(req) => execute_stdio_request(req, default_home, default_data_root).await,
+                    Ok(req) => {
+                        execute_stdio_request_with_options(
+                            req,
+                            default_home,
+                            default_data_root,
+                            default_chrome_flags,
+                        )
+                        .await
+                    }
                     Err(err) => {
                         let mut doudou_err = DoudouError::new(
                             "INVALID_REQUEST",
@@ -455,5 +591,180 @@ mod tests {
         ])
         .expect("parse chat send");
         assert!(!is_stdio_read_only(&send_cli.command));
+
+        let watch_once = Cli::try_parse_from(["doudou", "chat", "watch", "--profile", "work"])
+            .expect("parse chat watch");
+        assert!(is_stdio_read_only(&watch_once.command));
+
+        let watch_follow =
+            Cli::try_parse_from(["doudou", "chat", "watch", "--profile", "work", "--follow"])
+                .expect("parse chat watch --follow");
+        assert!(!is_stdio_read_only(&watch_follow.command));
+
+        // `--conversation` on page-doctor / chat diagnose clicks DOM and must be blocked in stdio.
+        let diagnose_conv = Cli::try_parse_from([
+            "doudou",
+            "chat",
+            "diagnose",
+            "--profile",
+            "work",
+            "--conversation",
+            "Alpha",
+        ])
+        .expect("parse chat diagnose --conversation");
+        assert!(!is_stdio_read_only(&diagnose_conv.command));
+
+        let page_doc_conv = Cli::try_parse_from([
+            "doudou",
+            "page-doctor",
+            "--profile",
+            "work",
+            "--conversation",
+            "Alpha",
+        ])
+        .expect("parse page-doctor --conversation");
+        assert!(!is_stdio_read_only(&page_doc_conv.command));
+
+        // Root overview request (`args: []`) succeeds with exit_code 0.
+        let root_resp = execute_stdio_request(
+            StdioRequest {
+                id: json!("root-overview"),
+                args: vec![],
+                home: None,
+                data_root: None,
+            },
+            Some(&home),
+            Some(&data_root),
+        )
+        .await;
+        assert_eq!(root_resp["ok"], json!(true));
+        assert_eq!(root_resp["exit_code"], json!(0));
+        assert!(
+            root_resp["result"]["output"]
+                .as_str()
+                .unwrap_or("")
+                .contains("doudou")
+        );
+
+        // `read_bounded_line` rejects oversized lines without corrupting subsequent lines.
+        let mut cursor = std::io::Cursor::new("0123456789ABCDEF\n{\"id\":2}\n");
+        let mut buf = Vec::new();
+        assert!(matches!(
+            read_bounded_line(&mut cursor, &mut buf, 8).unwrap(),
+            BoundedLine::TooLong
+        ));
+        assert!(matches!(
+            read_bounded_line(&mut cursor, &mut buf, 64).unwrap(),
+            BoundedLine::Line
+        ));
+        assert_eq!(std::str::from_utf8(&buf).unwrap(), "{\"id\":2}");
+
+        // Read-only mix queries are permitted in `doudou stdio`; all mix mutations are blocked.
+        for allowed in [
+            vec!["doudou", "video", "mixes", "--profile", "work", "--all"],
+            vec![
+                "doudou",
+                "video",
+                "mix-detail",
+                "--profile",
+                "work",
+                "--mix-id",
+                "7720",
+            ],
+            vec![
+                "doudou",
+                "video",
+                "mix-items",
+                "--profile",
+                "work",
+                "--mix-name",
+                "攻略",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(allowed).expect("parse read-only mix cmd");
+            assert!(is_stdio_read_only(&parsed.command));
+        }
+        for blocked in [
+            vec![
+                "doudou",
+                "video",
+                "mix-create",
+                "--profile",
+                "work",
+                "--title",
+                "测试合集",
+            ],
+            vec![
+                "doudou",
+                "video",
+                "mix-update",
+                "--profile",
+                "work",
+                "--mix-id",
+                "7720",
+                "--title",
+                "新名字",
+            ],
+            vec![
+                "doudou",
+                "video",
+                "mix-items-edit",
+                "--profile",
+                "work",
+                "--mix-id",
+                "7720",
+                "--add",
+                "7301",
+            ],
+            vec![
+                "doudou",
+                "video",
+                "mix-reorder",
+                "--profile",
+                "work",
+                "--mix-id-a",
+                "1",
+                "--mix-id-b",
+                "2",
+            ],
+            vec![
+                "doudou",
+                "video",
+                "mix-delete",
+                "--profile",
+                "work",
+                "--mix-id",
+                "7720",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(blocked).expect("parse write mix cmd");
+            assert!(!is_stdio_read_only(&parsed.command));
+        }
+
+        // Session-level `--chrome-flags` (including forbidden `--enable-automation`) propagates to requests.
+        let blocked_flag_resp = execute_stdio_request_with_options(
+            StdioRequest {
+                id: json!("flags-prop"),
+                args: vec!["doctor".to_owned(), "--launch-probe".to_owned()],
+                home: None,
+                data_root: None,
+            },
+            Some(&home),
+            Some(&data_root),
+            Some("--enable-automation"),
+        )
+        .await;
+        assert_eq!(blocked_flag_resp["ok"], json!(true));
+        assert_eq!(blocked_flag_resp["result"]["ok"], json!(false));
+        assert_eq!(blocked_flag_resp["result"]["status"], json!("degraded"));
+        assert!(
+            blocked_flag_resp["result"]["chrome"]["extra_flags"]
+                .as_array()
+                .is_some_and(|flags| flags.contains(&json!("--enable-automation")))
+        );
+        assert_eq!(
+            blocked_flag_resp["result"]["launch_probe"]["error_code"],
+            json!("CHROME_STEALTH_VIOLATION")
+        );
     }
 }

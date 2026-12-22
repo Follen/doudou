@@ -290,7 +290,23 @@ pub async fn ui_probe(
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    if exercise.is_some()
+        && params["domain"]
+            .as_str()
+            .is_some_and(|d| !d.trim().is_empty() && d.trim() != "chat")
+    {
+        return Err(DoudouError::new(
+            "INVALID_PARAMS",
+            "--conversation exercise is only supported on the chat tab domain.",
+        ));
+    }
     let mut guard = session.lock().await;
+    if exercise.is_some() && guard.domain() != doudou_cdp::TabDomain::Chat {
+        return Err(DoudouError::new(
+            "INVALID_PARAMS",
+            "--conversation exercise requires a TabDomain::Chat session handle.",
+        ));
+    }
     if exercise.is_some()
         && !guard
             .ensure_page()
@@ -317,8 +333,9 @@ pub async fn ui_probe(
         let heading_visible = nodes
             .iter()
             .any(|n| !n.ignored && n.role == "heading" && n.name.trim() == name);
+        let composer_visible = nodes.iter().any(|n| !n.ignored && n.role == "textbox");
         json!({"capability": "chat.conversation.open", "conversation": name, "dom_operations": 1,
-            "clicked": true, "selected": heading_visible.then_some(true)})
+            "clicked": true, "selected": (heading_visible || composer_visible).then_some(true)})
     } else {
         Value::Null
     };
@@ -384,7 +401,7 @@ pub async fn ui_probe(
         || bdms_present == Some(false);
     let record = json!({
         "schema": "doudou.page-doctor.v1", "completed_at": utc_now(), "profile_id": profile,
-        "ready": { "status": "ready", "login": login, "page_url": status.page_url, "initialization_count": status.context_generation },
+        "ready": { "status": "ready", "login": login, "page_url": status.page_url, "initialization_count": status.context_generation, "tabs": status.tabs },
         "page": { "url_path": shape["url_path"] }, "exercise": exercise, "exercise_result": exercise_result,
         "stealth": { "webdriver_hidden": webdriver_hidden, "runtime_enable_used": false },
         "protocol": { "bdms_present": bdms_present, "bdms_observation_world": "isolated",
@@ -409,9 +426,13 @@ pub async fn ui_probe(
 }
 
 // A row can carry its accessible name directly or expose the name in a descendant.
+// Modern Douyin `/chat` (VMOK IM module) renders `[data-e2e="conversation-item"]` as
+// generic divs without `role="listitem"`, so fall back to a unique visible `StaticText`
+// label node when no ARIA listitem ancestor matches.
 fn conversation_row(nodes: &[AxNode], name: &str) -> Result<i64> {
     let by_id: BTreeMap<_, _> = nodes.iter().map(|n| (n.node_id.as_str(), n)).collect();
-    let mut matches = BTreeSet::new();
+    let mut aria_matches = BTreeSet::new();
+    let mut text_matches = BTreeSet::new();
     for label in nodes.iter().filter(|n| !n.ignored && n.name.trim() == name) {
         let mut candidate = Some(label);
         while let Some(n) = candidate {
@@ -420,7 +441,7 @@ fn conversation_row(nodes: &[AxNode], name: &str) -> Result<i64> {
                     && !n.disabled
                     && let Some(id) = n.backend_dom_node_id
                 {
-                    matches.insert(id);
+                    aria_matches.insert(id);
                 }
                 break;
             }
@@ -429,7 +450,25 @@ fn conversation_row(nodes: &[AxNode], name: &str) -> Result<i64> {
                 .as_ref()
                 .and_then(|id| by_id.get(id.as_str()).copied());
         }
+        if label.role == "StaticText"
+            && !label.disabled
+            && let Some(id) = label.backend_dom_node_id.or_else(|| {
+                label
+                    .parent_id
+                    .as_deref()
+                    .and_then(|pid| by_id.get(pid))
+                    .filter(|p| !p.ignored && !p.disabled)
+                    .and_then(|p| p.backend_dom_node_id)
+            })
+        {
+            text_matches.insert(id);
+        }
     }
+    let matches = if aria_matches.is_empty() {
+        text_matches
+    } else {
+        aria_matches
+    };
     if matches.len() == 1
         && let Some(id) = matches.first()
     {
@@ -611,7 +650,8 @@ fn load_baseline_report(
     report_root: &Path,
 ) -> Result<Option<Value>> {
     if let Some(raw) = baseline.map(str::trim).filter(|s| !s.is_empty()) {
-        let path = data_root.join(raw);
+        let expanded = doudou_core::expand_tilde(Path::new(raw));
+        let path = data_root.join(expanded);
         if !path.is_file() {
             return Err(DoudouError::new(
                 "IO_ERROR",
@@ -798,5 +838,32 @@ mod tests {
         )
         .expect_err("malformed non-64-hex script_set_sha256 must fail");
         assert_eq!(corrupt_err.code, "INVALID_JSON");
+    }
+
+    #[test]
+    fn conversation_row_resolves_aria_and_static_text_rows_and_rejects_ambiguity() {
+        use doudou_cdp::parse_ax_tree_nodes;
+
+        let aria = parse_ax_tree_nodes(&json!({"nodes":[
+            {"nodeId":"1","role":{"value":"list"}},
+            {"nodeId":"2","role":{"value":"listitem"},"parentId":"1","backendDOMNodeId":10},
+            {"nodeId":"3","role":{"value":"StaticText"},"name":{"value":"Alpha Team"},"parentId":"2","backendDOMNodeId":11}
+        ]}));
+        assert_eq!(conversation_row(&aria, "Alpha Team").unwrap(), 10);
+
+        let generic = parse_ax_tree_nodes(&json!({"nodes":[
+            {"nodeId":"1","role":{"value":"generic"},"backendDOMNodeId":20},
+            {"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Alpha Team"},"parentId":"1","backendDOMNodeId":21},
+            {"nodeId":"3","role":{"value":"InlineTextBox"},"name":{"value":"Alpha Team"},"parentId":"2"}
+        ]}));
+        assert_eq!(conversation_row(&generic, "Alpha Team").unwrap(), 21);
+
+        let dup = parse_ax_tree_nodes(&json!({"nodes":[
+            {"nodeId":"1","role":{"value":"StaticText"},"name":{"value":"Alpha Team"},"backendDOMNodeId":31},
+            {"nodeId":"2","role":{"value":"StaticText"},"name":{"value":"Alpha Team"},"backendDOMNodeId":32}
+        ]}));
+        let err = conversation_row(&dup, "Alpha Team").unwrap_err();
+        assert_eq!(err.code, "PAGE_ADAPTER_DRIFTED");
+        assert_eq!(err.details.unwrap()["match_count"], 2);
     }
 }

@@ -4,7 +4,7 @@
 //! uses `Page.createIsolatedWorld` (`"doudou_isolated"`) or direct `Runtime.evaluate` with
 //! `awaitPromise: true, returnByValue: true` without enabling runtime inspection domains.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -533,9 +533,41 @@ pub struct CapturedNetworkExchange {
     pub timestamp: String,
 }
 
+/// One captured WebSocket frame received via CDP `Network.webSocketFrameReceived`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedWebSocketFrame {
+    /// CDP WebSocket `requestId`.
+    pub request_id: String,
+    /// WebSocket URL recorded from `Network.webSocketCreated` (may be empty if created before capture).
+    pub url: String,
+    /// WebSocket opcode (`1` = text, `2` = binary).
+    pub opcode: u8,
+    /// Raw decoded payload bytes (`BASE64` decoded for binary frames, UTF-8 bytes for text frames).
+    pub payload: Vec<u8>,
+    /// UTC timestamp when captured.
+    pub timestamp: String,
+}
+
 /// Maximum cumulative request+response body bytes retained in [`NetworkCaptureBuffer`]
 /// before trimming bodies from the oldest captured exchanges.
 const MAX_CAPTURE_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CAPTURED_EXCHANGES: usize = 4096;
+const MAX_CAPTURE_WS_FRAMES: usize = 2048;
+
+/// Result of reading WebSocket frames from [`NetworkCaptureBuffer::ws_frames_since_checked`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsFrameBatch {
+    /// Next monotonic sequence cursor to pass into the subsequent call.
+    pub next_cursor: u64,
+    /// Oldest sequence number still retained in the ring buffer (or `next_cursor` if empty).
+    pub oldest_cursor: u64,
+    /// `true` when frames at or after the requested cursor were evicted before being read.
+    pub gap_detected: bool,
+    /// Cumulative count of WebSocket frames evicted by ring-buffer overflow.
+    pub dropped_frames: u64,
+    /// Captured frames with sequence `>= cursor`, paired with their monotonic sequence number.
+    pub frames: Vec<(u64, CapturedWebSocketFrame)>,
+}
 
 #[derive(Debug, Default)]
 struct CaptureBufferInner {
@@ -544,7 +576,13 @@ struct CaptureBufferInner {
     index_by_id: HashMap<String, usize>,
     total_body_bytes: usize,
     trim_cursor: usize,
+    preserved_im_init_idx: Option<usize>,
     generation: u64,
+    ws_frames: Vec<(u64, CapturedWebSocketFrame)>,
+    next_ws_seq: u64,
+    ws_seq_source: Option<Arc<AtomicU64>>,
+    ws_dropped_count: u64,
+    active_ws_urls: BTreeMap<String, String>,
 }
 
 impl CaptureBufferInner {
@@ -553,12 +591,40 @@ impl CaptureBufferInner {
             + exchange.response_body.as_ref().map_or(0, Vec::len)
     }
 
+    fn is_im_init_exchange(ex: &CapturedNetworkExchange) -> bool {
+        (ex.url.contains("/v1/message/get_message_by_init")
+            || ex.url.contains("/v2/message/get_by_user_init"))
+            && ex.status == Some(200)
+            && ex.request_body.is_some()
+            && ex.response_body.is_some()
+    }
+
     fn trim_oldest_bodies(&mut self, protect_idx: usize) {
+        let latest_im_init_idx = self.exchanges.iter().rposition(Self::is_im_init_exchange);
+        if let Some(prev_idx) = self.preserved_im_init_idx
+            && Some(prev_idx) != latest_im_init_idx
+            && prev_idx != protect_idx
+            && prev_idx < self.trim_cursor
+            && let Some(item) = self.exchanges.get_mut(prev_idx)
+        {
+            let freed = Self::body_bytes(item);
+            if freed > 0 {
+                item.request_body = None;
+                item.response_body = None;
+                self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
+            }
+        }
+        self.preserved_im_init_idx = latest_im_init_idx;
+
         while self.total_body_bytes > MAX_CAPTURE_BODY_BYTES
             && self.trim_cursor < self.exchanges.len()
         {
             if self.trim_cursor == protect_idx {
                 break;
+            }
+            if Some(self.trim_cursor) == latest_im_init_idx {
+                self.trim_cursor += 1;
+                continue;
             }
             let item = &mut self.exchanges[self.trim_cursor];
             let freed = Self::body_bytes(item);
@@ -568,6 +634,40 @@ impl CaptureBufferInner {
                 self.total_body_bytes = self.total_body_bytes.saturating_sub(freed);
             }
             self.trim_cursor += 1;
+        }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.exchanges.len() <= MAX_CAPTURED_EXCHANGES {
+            return;
+        }
+        let keep_tail = MAX_CAPTURED_EXCHANGES / 2;
+        let split_at = self.exchanges.len().saturating_sub(keep_tail);
+        let latest_im_init_idx = self.exchanges.iter().rposition(Self::is_im_init_exchange);
+
+        let mut new_exchanges = Vec::with_capacity(keep_tail + 1);
+        let mut new_updated_at = Vec::with_capacity(keep_tail + 1);
+        if let Some(init_idx) = latest_im_init_idx
+            && init_idx < split_at
+        {
+            new_exchanges.push(self.exchanges[init_idx].clone());
+            new_updated_at.push(self.updated_at[init_idx]);
+        }
+        new_exchanges.extend(self.exchanges.drain(split_at..));
+        new_updated_at.extend(self.updated_at.drain(split_at..));
+
+        self.exchanges = new_exchanges;
+        self.updated_at = new_updated_at;
+        self.index_by_id.clear();
+        self.total_body_bytes = 0;
+        self.trim_cursor = 0;
+        self.preserved_im_init_idx = None;
+        for (idx, ex) in self.exchanges.iter().enumerate() {
+            self.index_by_id.insert(ex.request_id.clone(), idx);
+            self.total_body_bytes = self.total_body_bytes.saturating_add(Self::body_bytes(ex));
+            if Self::is_im_init_exchange(ex) {
+                self.preserved_im_init_idx = Some(idx);
+            }
         }
     }
 }
@@ -583,6 +683,123 @@ impl NetworkCaptureBuffer {
     /// Create an empty capture buffer.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record an active WebSocket connection opened by the page (`Network.webSocketCreated`).
+    pub fn record_ws_created(&self, request_id: impl Into<String>, url: impl Into<String>) {
+        let mut guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.active_ws_urls.insert(request_id.into(), url.into());
+    }
+
+    /// Remove a closed WebSocket connection (`Network.webSocketClosed`).
+    pub fn record_ws_closed(&self, request_id: &str) {
+        let mut guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.active_ws_urls.remove(request_id);
+    }
+
+    /// Return the URLs of all currently tracked open WebSocket connections on this page.
+    pub fn active_ws_urls(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .expect("network capture lock poisoned")
+            .active_ws_urls
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Bind this buffer's WebSocket frame sequence numbers to a shared monotonic counter so
+    /// tab recreations within the same session never reset WS cursors backward.
+    pub fn bind_ws_sequence_counter(&self, counter: Arc<AtomicU64>) {
+        let mut guard = self.inner.lock().expect("network capture lock poisoned");
+        let current = counter.load(Ordering::SeqCst);
+        if guard.next_ws_seq > current {
+            counter.fetch_max(guard.next_ws_seq, Ordering::SeqCst);
+        } else {
+            guard.next_ws_seq = current;
+        }
+        guard.ws_seq_source = Some(counter);
+    }
+
+    /// Record one received WebSocket frame (bounded ring) and wake waiters.
+    pub fn push_ws_frame(&self, frame: CapturedWebSocketFrame) {
+        {
+            let mut guard = self.inner.lock().expect("network capture lock poisoned");
+            let seq = if let Some(ref counter) = guard.ws_seq_source {
+                let s = counter.fetch_add(1, Ordering::SeqCst);
+                guard.next_ws_seq = s.saturating_add(1);
+                s
+            } else {
+                let s = guard.next_ws_seq;
+                guard.next_ws_seq = guard.next_ws_seq.saturating_add(1);
+                s
+            };
+            guard.ws_frames.push((seq, frame));
+            if guard.ws_frames.len() > MAX_CAPTURE_WS_FRAMES {
+                let overflow = guard.ws_frames.len() - MAX_CAPTURE_WS_FRAMES;
+                guard.ws_frames.drain(..overflow);
+                guard.ws_dropped_count = guard.ws_dropped_count.saturating_add(overflow as u64);
+            }
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Return the current WebSocket frame sequence watermark.
+    pub fn ws_cursor(&self) -> u64 {
+        self.inner
+            .lock()
+            .expect("network capture lock poisoned")
+            .next_ws_seq
+    }
+
+    /// Return all captured WebSocket frames with sequence `>= cursor` and the new cursor.
+    pub fn ws_frames_since(&self, cursor: u64) -> (u64, Vec<CapturedWebSocketFrame>) {
+        let batch = self.ws_frames_since_checked(cursor);
+        let frames = batch.frames.into_iter().map(|(_, f)| f).collect();
+        (batch.next_cursor, frames)
+    }
+
+    /// Wake all tasks currently awaiting [`Self::wait_change`] or [`Self::wait_for`].
+    pub fn wake_waiters(&self) {
+        self.notify.notify_waiters();
+    }
+
+    /// Return all captured WebSocket frames with sequence `>= cursor`, along with ring-buffer
+    /// overflow / session-restart gap metadata so streaming consumers never drop frames silently.
+    pub fn ws_frames_since_checked(&self, cursor: u64) -> WsFrameBatch {
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        let oldest_cursor = guard
+            .ws_frames
+            .first()
+            .map_or(guard.next_ws_seq, |(seq, _)| *seq);
+        let cursor_ahead_of_session = cursor > guard.next_ws_seq;
+        let has_eviction_gap = oldest_cursor > cursor;
+        let effective_cursor = if cursor_ahead_of_session {
+            oldest_cursor
+        } else {
+            cursor
+        };
+        let gap_detected = cursor_ahead_of_session || has_eviction_gap;
+        let dropped_frames = if cursor_ahead_of_session {
+            cursor.saturating_sub(oldest_cursor)
+        } else if has_eviction_gap {
+            oldest_cursor.saturating_sub(cursor)
+        } else {
+            0
+        };
+        let frames = guard
+            .ws_frames
+            .iter()
+            .filter(|(seq, _)| *seq >= effective_cursor)
+            .cloned()
+            .collect();
+        WsFrameBatch {
+            next_cursor: guard.next_ws_seq,
+            oldest_cursor,
+            gap_detected,
+            dropped_frames,
+            frames,
+        }
     }
 
     /// Record or update an exchange by `request_id` in O(1) time and wake waiters.
@@ -608,6 +825,7 @@ impl NetworkCaptureBuffer {
                 idx
             };
             guard.trim_oldest_bodies(idx);
+            guard.compact_if_needed();
         }
         self.notify.notify_waiters();
     }
@@ -750,6 +968,7 @@ impl NetworkCaptureBuffer {
         guard.updated_at.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;
+        guard.preserved_im_init_idx = None;
         guard.generation = guard.generation.wrapping_add(1);
         std::mem::take(&mut guard.exchanges)
     }
@@ -762,12 +981,28 @@ impl NetworkCaptureBuffer {
         guard.index_by_id.clear();
         guard.total_body_bytes = 0;
         guard.trim_cursor = 0;
+        guard.preserved_im_init_idx = None;
         guard.generation = guard.generation.wrapping_add(1);
     }
 
     /// Wait until any capture upsert/update occurs or `timeout` elapses.
     pub async fn wait_change(&self, timeout: Duration) {
         let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let _ = tokio::time::timeout(timeout, notified).await;
+    }
+
+    /// Race-free WebSocket frame wait: registers the wakeup waiter *before* checking whether
+    /// `ws_cursor() > cursor` so frames arriving between `ws_frames_since_checked` and awaiting
+    /// can never miss a `notify_waiters()` signal.
+    pub async fn wait_ws_since(&self, cursor: u64, timeout: Duration) {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.ws_cursor() > cursor {
+            return;
+        }
         let _ = tokio::time::timeout(timeout, notified).await;
     }
 
@@ -780,6 +1015,8 @@ impl NetworkCaptureBuffer {
         let deadline = Instant::now() + timeout;
         loop {
             let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
                 let guard = self.inner.lock().expect("network capture lock poisoned");
                 if let Some(found) = guard.exchanges.iter().find(|item| predicate(item)) {
@@ -882,6 +1119,11 @@ pub trait CdpPageOps: Send + Sync {
     /// Access the active network capture buffer, if enabled.
     fn capture_buffer(&self) -> NetworkCaptureBuffer;
 
+    /// Return `true` when this page target or its underlying CDP transport has closed.
+    fn is_closed(&self) -> bool {
+        false
+    }
+
     /// Close this page target cleanly.
     async fn close(&self) -> Result<()>;
 }
@@ -898,6 +1140,8 @@ pub struct CdpConnection {
     events: broadcast::Sender<CdpEvent>,
     fetch_paused_tx: Arc<Mutex<Vec<mpsc::UnboundedSender<CdpEvent>>>>,
     closed: Arc<AtomicBool>,
+    browser_brand: Mutex<Option<crate::chrome::BrowserBrand>>,
+    headless_ua_override: OnceCell<Option<Value>>,
     reader_task: Mutex<Option<JoinHandle<()>>>,
     writer_task: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1032,9 +1276,44 @@ impl CdpConnection {
             events,
             fetch_paused_tx,
             closed,
+            browser_brand: Mutex::new(None),
+            headless_ua_override: OnceCell::new(),
             reader_task: Mutex::new(Some(reader_task)),
             writer_task: Mutex::new(Some(writer_task)),
         })
+    }
+
+    /// Record the discovered [`crate::chrome::BrowserBrand`] for accurate Client Hints brand lists.
+    pub(crate) fn set_browser_brand(&self, brand: crate::chrome::BrowserBrand) {
+        *self
+            .browser_brand
+            .lock()
+            .expect("browser_brand lock poisoned") = Some(brand);
+    }
+
+    async fn resolve_headless_ua_override(&self) -> Result<Option<Value>> {
+        self.headless_ua_override
+            .get_or_try_init(|| async {
+                let ver = self
+                    .send_command_with_timeout(
+                        "Browser.getVersion",
+                        json!({}),
+                        None,
+                        Duration::from_secs(2),
+                    )
+                    .await?;
+                let Some(raw_ua) = ver.get("userAgent").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                let product = ver.get("product").and_then(Value::as_str).unwrap_or("");
+                let brand_hint = *self
+                    .browser_brand
+                    .lock()
+                    .expect("browser_brand lock poisoned");
+                Ok(build_headless_ua_override(raw_ua, product, brand_hint))
+            })
+            .await
+            .cloned()
     }
 
     /// Subscribe to lossless `Fetch.requestPaused` events so broadcast lag can never stall Chrome.
@@ -1184,6 +1463,8 @@ impl Drop for CdpConnection {
 pub struct CdpBrowser {
     process: ChromeProcess,
     connection: Arc<CdpConnection>,
+    claimed_targets: Mutex<HashSet<String>>,
+    tab_open_lock: tokio::sync::Mutex<()>,
 }
 
 impl CdpBrowser {
@@ -1191,8 +1472,12 @@ impl CdpBrowser {
     pub async fn launch(options: crate::chrome::ChromeLaunchOptions) -> Result<Self> {
         let mut process = ChromeProcess::launch(options).await?;
         let ws_url = process.endpoint().ws_url.clone();
+        let brand = process.binary().brand;
         let connection = match CdpConnection::connect(&ws_url).await {
-            Ok(conn) => Arc::new(conn),
+            Ok(conn) => {
+                conn.set_browser_brand(brand);
+                Arc::new(conn)
+            }
             Err(err) => {
                 let _ = process.close().await;
                 return Err(err);
@@ -1201,6 +1486,8 @@ impl CdpBrowser {
         Ok(Self {
             process,
             connection,
+            claimed_targets: Mutex::new(HashSet::new()),
+            tab_open_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -1219,19 +1506,97 @@ impl CdpBrowser {
         &self.connection
     }
 
-    /// Attach to an existing page target or create a fresh `about:blank` page target.
+    /// Open a dedicated tab target: claims Chrome's initial unclaimed `about:blank` startup
+    /// page once, and creates independent `about:blank` targets via `Target.createTarget`
+    /// for all subsequent domain tabs.
+    pub async fn open_new_tab(&self) -> Result<CdpPage> {
+        let _open_guard = self.tab_open_lock.lock().await;
+        let targets_res = self
+            .connection
+            .send_command("Target.getTargets", json!({}), None)
+            .await?;
+        let unclaimed_blank = {
+            let mut claimed = self
+                .claimed_targets
+                .lock()
+                .expect("claimed_targets lock poisoned");
+            let candidate = targets_res
+                .get("targetInfos")
+                .and_then(Value::as_array)
+                .and_then(|infos| {
+                    infos.iter().find_map(|info| {
+                        let is_page = info.get("type").and_then(Value::as_str) == Some("page");
+                        let url = info.get("url").and_then(Value::as_str).unwrap_or("");
+                        let is_blank = url.is_empty() || url == "about:blank";
+                        let tid = info.get("targetId").and_then(Value::as_str)?;
+                        (is_page && is_blank && !claimed.contains(tid)).then(|| tid.to_owned())
+                    })
+                });
+            if let Some(ref tid) = candidate {
+                claimed.insert(tid.clone());
+            }
+            candidate
+        };
+
+        let target_id = if let Some(tid) = unclaimed_blank {
+            tid
+        } else {
+            let created = self
+                .connection
+                .send_command("Target.createTarget", json!({ "url": "about:blank" }), None)
+                .await?;
+            let tid = created
+                .get("targetId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    DoudouError::new(
+                        "CDP_TARGET_ERROR",
+                        "Target.createTarget response missing targetId.",
+                    )
+                })?;
+            self.claimed_targets
+                .lock()
+                .expect("claimed_targets lock poisoned")
+                .insert(tid.clone());
+            tid
+        };
+
+        match CdpPage::attach(Arc::clone(&self.connection), target_id.clone()).await {
+            Ok(page) => Ok(page),
+            Err(err) => {
+                self.release_target(&target_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Release a previously claimed `target_id` after closing or discarding a dead tab.
+    pub fn release_target(&self, target_id: &str) {
+        self.claimed_targets
+            .lock()
+            .expect("claimed_targets lock poisoned")
+            .remove(target_id);
+    }
+
+    /// Open or attach a fresh tab target (delegates to [`Self::open_new_tab`]).
     pub async fn open_page(&self) -> Result<CdpPage> {
-        CdpPage::attach_or_create(Arc::clone(&self.connection)).await
+        self.open_new_tab().await
     }
 
     /// Close the CDP connection and cleanly terminate the Chrome process.
     pub async fn close(&mut self) -> Result<()> {
-        let _ = self
+        let browser_closed = self
             .connection
             .send_command_with_timeout("Browser.close", json!({}), None, Duration::from_secs(3))
-            .await;
+            .await
+            .is_ok();
         self.connection.close();
-        self.process.close().await
+        if browser_closed {
+            self.process.close_gracefully(Duration::from_secs(5)).await
+        } else {
+            self.process.close().await
+        }
     }
 }
 
@@ -1254,6 +1619,7 @@ pub struct CdpPage {
     conn: Arc<CdpConnection>,
     target_id: String,
     session_id: String,
+    target_closed: Arc<AtomicBool>,
     main_frame_id: RwLock<String>,
     isolated_context_id: RwLock<Option<i64>>,
     dom_enabled: OnceCell<()>,
@@ -1262,6 +1628,275 @@ pub struct CdpPage {
     capture_started: AtomicBool,
     blocked_media: Arc<AtomicUsize>,
     background_tasks: Mutex<Vec<JoinHandle<()>>>,
+}
+
+/// Map a Windows NT build number to Chromium's official `Sec-CH-UA-Platform-Version` value
+/// (`content/common/user_agent.cc` / `base/win/windows_version.cc`), avoiding hardcoded `"15.0.0"`
+/// mismatches on Windows 10 or newer Windows 11 builds.
+pub(crate) fn windows_build_to_platform_version(build: u32) -> &'static str {
+    match build {
+        26100.. => "19.0.0",
+        22621..=26099 => "15.0.0",
+        22000..=22620 => "14.0.0",
+        19043..=21999 => "10.0.0",
+        19042 => "8.0.0",
+        19041 => "7.0.0",
+        18363 => "6.0.0",
+        18362 => "5.0.0",
+        17763 => "4.0.0",
+        _ => "",
+    }
+}
+
+pub(crate) fn normalize_macos_platform_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [major] => format!("{major}.0.0"),
+        [major, minor] => format!("{major}.{minor}.0"),
+        [major, minor, patch, ..] => format!("{major}.{minor}.{patch}"),
+        [] => String::new(),
+    }
+}
+
+pub(crate) fn normalize_linux_platform_version(raw: &str) -> String {
+    let prefix = raw
+        .trim()
+        .split(|c: char| !c.is_ascii_digit() && c != '.')
+        .next()
+        .unwrap_or("")
+        .trim_matches('.');
+    let parts: Vec<&str> = prefix
+        .split('.')
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect();
+    match parts.as_slice() {
+        [major] => format!("{major}.0.0"),
+        [major, minor] => format!("{major}.{minor}.0"),
+        [major, minor, patch, ..] => format!("{major}.{minor}.{patch}"),
+        [] => String::new(),
+    }
+}
+
+fn detect_os_platform_and_version() -> (&'static str, String) {
+    static CACHED: std::sync::OnceLock<(&'static str, String)> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if cfg!(windows) {
+                let mut cmd = std::process::Command::new("reg");
+                cmd.args([
+                    "query",
+                    r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion",
+                    "/v",
+                    "CurrentBuildNumber",
+                ]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                let version = cmd
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .and_then(|text| {
+                        text.lines()
+                            .find(|l| l.contains("CurrentBuildNumber"))
+                            .and_then(|l| l.split_whitespace().last())
+                            .and_then(|s| s.parse::<u32>().ok())
+                    })
+                    .map_or("", windows_build_to_platform_version)
+                    .to_owned();
+                ("Windows", version)
+            } else if cfg!(target_os = "macos") {
+                let version = std::process::Command::new("sw_vers")
+                    .arg("-productVersion")
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| normalize_macos_platform_version(&s))
+                    .unwrap_or_default();
+                ("macOS", version)
+            } else {
+                let version = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+                    .ok()
+                    .map(|s| normalize_linux_platform_version(&s))
+                    .unwrap_or_default();
+                ("Linux", version)
+            }
+        })
+        .clone()
+}
+
+/// Exact implementation of Chromium's `GenerateBrandVersionList` & `GetGreasedUserAgentBrandVersion`
+/// (`components/embedder_support/user_agent_utils.cc`, M105+ updated GREASE algorithm) so headless
+/// tabs starting on `about:blank` (`isSecureContext === false`, where `navigator.userAgentData`
+/// is hidden by `WebIDL`) emit 1:1 authentic `Sec-CH-UA` and `Sec-CH-UA-Full-Version-List` metadata.
+pub(crate) fn chromium_greased_brands(
+    major_seed: usize,
+    major_str: &str,
+    full_version: &str,
+    product_brand: Option<(&str, &str, &str)>,
+) -> (Vec<Value>, Vec<Value>) {
+    const GREASY_CHARS: [&str; 11] = [" ", "(", ":", "-", ".", "/", ")", ";", "=", "?", "_"];
+    const GREASED_VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS_3: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    const ORDERS_2: [[usize; 2]; 2] = [[0, 1], [1, 0]];
+
+    let grease_brand = format!(
+        "Not{}A{}Brand",
+        GREASY_CHARS[major_seed % GREASY_CHARS.len()],
+        GREASY_CHARS[(major_seed + 1) % GREASY_CHARS.len()],
+    );
+    let grease_major = GREASED_VERSIONS[major_seed % GREASED_VERSIONS.len()];
+    let grease_full = format!("{grease_major}.0.0.0");
+
+    if let Some((brand_name, brand_major, brand_full)) = product_brand {
+        let unshuffled_short = [
+            json!({ "brand": grease_brand, "version": grease_major }),
+            json!({ "brand": "Chromium", "version": major_str }),
+            json!({ "brand": brand_name, "version": brand_major }),
+        ];
+        let unshuffled_full = [
+            json!({ "brand": grease_brand, "version": grease_full }),
+            json!({ "brand": "Chromium", "version": full_version }),
+            json!({ "brand": brand_name, "version": brand_full }),
+        ];
+        let order = ORDERS_3[major_seed % ORDERS_3.len()];
+        let mut short_out = vec![Value::Null; 3];
+        let mut full_out = vec![Value::Null; 3];
+        for (src_idx, &dst_idx) in order.iter().enumerate() {
+            short_out[dst_idx] = unshuffled_short[src_idx].clone();
+            full_out[dst_idx] = unshuffled_full[src_idx].clone();
+        }
+        (short_out, full_out)
+    } else {
+        let unshuffled_short = [
+            json!({ "brand": grease_brand, "version": grease_major }),
+            json!({ "brand": "Chromium", "version": major_str }),
+        ];
+        let unshuffled_full = [
+            json!({ "brand": grease_brand, "version": grease_full }),
+            json!({ "brand": "Chromium", "version": full_version }),
+        ];
+        let order = ORDERS_2[major_seed % ORDERS_2.len()];
+        let mut short_out = vec![Value::Null; 2];
+        let mut full_out = vec![Value::Null; 2];
+        for (src_idx, &dst_idx) in order.iter().enumerate() {
+            short_out[dst_idx] = unshuffled_short[src_idx].clone();
+            full_out[dst_idx] = unshuffled_full[src_idx].clone();
+        }
+        (short_out, full_out)
+    }
+}
+
+fn extract_ua_token_version<'a>(ua: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = ua.split(prefix).nth(1)?;
+    let ver = rest.split_whitespace().next().unwrap_or("").trim();
+    (!ver.is_empty()).then_some(ver)
+}
+
+pub(crate) fn build_headless_ua_override(
+    raw_ua: &str,
+    product: &str,
+    brand_hint: Option<crate::chrome::BrowserBrand>,
+) -> Option<Value> {
+    if !raw_ua.contains("HeadlessChrome/") && !raw_ua.contains("HeadlessEdg/") {
+        return None;
+    }
+    let clean_ua = raw_ua
+        .replace("HeadlessChrome/", "Chrome/")
+        .replace("HeadlessEdg/", "Edg/");
+
+    let product_is_edge = product.starts_with("Edg/") || product.starts_with("HeadlessEdg/");
+    let chromium_full_ver = if product_is_edge {
+        None
+    } else {
+        product.split('/').nth(1).filter(|s| !s.is_empty())
+    }
+    .or_else(|| extract_ua_token_version(&clean_ua, "Chrome/"))
+    .or_else(|| product.split('/').nth(1).filter(|s| !s.is_empty()))
+    .unwrap_or("131.0.0.0");
+    let major_str = chromium_full_ver.split('.').next().unwrap_or("131");
+    let major_seed = major_str.parse::<usize>().unwrap_or(131);
+
+    let is_edge = brand_hint == Some(crate::chrome::BrowserBrand::Edge)
+        || product_is_edge
+        || clean_ua.contains("Edg/");
+    let product_brand = if is_edge {
+        let edge_full = if product_is_edge {
+            product.split('/').nth(1).filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+        .or_else(|| extract_ua_token_version(&clean_ua, "Edg/"))
+        .unwrap_or(chromium_full_ver);
+        let edge_major = edge_full.split('.').next().unwrap_or(major_str);
+        Some(("Microsoft Edge", edge_major, edge_full))
+    } else if brand_hint == Some(crate::chrome::BrowserBrand::Chromium) {
+        None
+    } else {
+        Some(("Google Chrome", major_str, chromium_full_ver))
+    };
+
+    let primary_full_ver = product_brand.map_or(chromium_full_ver, |(_, _, full)| full);
+    let (brands, full_version_list) =
+        chromium_greased_brands(major_seed, major_str, chromium_full_ver, product_brand);
+    let (platform, platform_version) = detect_os_platform_and_version();
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm"
+    } else {
+        "x86"
+    };
+    let wow64 = cfg!(all(windows, target_pointer_width = "32"))
+        && std::env::var_os("PROCESSOR_ARCHITEW6432").is_some();
+    let bitness = if cfg!(target_pointer_width = "64") || wow64 {
+        "64"
+    } else {
+        "32"
+    };
+
+    // Intentionally omit `acceptLanguage`: Chrome launches with `--lang=zh-CN` and natively
+    // generates `Accept-Language: zh-CN,zh;q=0.9`; passing `"zh-CN,zh;q=0.9"` into
+    // `Emulation.setUserAgentOverride` causes Chromium to append a duplicate `;q=0.9;q=0.9`.
+    Some(json!({
+        "userAgent": clean_ua,
+        "userAgentMetadata": {
+            "brands": brands,
+            "fullVersionList": full_version_list,
+            "fullVersion": primary_full_ver,
+            "platform": platform,
+            "platformVersion": platform_version,
+            "architecture": architecture,
+            "bitness": bitness,
+            "formFactors": ["Desktop"],
+            "model": "",
+            "mobile": false,
+            "wow64": wow64
+        }
+    }))
+}
+
+fn is_closed_target_cdp_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("session with given id not found")
+        || lower.contains("no target with given id")
+        || lower.contains("target closed")
+        || lower.contains("inspected target navigated or closed")
 }
 
 impl CdpPage {
@@ -1327,77 +1962,13 @@ impl CdpPage {
             })?;
 
         // Enable Page events only; NEVER call Runtime.enable or Console.enable.
+        // Do NOT inject `Object.defineProperty(navigator, 'webdriver', ...)` via
+        // `Page.addScriptToEvaluateOnNewDocument`: Chrome already launches with
+        // `--disable-blink-features=AutomationControlled` and without `--enable-automation`,
+        // so native `navigator.webdriver === false` on `Navigator.prototype` with zero
+        // synthetic own-property descriptor artifacts.
         conn.send_command("Page.enable", json!({}), Some(&session_id))
             .await?;
-
-        // Best-effort stealth document bootstrap to ensure navigator.webdriver stays undefined.
-        let _ = conn
-            .send_command(
-                "Page.addScriptToEvaluateOnNewDocument",
-                json!({
-                    "source": "try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (_) {}"
-                }),
-                Some(&session_id),
-            )
-            .await;
-
-        // Best-effort headless User-Agent + Sec-CH-UA sanitization so Douyin endpoints never see
-        // "HeadlessChrome" in HTTP headers or navigator.userAgentData.
-        if let Ok(ver) = conn
-            .send_command_with_timeout(
-                "Browser.getVersion",
-                json!({}),
-                None,
-                Duration::from_secs(2),
-            )
-            .await
-            && let Some(raw_ua) = ver.get("userAgent").and_then(Value::as_str)
-            && raw_ua.contains("HeadlessChrome/")
-        {
-            let clean_ua = raw_ua.replace("HeadlessChrome/", "Chrome/");
-            let full_ver = ver
-                .get("product")
-                .and_then(Value::as_str)
-                .and_then(|p| p.split('/').nth(1))
-                .unwrap_or("131.0.0.0");
-            let major = full_ver.split('.').next().unwrap_or("131");
-            let (platform, platform_version) = if cfg!(windows) {
-                ("Windows", "15.0.0")
-            } else if cfg!(target_os = "macos") {
-                ("macOS", "14.0.0")
-            } else {
-                ("Linux", "6.0.0")
-            };
-            let _ = conn
-                .send_command_with_timeout(
-                    "Emulation.setUserAgentOverride",
-                    json!({
-                        "userAgent": clean_ua,
-                        "acceptLanguage": "zh-CN,zh;q=0.9",
-                        "userAgentMetadata": {
-                            "brands": [
-                                { "brand": "Google Chrome", "version": major },
-                                { "brand": "Chromium", "version": major },
-                                { "brand": "Not_A Brand", "version": "24" }
-                            ],
-                            "fullVersionList": [
-                                { "brand": "Google Chrome", "version": full_ver },
-                                { "brand": "Chromium", "version": full_ver },
-                                { "brand": "Not_A Brand", "version": "24.0.0.0" }
-                            ],
-                            "fullVersion": full_ver,
-                            "platform": platform,
-                            "platformVersion": platform_version,
-                            "architecture": if cfg!(target_arch = "aarch64") { "arm" } else { "x86" },
-                            "model": "",
-                            "mobile": false
-                        }
-                    }),
-                    Some(&session_id),
-                    Duration::from_secs(2),
-                )
-                .await;
-        }
 
         let frame_tree = conn
             .send_command("Page.getFrameTree", json!({}), Some(&session_id))
@@ -1408,19 +1979,102 @@ impl CdpPage {
             .unwrap_or(&target_id)
             .to_owned();
 
-        Ok(Self {
+        let capture_buffer = NetworkCaptureBuffer::new();
+        let target_closed = Arc::new(AtomicBool::new(false));
+        let mut lifecycle_events = conn.subscribe();
+        let watched_target_id = target_id.clone();
+        let watched_session_id = session_id.clone();
+        let watched_closed = Arc::clone(&target_closed);
+        let watched_buffer = capture_buffer.clone();
+        let lifecycle_task = tokio::spawn(async move {
+            loop {
+                let event = match lifecycle_events.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        watched_closed.store(true, Ordering::SeqCst);
+                        watched_buffer.wake_waiters();
+                        break;
+                    }
+                };
+                let target_destroyed = event.method == "Target.targetDestroyed"
+                    && event.params.get("targetId").and_then(Value::as_str)
+                        == Some(watched_target_id.as_str());
+                let target_detached = event.method == "Target.detachedFromTarget"
+                    && (event.params.get("sessionId").and_then(Value::as_str)
+                        == Some(watched_session_id.as_str())
+                        || event.params.get("targetId").and_then(Value::as_str)
+                            == Some(watched_target_id.as_str()));
+                let inspector_detached = event.method == "Inspector.detached"
+                    && event.session_id.as_deref() == Some(watched_session_id.as_str());
+                if target_destroyed || target_detached || inspector_detached {
+                    watched_closed.store(true, Ordering::SeqCst);
+                    watched_buffer.wake_waiters();
+                    break;
+                }
+            }
+        });
+
+        let page = Self {
             conn,
             target_id,
             session_id,
+            target_closed,
             main_frame_id: RwLock::new(main_frame_id),
             isolated_context_id: RwLock::new(None),
             dom_enabled: OnceCell::new(),
-            capture_buffer: NetworkCaptureBuffer::new(),
+            capture_buffer,
             capture_patterns: Arc::new(Mutex::new(CapturePatternState::Unconfigured)),
             capture_started: AtomicBool::new(false),
             blocked_media: Arc::new(AtomicUsize::new(0)),
-            background_tasks: Mutex::new(Vec::new()),
-        })
+            background_tasks: Mutex::new(vec![lifecycle_task]),
+        };
+
+        // Apply headless User-Agent + Sec-CH-UA sanitization ONLY when Chrome's own UA
+        // contains `HeadlessChrome/` or `HeadlessEdg/`. Fail closed if a headless browser
+        // cannot apply the override so raw `HeadlessChrome/` never leaks onto the wire.
+        if let Some(ua_override) = page.conn.resolve_headless_ua_override().await? {
+            let apply = page
+                .conn
+                .send_command_with_timeout(
+                    "Emulation.setUserAgentOverride",
+                    ua_override.clone(),
+                    Some(&page.session_id),
+                    Duration::from_secs(2),
+                )
+                .await;
+            if let Err(err) = apply {
+                // Compatibility fallback for older Chromium (< M123) without `formFactors`.
+                let mut compat = ua_override;
+                if let Some(meta) = compat
+                    .get_mut("userAgentMetadata")
+                    .and_then(Value::as_object_mut)
+                {
+                    meta.remove("formFactors");
+                }
+                if let Err(retry_err) = page
+                    .conn
+                    .send_command_with_timeout(
+                        "Emulation.setUserAgentOverride",
+                        compat,
+                        Some(&page.session_id),
+                        Duration::from_secs(2),
+                    )
+                    .await
+                {
+                    page.abort_background_tasks();
+                    return Err(DoudouError::new(
+                        "CDP_STEALTH_VIOLATION",
+                        format!(
+                            "Failed applying headless User-Agent override ({}); retry failed: {}",
+                            err.message, retry_err.message
+                        ),
+                    ));
+                }
+            }
+        }
+
+        Ok(page)
     }
 
     /// Return the CDP target id.
@@ -1442,9 +2096,21 @@ impl CdpPage {
 
     /// Send a raw CDP command scoped to this page's flattened `sessionId`.
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
-        self.conn
+        match self
+            .conn
             .send_command(method, params, Some(&self.session_id))
             .await
+        {
+            Ok(val) => Ok(val),
+            Err(err) => {
+                if err.code == "CDP_DISCONNECTED"
+                    || (err.code == "CDP_COMMAND_ERROR" && is_closed_target_cdp_error(&err.message))
+                {
+                    self.target_closed.store(true, Ordering::SeqCst);
+                }
+                Err(err)
+            }
+        }
     }
 
     async fn ensure_isolated_world(&self) -> Result<i64> {
@@ -1663,7 +2329,7 @@ impl CdpPageOps for CdpPage {
 
     async fn current_url(&self) -> Result<String> {
         let val = self
-            .eval_json("window.location.href", EvalWorld::Main)
+            .eval_json("window.location.href", EvalWorld::Isolated)
             .await?;
         val.as_str().map(str::to_owned).ok_or_else(|| {
             DoudouError::new("CDP_EVAL_ERROR", "window.location.href was not a string.")
@@ -1671,7 +2337,9 @@ impl CdpPageOps for CdpPage {
     }
 
     async fn title(&self) -> Result<String> {
-        let val = self.eval_json("document.title", EvalWorld::Main).await?;
+        let val = self
+            .eval_json("document.title", EvalWorld::Isolated)
+            .await?;
         Ok(val.as_str().unwrap_or_default().to_owned())
     }
 
@@ -2091,6 +2759,7 @@ impl CdpPageOps for CdpPage {
 
         let task = tokio::spawn(async move {
             let mut tracked: HashMap<String, (String, u64)> = HashMap::new();
+            let mut ws_urls: HashMap<String, String> = HashMap::new();
             loop {
                 let event = match events.recv().await {
                     Ok(ev) => ev,
@@ -2101,6 +2770,63 @@ impl CdpPageOps for CdpPage {
                     continue;
                 }
                 match event.method.as_str() {
+                    "Network.webSocketCreated" => {
+                        if let (Some(req_id), Some(url)) = (
+                            event.params.get("requestId").and_then(Value::as_str),
+                            event.params.get("url").and_then(Value::as_str),
+                        ) {
+                            ws_urls.insert(req_id.to_owned(), url.to_owned());
+                            buffer.record_ws_created(req_id, url);
+                        }
+                    }
+                    "Network.webSocketClosed" => {
+                        if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
+                        {
+                            ws_urls.remove(req_id);
+                            buffer.record_ws_closed(req_id);
+                        }
+                    }
+                    "Network.webSocketFrameReceived" => {
+                        let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let url = ws_urls.get(req_id).cloned().unwrap_or_default();
+                        let opcode = event
+                            .params
+                            .pointer("/response/opcode")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as u8;
+                        let Some(data) = event
+                            .params
+                            .pointer("/response/payloadData")
+                            .and_then(Value::as_str)
+                        else {
+                            continue;
+                        };
+                        let interesting = url.is_empty()
+                            || url.contains("frontier-im")
+                            || url.contains("douyin.com")
+                            || matches_capture_state(&url, &patterns);
+                        if !interesting {
+                            continue;
+                        }
+                        let payload = if opcode == 2 {
+                            match BASE64.decode(data) {
+                                Ok(bytes) => bytes,
+                                Err(_) => continue,
+                            }
+                        } else {
+                            data.as_bytes().to_vec()
+                        };
+                        buffer.push_ws_frame(CapturedWebSocketFrame {
+                            request_id: req_id.to_owned(),
+                            url,
+                            opcode,
+                            payload,
+                            timestamp: utc_now(),
+                        });
+                    }
                     "Network.requestWillBeSent" => {
                         let Some(req_id) = event
                             .params
@@ -2135,6 +2861,12 @@ impl CdpPageOps for CdpPage {
                             .map(str::to_owned);
 
                         let buf_gen = buffer.generation();
+                        if tracked.len() >= 4096 {
+                            tracked.retain(|_, (_, g)| *g == buf_gen);
+                            if tracked.len() >= 4096 {
+                                tracked.clear();
+                            }
+                        }
                         tracked.insert(req_id.clone(), (url.clone(), buf_gen));
                         buffer.upsert(CapturedNetworkExchange {
                             request_id: req_id,
@@ -2213,6 +2945,12 @@ impl CdpPageOps for CdpPage {
                             });
                         }
                     }
+                    "Network.loadingFailed" => {
+                        if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
+                        {
+                            tracked.remove(req_id);
+                        }
+                    }
                     "Network.loadingFinished" => {
                         let Some(req_id) = event
                             .params
@@ -2223,13 +2961,12 @@ impl CdpPageOps for CdpPage {
                             continue;
                         };
                         let current_gen = buffer.generation();
-                        let Some((_, req_gen)) = tracked.get(&req_id) else {
+                        let Some((_, req_gen)) = tracked.remove(&req_id) else {
                             continue;
                         };
-                        if *req_gen != current_gen {
+                        if req_gen != current_gen {
                             continue;
                         }
-                        let req_gen = *req_gen;
                         let conn_clone = Arc::clone(&conn);
                         let sid = session_id.clone();
                         let buf = buffer.clone();
@@ -2377,7 +3114,13 @@ impl CdpPageOps for CdpPage {
         self.capture_buffer.clone()
     }
 
+    fn is_closed(&self) -> bool {
+        self.target_closed.load(Ordering::SeqCst) || self.conn.is_closed()
+    }
+
     async fn close(&self) -> Result<()> {
+        self.target_closed.store(true, Ordering::SeqCst);
+        self.capture_buffer.wake_waiters();
         self.abort_background_tasks();
         let _ = self
             .conn
@@ -2394,6 +3137,12 @@ impl CdpPageOps for CdpPage {
 
 impl CdpPage {
     async fn is_ready_state_satisfied(&self, wait: LoadWait, timeout: Duration) -> bool {
+        let Ok(ctx) = tokio::time::timeout(timeout, self.ensure_isolated_world()).await else {
+            return false;
+        };
+        let Ok(ctx_id) = ctx else {
+            return false;
+        };
         let Ok(result) = self
             .conn
             .send_command_with_timeout(
@@ -2402,12 +3151,14 @@ impl CdpPage {
                     "expression": "document.readyState",
                     "awaitPromise": false,
                     "returnByValue": true,
+                    "contextId": ctx_id,
                 }),
                 Some(&self.session_id),
                 timeout,
             )
             .await
         else {
+            self.invalidate_isolated_world().await;
             return false;
         };
         let state = result.pointer("/result/value").and_then(Value::as_str);
@@ -3160,5 +3911,332 @@ mod tests {
         assert_eq!(any_ex.response_body.as_deref(), Some(b"extra".as_slice()));
 
         page.close().await.expect("close");
+    }
+
+    #[test]
+    fn ws_ring_buffer_tracks_monotonic_cursor_gaps_and_active_urls() {
+        let buf = NetworkCaptureBuffer::new();
+        buf.record_ws_created("ws-1", "wss://frontier-im.douyin.com/ws/v2");
+        assert_eq!(
+            buf.active_ws_urls(),
+            vec!["wss://frontier-im.douyin.com/ws/v2".to_owned()]
+        );
+
+        for i in 0..(MAX_CAPTURE_WS_FRAMES as u64 + 5) {
+            buf.push_ws_frame(CapturedWebSocketFrame {
+                request_id: "ws-1".to_owned(),
+                url: "wss://frontier-im.douyin.com/ws/v2".to_owned(),
+                opcode: 2,
+                payload: vec![(i & 0xff) as u8],
+                timestamp: "2026-01-01T00:00:00Z".to_owned(),
+            });
+        }
+        // Clearing HTTP exchanges must NOT lose WS frames or reset WS sequence numbers.
+        buf.clear();
+
+        let batch = buf.ws_frames_since_checked(0);
+        assert!(batch.gap_detected);
+        assert_eq!(batch.dropped_frames, 5);
+        assert_eq!(batch.oldest_cursor, 5);
+        assert_eq!(batch.next_cursor, MAX_CAPTURE_WS_FRAMES as u64 + 5);
+        assert_eq!(batch.frames.len(), MAX_CAPTURE_WS_FRAMES);
+
+        // Reading from oldest_cursor onward has no gap.
+        let ok_batch = buf.ws_frames_since_checked(batch.oldest_cursor);
+        assert!(!ok_batch.gap_detected);
+
+        buf.record_ws_closed("ws-1");
+        assert_eq!(buf.active_ws_urls(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn windows_platform_version_mapping_and_chromium_grease_match_chromium() {
+        assert_eq!(windows_build_to_platform_version(26100), "19.0.0");
+        assert_eq!(windows_build_to_platform_version(22631), "15.0.0");
+        assert_eq!(windows_build_to_platform_version(22000), "14.0.0");
+        assert_eq!(windows_build_to_platform_version(19045), "10.0.0");
+        assert_eq!(windows_build_to_platform_version(19041), "7.0.0");
+        assert_eq!(windows_build_to_platform_version(10240), "");
+
+        // Verified 1:1 against real Chrome 159.0.8154.108 native userAgentData.
+        let (brands, full_list) = chromium_greased_brands(
+            159,
+            "159",
+            "159.0.8154.108",
+            Some(("Google Chrome", "159", "159.0.8154.108")),
+        );
+        assert_eq!(
+            brands,
+            vec![
+                json!({ "brand": "Google Chrome", "version": "159" }),
+                json!({ "brand": "Not/A)Brand", "version": "8" }),
+                json!({ "brand": "Chromium", "version": "159" }),
+            ]
+        );
+        assert_eq!(
+            full_list,
+            vec![
+                json!({ "brand": "Google Chrome", "version": "159.0.8154.108" }),
+                json!({ "brand": "Not/A)Brand", "version": "8.0.0.0" }),
+                json!({ "brand": "Chromium", "version": "159.0.8154.108" }),
+            ]
+        );
+
+        let override_payload = build_headless_ua_override(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/159.0.0.0 Safari/537.36",
+            "Chrome/159.0.8154.108",
+            Some(crate::chrome::BrowserBrand::Chrome),
+        )
+        .expect("headless UA must produce override");
+        assert_eq!(
+            override_payload["userAgent"],
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+        );
+        assert!(
+            override_payload.get("acceptLanguage").is_none(),
+            "must omit acceptLanguage to avoid Chromium duplicate ;q=0.9;q=0.9"
+        );
+        assert_eq!(
+            override_payload["userAgentMetadata"]["brands"],
+            json!(brands)
+        );
+        assert_eq!(
+            override_payload["userAgentMetadata"]["fullVersionList"],
+            json!(full_list)
+        );
+
+        // Non-headless UA produces None (zero unnecessary overrides in headed mode).
+        assert!(
+            build_headless_ua_override(
+                "Mozilla/5.0 Chrome/159.0.0.0 Safari/537.36",
+                "Chrome/159.0.8154.108",
+                Some(crate::chrome::BrowserBrand::Chrome),
+            )
+            .is_none()
+        );
+
+        // Edge headless UA keeps distinct Chromium vs Microsoft Edge full versions in fullVersionList.
+        let edge_override = build_headless_ua_override(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.6778.86 Safari/537.36 HeadlessEdg/131.0.2903.70",
+            "Edg/131.0.2903.70",
+            Some(crate::chrome::BrowserBrand::Edge),
+        )
+        .expect("headless Edge override");
+        assert_eq!(
+            edge_override["userAgentMetadata"]["formFactors"],
+            json!(["Desktop"])
+        );
+        let full_versions = edge_override["userAgentMetadata"]["fullVersionList"]
+            .as_array()
+            .expect("fullVersionList");
+        assert!(
+            full_versions
+                .iter()
+                .any(|b| b["brand"] == "Chromium" && b["version"] == "131.0.6778.86")
+        );
+        assert!(
+            full_versions
+                .iter()
+                .any(|b| b["brand"] == "Microsoft Edge" && b["version"] == "131.0.2903.70")
+        );
+
+        assert_eq!(normalize_macos_platform_version("14.6"), "14.6.0");
+        assert_eq!(normalize_macos_platform_version("15"), "15.0.0");
+        assert_eq!(
+            normalize_linux_platform_version("6.8.0-45-generic"),
+            "6.8.0"
+        );
+        assert_eq!(normalize_linux_platform_version("6.12-arch1"), "6.12.0");
+        assert_eq!(normalize_linux_platform_version("6-custom"), "6.0.0");
+    }
+
+    #[test]
+    fn capture_buffer_compacts_exchanges_preserves_latest_im_init_and_binds_monotonic_ws_seq() {
+        use std::sync::atomic::AtomicU64;
+
+        let shared_seq = Arc::new(AtomicU64::new(0));
+        let buf1 = NetworkCaptureBuffer::new();
+        buf1.bind_ws_sequence_counter(Arc::clone(&shared_seq));
+
+        buf1.upsert(CapturedNetworkExchange {
+            request_id: "im-1".into(),
+            url: "https://imapi.snssdk.com/v2/message/get_by_user_init?aid=6383".into(),
+            method: "POST".into(),
+            status: Some(200),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(vec![1, 2, 3]),
+            response_body: Some(vec![9; 64]),
+            resource_type: Some("XHR".into()),
+            mime_type: None,
+            timestamp: "t0".into(),
+        });
+        buf1.upsert(CapturedNetworkExchange {
+            request_id: "im-2".into(),
+            url: "https://imapi.snssdk.com/v2/message/get_by_user_init?aid=6383&retry=1".into(),
+            method: "POST".into(),
+            status: Some(200),
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+            request_body: Some(vec![4, 5, 6]),
+            response_body: Some(vec![7; 32]),
+            resource_type: Some("XHR".into()),
+            mime_type: None,
+            timestamp: "t1".into(),
+        });
+
+        for idx in 0..(MAX_CAPTURED_EXCHANGES + 32) {
+            buf1.upsert(CapturedNetworkExchange {
+                request_id: format!("req-{idx}"),
+                url: "https://www.douyin.com/aweme/v1/web/comment/list/".into(),
+                method: "GET".into(),
+                status: Some(200),
+                request_headers: BTreeMap::new(),
+                response_headers: BTreeMap::new(),
+                request_body: None,
+                response_body: None,
+                resource_type: Some("XHR".into()),
+                mime_type: None,
+                timestamp: "t2".into(),
+            });
+        }
+        assert!(buf1.len() <= MAX_CAPTURED_EXCHANGES);
+        let preserved = buf1
+            .find_rev_map(|ex| {
+                ex.url
+                    .contains("/v2/message/get_by_user_init")
+                    .then(|| ex.clone())
+            })
+            .expect("latest IM_INIT must survive compaction");
+        assert_eq!(preserved.request_id, "im-2");
+        assert_eq!(preserved.response_body.as_deref(), Some(&[7; 32][..]));
+
+        buf1.record_ws_created("ws-1", "wss://frontier-im.douyin.com/ws/v2");
+        for i in 0..3 {
+            buf1.push_ws_frame(CapturedWebSocketFrame {
+                request_id: "ws-1".into(),
+                url: "wss://frontier-im.douyin.com/ws/v2".into(),
+                opcode: 2,
+                payload: vec![i],
+                timestamp: "t".into(),
+            });
+        }
+        let poll1 = buf1.ws_frames_since_checked(0);
+        assert_eq!(poll1.next_cursor, 3);
+        assert!(!poll1.gap_detected);
+        assert_eq!(poll1.dropped_frames, 0);
+
+        // Simulate Chat tab recreation with a fresh NetworkCaptureBuffer sharing `shared_seq`:
+        // cursor 3 must NOT look like a prior-session high cursor, and new frames start at seq=3!
+        let buf2 = NetworkCaptureBuffer::new();
+        buf2.bind_ws_sequence_counter(Arc::clone(&shared_seq));
+        buf2.push_ws_frame(CapturedWebSocketFrame {
+            request_id: "ws-2".into(),
+            url: "wss://frontier-im.douyin.com/ws/v2".into(),
+            opcode: 2,
+            payload: vec![99],
+            timestamp: "t".into(),
+        });
+        let poll2 = buf2.ws_frames_since_checked(poll1.next_cursor);
+        assert_eq!(poll2.frames.len(), 1);
+        assert_eq!(poll2.frames[0].0, 3);
+        assert_eq!(poll2.next_cursor, 4);
+        assert!(!poll2.gap_detected);
+        assert_eq!(poll2.dropped_frames, 0);
+    }
+
+    #[tokio::test]
+    async fn page_attach_never_injects_webdriver_and_runs_url_title_ready_state_in_isolated_world()
+    {
+        type RecordedCall = (String, Option<i64>, Option<String>);
+        let recorded: Arc<Mutex<Vec<RecordedCall>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&recorded);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/stealth-test");
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let (mut sink, mut reader) = ws.split();
+            while let Some(Ok(Message::Text(text))) = reader.next().await {
+                let req: Value = serde_json::from_str(&text).expect("json");
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let ctx_id = req["params"].get("contextId").and_then(Value::as_i64);
+                let expr = req["params"]
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                rec_clone
+                    .lock()
+                    .expect("lock")
+                    .push((method.clone(), ctx_id, expr.clone()));
+
+                let result = match method.as_str() {
+                    "Target.attachToTarget" => json!({ "sessionId": "sid-stealth" }),
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "f1" } } }),
+                    "Browser.getVersion" => json!({
+                        "product": "Chrome/135.0.0.0",
+                        "userAgent": "Mozilla/5.0 Chrome/135.0.0.0 Safari/537.36"
+                    }),
+                    "Page.createIsolatedWorld" => json!({ "executionContextId": 99 }),
+                    "Runtime.evaluate" => match expr.as_deref() {
+                        Some("window.location.href") => {
+                            json!({ "result": { "type": "string", "value": "https://www.douyin.com/chat" } })
+                        }
+                        Some("document.title") => {
+                            json!({ "result": { "type": "string", "value": "抖音" } })
+                        }
+                        Some("document.readyState") => {
+                            json!({ "result": { "type": "string", "value": "complete" } })
+                        }
+                        _ => json!({ "result": { "type": "string", "value": "ok" } }),
+                    },
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": id, "result": result });
+                sink.send(Message::text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let conn = Arc::new(CdpConnection::connect(&ws_url).await.expect("connect"));
+        let page = CdpPage::attach(conn, "t1".into()).await.expect("attach");
+        assert_eq!(
+            page.current_url().await.unwrap(),
+            "https://www.douyin.com/chat"
+        );
+        assert_eq!(page.title().await.unwrap(), "抖音");
+        page.wait_for_load(LoadWait::Load, Duration::from_secs(2))
+            .await
+            .unwrap();
+        page.close().await.unwrap();
+
+        let calls = recorded.lock().expect("lock");
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _, _)| m == "Page.addScriptToEvaluateOnNewDocument"),
+            "must NOT inject navigator.webdriver via addScriptToEvaluateOnNewDocument"
+        );
+        assert!(
+            !calls
+                .iter()
+                .any(|(m, _, _)| m == "Emulation.setUserAgentOverride"),
+            "must NOT override UA when Browser.getVersion has no HeadlessChrome/"
+        );
+        for (method, ctx_id, expr) in calls.iter() {
+            if method == "Runtime.evaluate" {
+                assert_eq!(
+                    *ctx_id,
+                    Some(99),
+                    "Runtime.evaluate for {expr:?} must run in isolated world (contextId=99)"
+                );
+            }
+        }
     }
 }

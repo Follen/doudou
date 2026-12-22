@@ -66,6 +66,7 @@ fn comment_text_matches_with_image(actual: &str, planned: &str, has_image: bool)
 }
 
 fn fingerprint_comment_image(path: &Path, check_magic: bool) -> Result<Value> {
+    const MAX_COMMENT_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
     let missing = || {
         DoudouError::new(
             "IMAGE_NOT_FOUND",
@@ -76,8 +77,32 @@ fn fingerprint_comment_image(path: &Path, check_magic: bool) -> Result<Value> {
         )
     };
     let metadata = path.metadata().map_err(|_| missing())?;
-    if !metadata.is_file() || metadata.len() == 0 {
+    if !metadata.is_file() {
         return Err(missing());
+    }
+    if check_magic {
+        if metadata.len() == 0 {
+            return Err(missing());
+        }
+        if metadata.len() > MAX_COMMENT_IMAGE_BYTES {
+            return Err(DoudouError::new(
+                "IMAGE_TOO_LARGE",
+                format!(
+                    "Comment image exceeds 20 MiB ({} bytes > {} bytes).",
+                    metadata.len(),
+                    MAX_COMMENT_IMAGE_BYTES
+                ),
+            )
+            .with_details(json!({
+                "size_bytes": metadata.len(),
+                "max_bytes": MAX_COMMENT_IMAGE_BYTES,
+            })));
+        }
+    } else if metadata.len() == 0 || metadata.len() > MAX_COMMENT_IMAGE_BYTES {
+        return Ok(json!({
+            "sha256": "",
+            "size_bytes": metadata.len(),
+        }));
     }
     let format = if check_magic {
         let mut header = [0u8; 32];
@@ -148,10 +173,22 @@ pub fn verify_interaction_readback(
         (expected_cid.as_str(), None)
     };
     let expected_text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+    let has_image = payload
+        .get("image_path")
+        .or_else(|| payload.get("image"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+        || payload
+            .get("image_fingerprint")
+            .is_some_and(Value::is_object)
+        || result
+            .pointer("/created_comment/image_uri")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
     let text_match = matches.first().is_some_and(|m| {
         m.get("text")
             .and_then(Value::as_str)
-            .is_some_and(|actual| comment_text_matches(actual, expected_text))
+            .is_some_and(|actual| comment_text_matches_with_image(actual, expected_text, has_image))
     });
     let root_match = matches
         .first()
@@ -656,14 +693,23 @@ where
     .await;
 
     if let Err(err) = &outcome {
-        let terminal = if err.is_write_started() {
+        let known_business_failure = matches!(
+            err.code.as_str(),
+            "VIDEO_WRITE_FAILED" | "CREATOR_AUTH_UNAVAILABLE" | "CREATOR_COMMENTS_FAILED"
+        ) && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("result_known"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let terminal = if err.is_write_started() && !known_business_failure {
             TerminalPlanStatus::Unknown
         } else {
             TerminalPlanStatus::Failed
         };
         complete_plan(home, data_root, profile, &plan.plan_id, terminal, None).map_err(
             |save_err| {
-                if err.is_write_started() {
+                if err.is_write_started() && !known_business_failure {
                     save_err.mark_write_started()
                 } else {
                     save_err
@@ -777,6 +823,8 @@ async fn upload_comment_image(
 
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|_| DoudouError::new("UPLOAD_FAILED", "Cannot initialize upload client."))?;
     let committed =
@@ -902,6 +950,16 @@ fn finalize_comment_write_result(
     Ok(result)
 }
 
+fn mark_started_unless_known_rejection(err: DoudouError) -> DoudouError {
+    let known = err
+        .details
+        .as_ref()
+        .and_then(|d| d.get("result_known"))
+        .and_then(Value::as_bool)
+        == Some(true);
+    if known { err } else { err.mark_write_started() }
+}
+
 async fn submit_creator_comment_interaction(
     session: &mut ChromeSession,
     plan: &WritePlan,
@@ -1006,7 +1064,7 @@ async fn submit_creator_comment_interaction(
             response_headers: Some(&response.headers),
         },
     )
-    .map_err(DoudouError::mark_write_started)?;
+    .map_err(mark_started_unless_known_rejection)?;
 
     finalize_comment_write_result(
         &plan.plan_id,
@@ -1028,6 +1086,7 @@ struct WebInteractionSpec<'a> {
 
 async fn submit_interaction(
     session: &mut ChromeSession,
+    creator_session: Option<&Arc<AsyncMutex<ChromeSession>>>,
     plan: &WritePlan,
     endpoints_override: Option<&VodUploadEndpoints>,
 ) -> Result<Value> {
@@ -1085,12 +1144,20 @@ async fn submit_interaction(
                 "https://creator.douyin.com/creator-micro/interactive/comment",
             )
             .await?;
+        session.ensure_web_write_ready().await?;
         let base_url = format!("https://creator.douyin.com{path}");
         let csrf = session.fetch_csrf_token(&base_url).await?;
-        let post_url = format!("{base_url}?aid=2906&channel_id=618&device_platform=webapp");
+        let mut post_url = Url::parse(&base_url).expect("valid creator url");
+        post_url.query_pairs_mut().extend_pairs([
+            ("cids", cid.as_str()),
+            ("need_block", "true"),
+            ("channel_id", "618"),
+            ("aid", "2906"),
+            ("device_platform", "webapp"),
+        ]);
         let body = json!({ "cids": cid, "need_block": true }).to_string();
         let response = session
-            .post_json_with_csrf(&post_url, &body, &csrf)
+            .post_json_with_csrf(post_url.as_str(), &body, &csrf)
             .await
             .map_err(DoudouError::mark_write_started)?;
         let parsed = parse_page_write_response_with_context(
@@ -1102,7 +1169,7 @@ async fn submit_interaction(
                 response_headers: Some(&response.headers),
             },
         )
-        .map_err(DoudouError::mark_write_started)?;
+        .map_err(mark_started_unless_known_rejection)?;
         if parsed
             .get("status_code")
             .or_else(|| parsed.get("statusCode"))
@@ -1115,6 +1182,24 @@ async fn submit_interaction(
             )
             .mark_write_started());
         }
+        if let Some(results) = parsed.get("delete_result").and_then(Value::as_array)
+            && !results.is_empty()
+            && !results.iter().any(|entry| {
+                entry
+                    .get("result")
+                    .is_some_and(doudou_protocol::creator_bool)
+            })
+        {
+            return Err(DoudouError::new(
+                "VIDEO_WRITE_FAILED",
+                "Creator Studio reported that comment deletion did not succeed.",
+            )
+            .with_details(json!({
+                "comment_id": cid,
+                "delete_result": results,
+                "result_known": true,
+            })));
+        }
         return Ok(json!({
             "status": "deleted",
             "blocked": true,
@@ -1122,6 +1207,7 @@ async fn submit_interaction(
             "target": { "aweme_id": aweme_id, "comment_id": cid, "block": true },
             "dom_operations": 0,
             "protocol_direct": true,
+            "write_origin": "creator_studio",
             "verification": {
                 "passed": true,
                 "network_business_status": 0,
@@ -1155,27 +1241,55 @@ async fn submit_interaction(
         ));
     }
 
-    // Fast creator-owned comment write path: when already on Creator Studio and the active
-    // creator session owns the target `sec_uid` (verified read-only via `creator_user_info`),
-    // submit text comment create/reply/like directly through Creator Studio's Janus API.
+    // Fast creator-owned comment write path: when Creator Studio tab is already open (or the
+    // active single-page session is on `creator.douyin.com`) and owns the target `sec_uid`
+    // (verified read-only via `creator_user_info`), submit text comment create/reply/like
+    // directly through Creator Studio's Janus API without touching `www.douyin.com`.
     if matches!(
         operation,
         "video.comment.create" | "video.comment.reply" | "video.comment.like"
     ) && image_path.is_none()
     {
         let plan_sec_uid = payload["sec_uid"].as_str().unwrap_or("").trim();
-        if !plan_sec_uid.is_empty()
-            && session
+        if !plan_sec_uid.is_empty() {
+            if session
                 .ensure_page()
                 .await?
                 .current_url()
                 .await?
                 .starts_with("https://creator.douyin.com/")
-            && creator_session_sec_uid(session)
-                .await
-                .is_some_and(|creator_uid| creator_uid == plan_sec_uid)
-        {
-            return submit_creator_comment_interaction(session, plan, aweme_id, &cid, text).await;
+                && creator_session_sec_uid(session)
+                    .await
+                    .is_some_and(|creator_uid| creator_uid == plan_sec_uid)
+            {
+                return submit_creator_comment_interaction(session, plan, aweme_id, &cid, text)
+                    .await;
+            }
+            if session.domain() != doudou_cdp::TabDomain::Creator
+                && let Some(creator_mutex) = creator_session
+                && session.has_open_tab(doudou_cdp::TabDomain::Creator)
+            {
+                let mut creator_sess = creator_mutex.lock().await;
+                if creator_sess
+                    .ensure_page()
+                    .await?
+                    .current_url()
+                    .await?
+                    .starts_with("https://creator.douyin.com/")
+                    && creator_session_sec_uid(&mut creator_sess)
+                        .await
+                        .is_some_and(|creator_uid| creator_uid == plan_sec_uid)
+                {
+                    return submit_creator_comment_interaction(
+                        &mut creator_sess,
+                        plan,
+                        aweme_id,
+                        &cid,
+                        text,
+                    )
+                    .await;
+                }
+            }
         }
     }
 
@@ -1295,7 +1409,7 @@ async fn submit_interaction(
             response_headers: Some(&response.headers),
         },
     )
-    .map_err(DoudouError::mark_write_started)?;
+    .map_err(mark_started_unless_known_rejection)?;
     if matches!(
         operation,
         "video.comment.create" | "video.comment.reply" | "video.comment.like"
@@ -1360,13 +1474,61 @@ pub async fn execute_interaction(
     operation: &str,
     params: &Value,
 ) -> Result<Value> {
-    execute_interaction_with_endpoints(session, home, data_root, profile, operation, params, None)
+    execute_interaction_with_creator(session, None, home, data_root, profile, operation, params)
         .await
+}
+
+/// Execute a confirmed video interaction write plan with an optional pre-locked `Creator` tab
+/// session handle (supplied only when `BrokerState` acquired `creator_lock`).
+pub async fn execute_interaction_with_creator(
+    session: &Arc<AsyncMutex<ChromeSession>>,
+    creator_session: Option<&Arc<AsyncMutex<ChromeSession>>>,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    operation: &str,
+    params: &Value,
+) -> Result<Value> {
+    execute_interaction_inner(
+        session,
+        creator_session,
+        home,
+        data_root,
+        profile,
+        operation,
+        params,
+        None,
+    )
+    .await
 }
 
 /// Execute a confirmed video interaction write plan with optional custom `ImageX` upload endpoints.
 pub async fn execute_interaction_with_endpoints(
     session: &Arc<AsyncMutex<ChromeSession>>,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    operation: &str,
+    params: &Value,
+    endpoints_override: Option<&VodUploadEndpoints>,
+) -> Result<Value> {
+    execute_interaction_inner(
+        session,
+        None,
+        home,
+        data_root,
+        profile,
+        operation,
+        params,
+        endpoints_override,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_interaction_inner(
+    session: &Arc<AsyncMutex<ChromeSession>>,
+    creator_session: Option<&Arc<AsyncMutex<ChromeSession>>>,
     home: &Path,
     data_root: &Path,
     profile: &str,
@@ -1386,7 +1548,7 @@ pub async fn execute_interaction_with_endpoints(
         plan_id,
         |plan| async move {
             let mut session = session.lock().await;
-            submit_interaction(&mut session, &plan, endpoints_override).await
+            submit_interaction(&mut session, creator_session, &plan, endpoints_override).await
         },
         |plan, result| async move {
             stored_protocol_recheck(home, data_root, profile, operation, &plan, &result)
@@ -2267,5 +2429,135 @@ mod tests {
             1
         );
         assert_eq!(unknown.page.navigations(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn creator_comment_delete_with_block_sends_query_and_validates_delete_result() {
+        let run = Interaction::new(
+            "video.comment.delete",
+            json!({
+                "aweme_id": "22",
+                "block": true,
+                "comment": { "cid": "cid-42" }
+            }),
+        );
+        run.page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        let mut head = response("");
+        head.headers
+            .insert("x-ware-csrf-token".into(), "0,creator-csrf".into());
+        run.page.push_fetch_result("multi_delete", Ok(head));
+        run.page.push_fetch_result(
+            "multi_delete",
+            Ok(response(
+                &json!({
+                    "status_code": 0,
+                    "delete_result": [{ "cid": "cid-42", "result": true }]
+                })
+                .to_string(),
+            )),
+        );
+        let res = run.execute().await.unwrap();
+        assert_eq!(res["status"], "deleted");
+        assert_eq!(res["blocked"], true);
+        assert_eq!(res["write_origin"], "creator_studio");
+        let post = run
+            .page
+            .fetches()
+            .into_iter()
+            .find(|r| r.method == "POST")
+            .expect("multi_delete POST");
+        assert!(post.url.contains("cids=cid-42"), "url: {}", post.url);
+        assert!(post.url.contains("need_block=true"), "url: {}", post.url);
+        assert!(post.url.contains("aid=2906"), "url: {}", post.url);
+
+        // When delete_result reports result: false for all entries, fail with VIDEO_WRITE_FAILED
+        let failed = Interaction::new(
+            "video.comment.delete",
+            json!({
+                "aweme_id": "22",
+                "block": true,
+                "comment": { "cid": "cid-99" }
+            }),
+        );
+        failed
+            .page
+            .set_url("https://creator.douyin.com/creator-micro/interactive/comment");
+        let mut head2 = response("");
+        head2
+            .headers
+            .insert("x-ware-csrf-token".into(), "0,creator-csrf".into());
+        failed.page.push_fetch_result("multi_delete", Ok(head2));
+        failed.page.push_fetch_result(
+            "multi_delete",
+            Ok(response(
+                &json!({
+                    "status_code": 0,
+                    "delete_result": [{ "cid": "cid-99", "result": false }]
+                })
+                .to_string(),
+            )),
+        );
+        let err = failed.execute().await.unwrap_err();
+        assert_eq!(err.code, "VIDEO_WRITE_FAILED");
+    }
+
+    #[test]
+    fn verify_interaction_readback_accepts_pure_image_comment_and_reply_placeholder() {
+        let comments = vec![
+            json!({
+                "cid": "9001",
+                "text": "[图片]",
+                "reply_id": "9001",
+                "reply_to_reply_id": "0",
+            }),
+            json!({
+                "cid": "9002",
+                "text": "[图片]",
+                "reply_id": "5000",
+                "reply_to_reply_id": "0",
+            }),
+        ];
+        let create_ok = verify_interaction_readback(
+            "video.comment.create",
+            &json!({ "aweme_id": "1", "text": "", "image_path": "/tmp/pic.png" }),
+            &json!({ "created_comment": { "cid": "9001", "image_uri": "tos-cn-i-0813/pic" } }),
+            &comments,
+        );
+        assert_eq!(create_ok["text_match"], true);
+        assert_eq!(create_ok["passed"], true);
+
+        let reply_ok = verify_interaction_readback(
+            "video.comment.reply",
+            &json!({
+                "aweme_id": "1",
+                "text": "",
+                "image_path": "/tmp/pic.png",
+                "comment": { "cid": "5000", "reply_id": "5000" }
+            }),
+            &json!({ "created_comment": { "cid": "9002" } }),
+            &comments,
+        );
+        assert_eq!(reply_ok["text_match"], true);
+        assert_eq!(reply_ok["passed"], true);
+
+        // Without a planned/created image, `[图片]` must NOT match empty expected text.
+        let no_image = verify_interaction_readback(
+            "video.comment.create",
+            &json!({ "aweme_id": "1", "text": "" }),
+            &json!({ "created_comment": { "cid": "9001" } }),
+            &comments,
+        );
+        assert_eq!(no_image["text_match"], false);
+        assert_eq!(no_image["passed"], false);
+
+        // Post-preview 0-byte truncation yields mismatching fingerprint for PLAN_DRIFTED (not IMAGE_NOT_FOUND)
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("c.png");
+        std::fs::write(&img, b"\x89PNG\r\n\x1a\npayload").unwrap();
+        let preview_fp = fingerprint_comment_image(&img, true).unwrap();
+        std::fs::write(&img, b"").unwrap();
+        let after_trunc = fingerprint_comment_image(&img, false).unwrap();
+        assert_ne!(preview_fp["size_bytes"], after_trunc["size_bytes"]);
     }
 }

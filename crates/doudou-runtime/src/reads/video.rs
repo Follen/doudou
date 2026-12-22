@@ -603,6 +603,7 @@ where
     // Douyin's `/aweme/v1/web/comment/list/reply/` enforces `bdms` pointer telemetry;
     // prime gentle CDP `mouseMoved` events once per document before issuing reply fetches.
     session.ensure_pointer_telemetry().await?;
+    let mut seen_cursors = HashSet::from([cursor.clone()]);
 
     for page_number in (completed_pages + 1)..=max_pages {
         if page_number > completed_pages + 1 {
@@ -679,7 +680,7 @@ where
             on_page("", page_number, page_record, page_comments)?;
             return Ok(());
         }
-        if next_cursor == cursor {
+        if next_cursor.trim().is_empty() || !seen_cursors.insert(next_cursor.clone()) {
             on_page(&cursor, page_number, page_record, page_comments)?;
             return Err(DoudouError::new(
                 "COMMENT_CURSOR_STALLED",
@@ -767,6 +768,7 @@ async fn fetch_reply_thread_concurrent(
     } else {
         Duration::from_millis(400)
     };
+    let mut seen_cursors = HashSet::from([cursor.clone()]);
 
     for page_number in (completed_pages + 1)..=max_pages {
         if page_number > completed_pages + 1 {
@@ -881,7 +883,7 @@ async fn fetch_reply_thread_concurrent(
                 error: None,
             };
         }
-        if next_cursor == cursor {
+        if next_cursor.trim().is_empty() || !seen_cursors.insert(next_cursor.clone()) {
             return ConcurrentReplyOutcome {
                 root_cid: root_cid.clone(),
                 reported: reported_reply_count,
@@ -921,20 +923,13 @@ async fn fetch_reply_thread_concurrent(
 }
 
 async fn download_cover_bytes(cover_url: &str) -> Option<Vec<u8>> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .ok()?;
-    let resp = client
-        .get(cover_url)
-        .header("referer", "https://www.douyin.com/")
-        .send()
-        .await
-        .ok()?;
-    if resp.status() != reqwest::StatusCode::OK {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?.to_vec();
+    const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+    let bytes = doudou_protocol::fetch_bounded_media_bytes(
+        cover_url,
+        Some("https://www.douyin.com/"),
+        MAX_COVER_BYTES,
+    )
+    .await?;
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF])
         || bytes.starts_with(b"\x89PNG")
         || bytes.starts_with(b"RIFF")
@@ -1379,6 +1374,7 @@ pub async fn collect_video_with_options(
     let paginate_outcome: Result<()> = async {
         if !root_complete {
             let mut finished_roots = false;
+            let mut seen_root_cursors = HashSet::from([cursor.clone()]);
             for page_number in (completed_root_pages + 1)..=max_pages {
                 let page_url = url_with_query(
                     &root_template,
@@ -1415,7 +1411,7 @@ pub async fn collect_video_with_options(
                         }
                         let reported = root
                             .get("reported_reply_count")
-                            .and_then(Value::as_u64)
+                            .and_then(doudou_protocol::creator_u64)
                             .unwrap_or(0);
                         let stored_replies =
                             existing_reply_counts.get(&root_cid).copied().unwrap_or(0);
@@ -1454,7 +1450,10 @@ pub async fn collect_video_with_options(
                 if stopped_by_incremental {
                     incremental_stopped_early = true;
                 }
-                if !root_complete && next_cursor == cursor {
+                if !root_complete
+                    && (next_cursor.trim().is_empty()
+                        || !seen_root_cursors.insert(next_cursor.clone()))
+                {
                     return Err(DoudouError::new(
                         "COMMENT_CURSOR_STALLED",
                         "Root comment cursor did not advance.",
@@ -1499,7 +1498,7 @@ pub async fn collect_video_with_options(
                 }
                 let reported = item
                     .get("reported_reply_count")
-                    .and_then(Value::as_u64)
+                    .and_then(doudou_protocol::creator_u64)
                     .unwrap_or(0);
                 let embedded = embedded_reply_counts.get(&cid).copied().unwrap_or(0) as u64;
                 if reported > embedded && !completed_reply_root_ids.contains(&cid) {

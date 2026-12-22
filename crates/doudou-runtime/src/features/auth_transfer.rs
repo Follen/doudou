@@ -340,12 +340,15 @@ pub async fn auth_export(
         .unwrap_or(false);
 
     if let Some(out_path) = output_path {
-        atomic_write_json(Path::new(out_path), &bundle, Some(0o600))?;
+        let resolved_out =
+            doudou_core::absolutize_path(&doudou_core::expand_tilde(Path::new(out_path)));
+        let resolved_out_str = resolved_out.display().to_string();
+        atomic_write_json(&resolved_out, &bundle, Some(0o600))?;
         Ok(json!({
             "status": "exported",
             "schema": AUTH_BUNDLE_SCHEMA,
             "profile_id": profile_name,
-            "output_path": out_path,
+            "output_path": resolved_out_str,
             "cookie_count": cookie_count,
             "has_auth_cookie": true,
             "exported_at": exported_at,
@@ -394,7 +397,9 @@ pub async fn auth_import(
     let raw = if let Some(inline) = bundle_json {
         inline.to_owned()
     } else if let Some(path_str) = input_path {
-        read_auth_bundle_file(Path::new(path_str))?
+        let resolved_in =
+            doudou_core::absolutize_path(&doudou_core::expand_tilde(Path::new(path_str)));
+        read_auth_bundle_file(&resolved_in)?
     } else {
         return Err(DoudouError::new(
             "MISSING_ARGUMENT",

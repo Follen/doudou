@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     name = "doudou",
     version,
     about = "Self-describing Douyin Chrome CDP CLI for chat, video, profile, and broker automation.",
-    long_about = "Doudou controls local Chrome profiles over native Rust CDP (never invoking Runtime.enable) to read Douyin group/direct chats, stranger message requests, images, users, videos, and comments, and to execute confirmed two-phase UI writes.\n\nStorage boundaries:\n  - Browser profiles & broker state live in OS AppData (%LOCALAPPDATA%\\doudou, ~/Library/Application Support/doudou, or ~/.local/share/doudou), overridable via --home or DOUDOU_HOME.\n  - Collected chats, media, write plans, receipts, and diagnostics live under <data-root>/message/profiles/<name>/, defaulting to <doudou_home> (OS AppData) and overridable via --data-root or DOUDOU_DATA_ROOT.\n\nOutput contract:\n  - All runtime commands emit compact NDJSON lines on stdout: started -> result (or error).\n  - Discovery commands (`cli search`, `cli schema`) output directly for fast agent and human inspection.",
+    long_about = "Doudou controls local Chrome profiles over native Rust CDP (never invoking Runtime.enable) to read Douyin group/direct chats, stranger message requests, images, users, videos, and comments, and to execute confirmed two-phase protocol and UI writes.\n\nStorage boundaries:\n  - Browser profiles & broker state live in OS AppData (%LOCALAPPDATA%\\doudou, ~/Library/Application Support/doudou, or ~/.local/share/doudou), overridable via --home or DOUDOU_HOME.\n  - Collected chats, media, write plans, receipts, and diagnostics live under <data-root>/message/profiles/<name>/, defaulting to <doudou_home> (OS AppData) and overridable via --data-root or DOUDOU_DATA_ROOT.\n\nOutput contract:\n  - All runtime commands emit compact NDJSON lines on stdout: started -> result (or error).\n  - Discovery commands (`cli search`, `cli schema`) output directly for fast agent and human inspection.",
     after_help = "QUICK START:\n  doudou doctor\n  doudou profile list\n  doudou profile create --profile work --display-name \"Work\"\n  doudou session login --profile work\n  doudou conversations refresh --profile work --kind all --inbox all\n  doudou cli search \"send\"\n  doudou cli schema protocol send",
     propagate_version = true
 )]
@@ -123,7 +123,7 @@ pub enum Commands {
     /// Two-phase chat writes (send, send-batch, reply) and headed protocol traffic capture.
     #[command(
         long_about = "Create and confirm single-use write plans for chat text, image, reply, and batch messages, or capture a live Protobuf send exchange for diagnostics.\n\nTwo-phase safety: omit --confirm to create a preview plan; after user confirmation, re-run with --confirm --plan-id <id>. Never retry WRITE_RESULT_UNKNOWN automatically; verify with read-only `messages collect` first.",
-        after_help = "EXAMPLES:\n  doudou protocol send --profile work --recipient \"Alpha Team\" --text \"Hello\"\n  doudou protocol send --profile work --recipient \"Alpha Team\" --image ./photo.png\n  doudou protocol send --profile work --confirm --plan-id plan-...\n  doudou protocol reply --profile work --recipient \"Alpha Team\" --message msg-1 --text \"Got it\"\n  doudou protocol send-batch --profile work --conversation-ids \"id1,id2\" --text \"Notice\"\n  doudou protocol capture --profile work --timeout 300\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_NOT_FOUND, PLAN_EXPIRED, PLAN_DRIFTED, PLAN_ALREADY_USED, STRANGER_WRITE_UNSUPPORTED, MENTION_UNSUPPORTED, WRITE_RESULT_UNKNOWN"
+        after_help = "EXAMPLES:\n  doudou protocol send --profile work --recipient \"Alpha Team\" --text \"Hello\"\n  doudou protocol send --profile work --recipient \"Alpha Team\" --image ./photo.png\n  doudou protocol send --profile work --confirm --plan-id plan-...\n  doudou protocol reply --profile work --recipient \"Alpha Team\" --message msg-1 --text \"Got it\"\n  doudou protocol send-batch --profile work --conversation-ids \"id1,id2\" --text \"Notice\"\n  doudou protocol capture --profile work --timeout 300\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_NOT_FOUND, PLAN_EXPIRED, PLAN_DRIFTED, PLAN_ALREADY_USED, STRANGER_WRITE_UNSUPPORTED, MENTION_REQUIRES_GROUP, WRITE_RESULT_UNKNOWN"
     )]
     Protocol {
         /// Protocol write or capture operation.
@@ -711,8 +711,16 @@ pub struct SendArgs {
     #[arg(long, value_name = "PATH")]
     pub image: Option<PathBuf>,
 
-    /// Deprecated group mention flag; always fails closed before broker start with `MENTION_UNSUPPORTED`.
-    #[arg(long = "at", action = clap::ArgAction::Append, hide = true)]
+    /// Local video file path (MP4) to encrypt, upload, and send (two-phase confirmed).
+    #[arg(long, value_name = "PATH")]
+    pub video: Option<PathBuf>,
+
+    /// Optional JPEG cover image check-pic attached when sending `--video`.
+    #[arg(long, value_name = "PATH")]
+    pub cover: Option<PathBuf>,
+
+    /// Group member UID(s) or display name(s) to `@mention` in a group text message (comma-separated or repeatable).
+    #[arg(long = "at", action = clap::ArgAction::Append, value_name = "MEMBER")]
     pub at: Vec<String>,
 
     /// Optional message ID or text snippet to reply to.
@@ -775,9 +783,25 @@ pub struct ReplyArgs {
     #[arg(long, value_name = "MESSAGE")]
     pub message: Option<String>,
 
-    /// Reply text body.
+    /// Reply text body (mutually exclusive with --image and --video).
     #[arg(long, value_name = "TEXT")]
     pub text: Option<String>,
+
+    /// Local image file path to attach and send as a reply (mutually exclusive with --text and --video).
+    #[arg(long, value_name = "PATH")]
+    pub image: Option<PathBuf>,
+
+    /// Local video file path (MP4) to attach and send as a reply (mutually exclusive with --text and --image).
+    #[arg(long, value_name = "PATH")]
+    pub video: Option<PathBuf>,
+
+    /// Optional JPEG cover image check-pic attached when replying with `--video`.
+    #[arg(long, value_name = "PATH")]
+    pub cover: Option<PathBuf>,
+
+    /// Group member UID(s) or display name(s) to `@mention` in a group text reply.
+    #[arg(long = "at", action = clap::ArgAction::Append, value_name = "MEMBER")]
+    pub at: Vec<String>,
 
     /// Execute a previously created reply write plan once (requires --plan-id).
     #[arg(long)]
@@ -793,7 +817,7 @@ pub struct ReplyArgs {
 pub enum ProtocolCommand {
     /// Preview or confirm sending a chat text, reply, or image message.
     #[command(
-        after_help = "EXAMPLES:\n  doudou protocol send --profile work --recipient \"Alpha Team\" --text \"Hello\"\n  doudou protocol send --profile work --recipient \"Alpha Team\" --image ./photo.png\n  doudou protocol send --profile work --confirm --plan-id plan-..."
+        after_help = "EXAMPLES:\n  doudou protocol send --profile work --recipient \"Alpha Team\" --text \"Hello\"\n  doudou protocol send --profile work --recipient \"Alpha Team\" --image ./photo.png\n  doudou protocol send --profile work --recipient \"Alpha Team\" --image ./photo.png --reply msg-1\n  doudou protocol send --profile work --confirm --plan-id plan-..."
     )]
     Send(SendArgs),
 
@@ -806,7 +830,7 @@ pub enum ProtocolCommand {
 
     /// Preview or confirm replying to a specific collected chat message.
     #[command(
-        after_help = "EXAMPLES:\n  doudou protocol reply --profile work --recipient \"Alpha Team\" --message msg-1 --text \"Got it\"\n  doudou protocol reply --profile work --confirm --plan-id plan-..."
+        after_help = "EXAMPLES:\n  doudou protocol reply --profile work --recipient \"Alpha Team\" --message msg-1 --text \"Got it\"\n  doudou protocol reply --profile work --recipient \"Alpha Team\" --message msg-1 --image ./photo.png\n  doudou protocol reply --profile work --confirm --plan-id plan-..."
     )]
     Reply(ReplyArgs),
 
@@ -823,46 +847,427 @@ pub enum ProtocolCommand {
     },
 }
 
+/// Arguments for `doudou chat like`.
+#[derive(Debug, Args)]
+pub struct ChatLikeArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation ID or unambiguous display name (must be established, not a stranger request).
+    #[arg(long, value_name = "ID_OR_NAME")]
+    pub conversation: Option<String>,
+
+    /// Message ID or unambiguous text snippet from collected records.
+    #[arg(long, value_name = "MESSAGE")]
+    pub message: Option<String>,
+
+    /// Remove the reaction instead of adding it (`remove = true`).
+    #[arg(long)]
+    pub unlike: bool,
+
+    /// Custom IM reaction property key (defaults to `se:[爱心]`).
+    #[arg(long, value_name = "KEY")]
+    pub reaction: Option<String>,
+
+    /// Execute a previously created like write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat recall` and `doudou chat delete-message`.
+#[derive(Debug, Args)]
+pub struct ChatMessageTargetWriteArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit conversation ID (takes precedence over --conversation).
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Target message ID or unambiguous text snippet.
+    #[arg(long, value_name = "MESSAGE")]
+    pub message: Option<String>,
+
+    /// Execute a previously created write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat delete-conversation`.
+#[derive(Debug, Args)]
+pub struct ChatConversationWriteArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Execute a previously created write plan once (requires --plan-id).
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat mark-read`.
+#[derive(Debug, Args)]
+pub struct ChatMarkReadArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Single conversation name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Comma-separated conversation names or IDs.
+    #[arg(long, value_name = "CSV")]
+    pub conversations: Option<String>,
+
+    /// Single explicit conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Comma-separated explicit conversation IDs.
+    #[arg(long = "conversation-ids", value_name = "CSV")]
+    pub conversation_ids: Option<String>,
+
+    /// Explicit read message index (defaults to highest collected index).
+    #[arg(long = "read-index", value_name = "N")]
+    pub read_index: Option<u64>,
+
+    /// Mark all stranger message requests read (`1007`).
+    #[arg(long = "all-strangers")]
+    pub all_strangers: bool,
+
+    /// Execute a previously created mark-read plan once.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat setting`.
+#[derive(Debug, Args)]
+pub struct ChatSettingArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Stick conversation on top (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub pin: Option<bool>,
+
+    /// Mute conversation notifications (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub mute: Option<bool>,
+
+    /// Mark conversation as favorite (`true` or `false`).
+    #[arg(long, value_name = "BOOL")]
+    pub favorite: Option<bool>,
+
+    /// Raw IM push status integer.
+    #[arg(long = "push-status", value_name = "N")]
+    pub push_status: Option<u64>,
+
+    /// Execute a previously created setting plan once.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat group-create`.
+#[derive(Debug, Args)]
+pub struct ChatGroupCreateArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Comma-separated numeric participant UIDs.
+    #[arg(long, value_name = "CSV_UIDS")]
+    pub members: Option<String>,
+
+    /// Optional initial group name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Optional group description.
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+
+    /// Execute a previously created group-create plan once.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat group-add`.
+#[derive(Debug, Args)]
+pub struct ChatGroupAddArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Group display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit group conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Comma-separated numeric participant UIDs to add.
+    #[arg(long, value_name = "CSV_UIDS")]
+    pub members: Option<String>,
+
+    /// Execute a previously created group-add plan once.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat group-leave`.
+#[derive(Debug, Args)]
+pub struct ChatGroupLeaveArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Group display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit group conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Dissolve the group instead of leaving (owner only, `614`).
+    #[arg(long)]
+    pub dissolve: bool,
+
+    /// Execute a previously created group-leave plan once.
+    #[arg(long)]
+    pub confirm: bool,
+
+    /// Single-use write plan ID.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou chat audio-text`.
+#[derive(Debug, Args)]
+pub struct ChatAudioTextArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Voice message ID from collected records.
+    #[arg(long, value_name = "MESSAGE")]
+    pub message: String,
+}
+
+/// Arguments for `doudou chat read-index` and `doudou chat core-info`.
+#[derive(Debug, Args)]
+pub struct ChatConversationReadArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Conversation display name or ID.
+    #[arg(long, value_name = "CONVERSATION")]
+    pub conversation: Option<String>,
+
+    /// Explicit conversation ID.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+}
+
+/// Arguments for `doudou chat watch`.
+#[derive(Debug, Args)]
+pub struct ChatWatchArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Optional explicit conversation ID filter.
+    #[arg(long = "conversation-id", value_name = "ID")]
+    pub conversation_id: Option<String>,
+
+    /// Maximum wait duration in seconds (default 30, max 300).
+    #[arg(long, default_value_t = 30.0, value_name = "SECONDS")]
+    pub timeout: f64,
+
+    /// Maximum number of push events to collect before returning.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub limit: u64,
+
+    /// Include already-buffered WebSocket frames from the active session.
+    #[arg(long = "include-buffered")]
+    pub include_buffered: bool,
+
+    /// Resume reading WebSocket frames from a previously returned `next_cursor` sequence number.
+    #[arg(long = "since-cursor", value_name = "CURSOR")]
+    pub since_cursor: Option<u64>,
+
+    /// Comma-separated event type filter (e.g. `new_message,message_recalled,command,p2p_message,stranger_new_message,message_property_updated`).
+    #[arg(long = "event-types", value_name = "TYPES")]
+    pub event_types: Option<String>,
+
+    /// Stream incoming events continuously as newline-delimited JSON (NDJSON) until Ctrl-C.
+    #[arg(long)]
+    pub follow: bool,
+}
+
 /// Subcommands under `doudou chat`.
 #[derive(Debug, Subcommand)]
 pub enum ChatCommand {
-    /// Preview or confirm liking a collected chat message (verified by protocol read-back).
+    /// Preview or confirm liking, unliking, or reacting to a collected chat message (verified by protocol read-back).
     #[command(
-        after_help = "EXAMPLES:\n  doudou chat like --profile work --conversation \"Alpha Team\" --message msg-1\n  doudou chat like --profile work --confirm --plan-id plan-..."
+        after_help = "EXAMPLES:\n  doudou chat like --profile work --conversation \"Alpha Team\" --message msg-1\n  doudou chat like --profile work --conversation \"Alpha Team\" --message msg-1 --unlike\n  doudou chat like --profile work --conversation \"Alpha Team\" --message msg-1 --reaction \"se:[赞]\"\n  doudou chat like --profile work --confirm --plan-id plan-..."
     )]
-    Like {
-        /// Profile name.
-        #[arg(long, value_name = "NAME")]
-        profile: String,
+    Like(Box<ChatLikeArgs>),
 
-        /// Conversation ID or unambiguous display name (must be established, not a stranger request).
-        #[arg(long, value_name = "ID_OR_NAME")]
-        conversation: Option<String>,
+    /// Preview or confirm recalling a sent chat message (`702 RECALL_MESSAGE`).
+    #[command(
+        after_help = "EXAMPLES:\n  doudou chat recall --profile work --conversation-id 12345 --message msg-1\n  doudou chat recall --profile work --confirm --plan-id plan-..."
+    )]
+    Recall(Box<ChatMessageTargetWriteArgs>),
 
-        /// Message ID or unambiguous text snippet from collected records.
-        #[arg(long, value_name = "MESSAGE")]
-        message: Option<String>,
+    /// Preview or confirm deleting a chat or stranger message (`701` / `1003`).
+    #[command(
+        name = "delete-message",
+        after_help = "EXAMPLES:\n  doudou chat delete-message --profile work --conversation-id 12345 --message msg-1\n  doudou chat delete-message --profile work --confirm --plan-id plan-..."
+    )]
+    DeleteMessage(Box<ChatMessageTargetWriteArgs>),
 
-        /// Execute a previously created like write plan once (requires --plan-id).
-        #[arg(long)]
-        confirm: bool,
+    /// Preview or confirm deleting an established or stranger conversation (`603` / `1004`).
+    #[command(
+        name = "delete-conversation",
+        after_help = "EXAMPLES:\n  doudou chat delete-conversation --profile work --conversation-id 12345\n  doudou chat delete-conversation --profile work --confirm --plan-id plan-..."
+    )]
+    DeleteConversation(Box<ChatConversationWriteArgs>),
 
-        /// Single-use write plan ID returned by the preview step.
-        #[arg(long = "plan-id", value_name = "ID")]
-        plan_id: Option<String>,
-    },
+    /// Preview or confirm marking one or more conversations read (`2002` / `2105` / `1006` / `1007`).
+    #[command(
+        name = "mark-read",
+        after_help = "EXAMPLES:\n  doudou chat mark-read --profile work --conversation-id 12345\n  doudou chat mark-read --profile work --conversation-ids 12345,67890\n  doudou chat mark-read --profile work --all-strangers\n  doudou chat mark-read --profile work --confirm --plan-id plan-..."
+    )]
+    MarkRead(Box<ChatMarkReadArgs>),
+
+    /// Preview or confirm updating conversation pin/mute/favorite settings (`921`).
+    #[command(
+        after_help = "EXAMPLES:\n  doudou chat setting --profile work --conversation-id 12345 --pin true --mute false\n  doudou chat setting --profile work --confirm --plan-id plan-..."
+    )]
+    Setting(Box<ChatSettingArgs>),
+
+    /// Preview or confirm creating a new group conversation (`609 CREATE_CONVERSATION_V2`).
+    #[command(
+        name = "group-create",
+        after_help = "EXAMPLES:\n  doudou chat group-create --profile work --members 1001,1002 --name \"Raid Team\"\n  doudou chat group-create --profile work --confirm --plan-id plan-..."
+    )]
+    GroupCreate(Box<ChatGroupCreateArgs>),
+
+    /// Preview or confirm adding participants to an existing group (`650`).
+    #[command(
+        name = "group-add",
+        after_help = "EXAMPLES:\n  doudou chat group-add --profile work --conversation-id 12345 --members 1001,1002\n  doudou chat group-add --profile work --confirm --plan-id plan-..."
+    )]
+    GroupAdd(Box<ChatGroupAddArgs>),
+
+    /// Preview or confirm leaving (`652`) or dissolving (`614`) a group conversation.
+    #[command(
+        name = "group-leave",
+        after_help = "EXAMPLES:\n  doudou chat group-leave --profile work --conversation-id 12345\n  doudou chat group-leave --profile work --conversation-id 12345 --dissolve\n  doudou chat group-leave --profile work --confirm --plan-id plan-..."
+    )]
+    GroupLeave(Box<ChatGroupLeaveArgs>),
+
+    /// Transcribe a collected voice message via Douyin Web audio recognition (read-only).
+    #[command(
+        name = "audio-text",
+        after_help = "EXAMPLE:\n  doudou chat audio-text --profile work --conversation-id 12345 --message msg-1"
+    )]
+    AudioText(Box<ChatAudioTextArgs>),
+
+    /// Query participant read indices for a conversation (`2038`, read-only).
+    #[command(
+        name = "read-index",
+        after_help = "EXAMPLE:\n  doudou chat read-index --profile work --conversation-id 12345"
+    )]
+    ReadIndex(Box<ChatConversationReadArgs>),
+
+    /// Query live conversation core info (`901`, read-only).
+    #[command(
+        name = "core-info",
+        after_help = "EXAMPLE:\n  doudou chat core-info --profile work --conversation-id 12345"
+    )]
+    CoreInfo(Box<ChatConversationReadArgs>),
+
+    /// Watch real-time incoming IM WebSocket push events (`500`/`504`/`1099`, read-only, non-blocking).
+    #[command(
+        after_help = "EXAMPLES:\n  doudou chat watch --profile work --timeout 30 --limit 10\n  doudou chat watch --profile work --since-cursor 42 --event-types new_message,message_recalled\n  doudou chat watch --profile work --follow"
+    )]
+    Watch(Box<ChatWatchArgs>),
 
     /// Preview or confirm sending a chat text, reply, or image message (alias of `protocol send`).
     #[command(
         after_help = "EXAMPLES:\n  doudou chat send --profile work --recipient \"Alpha Team\" --text \"Hello\"\n  doudou chat send --profile work --confirm --plan-id plan-..."
     )]
-    Send(SendArgs),
+    Send(Box<SendArgs>),
 
     /// Preview or confirm replying to a collected chat message (alias of `protocol reply`).
     #[command(
         after_help = "EXAMPLES:\n  doudou chat reply --profile work --recipient \"Alpha Team\" --message msg-1 --text \"Got it\"\n  doudou chat reply --profile work --confirm --plan-id plan-..."
     )]
-    Reply(ReplyArgs),
+    Reply(Box<ReplyArgs>),
 
     /// Preview or confirm sending a text message to multiple conversations (alias of `protocol send-batch`).
     #[command(
@@ -870,13 +1275,13 @@ pub enum ChatCommand {
         visible_alias = "batch",
         after_help = "EXAMPLES:\n  doudou chat batch --profile work --conversation-ids \"id1,id2\" --text \"Notice\"\n  doudou chat batch --profile work --confirm --plan-id plan-..."
     )]
-    SendBatch(SendBatchArgs),
+    SendBatch(Box<SendBatchArgs>),
 
     /// Run chat UI component drift diagnostics (alias of `page-doctor`).
     #[command(
         after_help = "EXAMPLE:\n  doudou chat diagnose --profile work --conversation \"Alpha Team\""
     )]
-    Diagnose(PageDoctorArgs),
+    Diagnose(Box<PageDoctorArgs>),
 }
 
 /// Subcommands under `doudou identity`.
@@ -1644,15 +2049,303 @@ pub struct VideoMixesArgs {
     /// Profile signed in to Creator Studio.
     #[arg(long, value_name = "NAME")]
     pub profile: String,
-    /// Mix status filter (2 = active/published mixes).
+    /// Mix status filter (2 = active/published mixes; ignored when `--all` is passed).
     #[arg(long, default_value_t = 2, value_name = "STATUS")]
     pub status: u64,
+    /// Include all mix states (`0,1,2,3,6`: draft, reviewing, public, private/self-see, live replay).
+    #[arg(
+        long,
+        help = "List mixes across all states (draft/reviewing/public/private/live-replay) / 查询全部状态合集（含待发布/审核中/已发布/仅自己可见）"
+    )]
+    pub all: bool,
     /// Number of mixes per page.
     #[arg(long, default_value_t = 20, value_name = "N")]
     pub count: u64,
     /// Previous page's cursor, or 0 for the first page.
     #[arg(long, default_value_t = 0, value_name = "CURSOR")]
     pub cursor: u64,
+}
+
+/// Visibility setting for `doudou video mix-update --visibility`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CreatorMixVisibilityArg {
+    /// Publicly visible to all users (`set_status = 2`).
+    #[value(help = "Publicly visible to everyone / 所有人可见")]
+    Public,
+    /// Private / visible only to the creator (`set_status = 3`).
+    #[value(help = "Visible only to the creator / 仅自己可见")]
+    Private,
+}
+
+impl CreatorMixVisibilityArg {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Public => "public",
+            Self::Private => "private",
+        }
+    }
+}
+
+/// Arguments for `doudou video mix-detail`.
+#[derive(Debug, Args)]
+pub struct VideoMixDetailArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target mix ID (`mix_id`).
+    #[arg(long = "mix-id", value_name = "MIX_ID", conflicts_with = "mix_name")]
+    pub mix_id: Option<String>,
+    /// Target mix name (resolved unambiguously across all mix states).
+    #[arg(long = "mix-name", value_name = "NAME", conflicts_with = "mix_id")]
+    pub mix_name: Option<String>,
+}
+
+/// Arguments for `doudou video mix-items`.
+#[derive(Debug, Args)]
+pub struct VideoMixItemsArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target mix ID (`mix_id`).
+    #[arg(long = "mix-id", value_name = "MIX_ID", conflicts_with = "mix_name")]
+    pub mix_id: Option<String>,
+    /// Target mix name (resolved unambiguously across all mix states).
+    #[arg(long = "mix-name", value_name = "NAME", conflicts_with = "mix_id")]
+    pub mix_name: Option<String>,
+    /// Number of episodes per page (`1..=50`).
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub count: u64,
+    /// Previous page's cursor, or 0 for the first page.
+    #[arg(long, default_value_t = 0, value_name = "CURSOR")]
+    pub cursor: u64,
+}
+
+/// Arguments for `doudou video mix-create`.
+#[derive(Debug, Args)]
+pub struct VideoMixCreateArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Mix title (`2..=20` characters, required on preview).
+    #[arg(
+        long,
+        value_name = "TITLE",
+        help = "Mix title (2..=20 chars) / 合集标题（2-20 字）"
+    )]
+    pub title: Option<String>,
+    /// Optional mix description (`""` or `5..=200` characters).
+    #[arg(
+        long,
+        value_name = "DESC",
+        help = "Optional mix description (5..=200 chars when set) / 合集简介（留空或 5-200 字）"
+    )]
+    pub desc: Option<String>,
+    /// Optional local cover image path (`<= 5 MiB`, uploaded via Creator Studio `ImageX`).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "cover_uri",
+        help = "Local cover image file (<= 5 MiB, best 1080x1080) / 本地合集封面图（不超过 5M）"
+    )]
+    pub cover: Option<PathBuf>,
+    /// Optional existing Creator Studio `ImageX` cover URI (`tos-cn-i-...`).
+    #[arg(
+        long = "cover-uri",
+        value_name = "URI",
+        conflicts_with = "cover",
+        help = "Existing ImageX cover URI / 已有封面 URI"
+    )]
+    pub cover_uri: Option<String>,
+    /// Optional ordered episode `aweme_id`s (comma-separated or repeatable).
+    #[arg(
+        long = "items",
+        action = clap::ArgAction::Append,
+        value_delimiter = ',',
+        value_name = "AWEME_IDS",
+        help = "Initial ordered episode aweme_ids (comma-separated or repeatable) / 初始合集内作品 ID 列表（按顺序）"
+    )]
+    pub items: Vec<String>,
+    /// Execute a previously created mix-create plan once (requires `--plan-id`).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video mix-update`.
+#[derive(Debug, Args)]
+pub struct VideoMixUpdateArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target mix ID (`mix_id`).
+    #[arg(long = "mix-id", value_name = "MIX_ID", conflicts_with = "mix_name")]
+    pub mix_id: Option<String>,
+    /// Target mix name (resolved unambiguously at preview time).
+    #[arg(long = "mix-name", value_name = "NAME", conflicts_with = "mix_id")]
+    pub mix_name: Option<String>,
+    /// Updated mix title (`2..=20` characters; omit to keep existing title).
+    #[arg(
+        long,
+        value_name = "TITLE",
+        help = "New mix title (2..=20 chars; omit to keep current) / 新合集标题（2-20 字，省略则保持不变）"
+    )]
+    pub title: Option<String>,
+    /// Updated mix description (`5..=200` characters; omit to keep existing description).
+    #[arg(
+        long,
+        value_name = "DESC",
+        conflicts_with = "clear_desc",
+        help = "New mix description (5..=200 chars; omit to keep current) / 新合集简介（5-200 字，省略则保持不变）"
+    )]
+    pub desc: Option<String>,
+    /// Clear the mix description to empty (`""`).
+    #[arg(
+        long = "clear-desc",
+        conflicts_with = "desc",
+        help = "Clear mix description to empty / 清空合集简介"
+    )]
+    pub clear_desc: bool,
+    /// New local cover image file (`<= 5 MiB`, uploaded via `ImageX`).
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "cover_uri",
+        help = "New local cover image file (<= 5 MiB) / 新本地合集封面图"
+    )]
+    pub cover: Option<PathBuf>,
+    /// New `ImageX` cover URI (omit both `--cover` and `--cover-uri` to keep current cover).
+    #[arg(
+        long = "cover-uri",
+        value_name = "URI",
+        conflicts_with = "cover",
+        help = "New ImageX cover URI / 新封面 URI"
+    )]
+    pub cover_uri: Option<String>,
+    /// Update mix visibility (`public` = 所有人可见, `private` = 仅自己可见).
+    #[arg(
+        long,
+        value_enum,
+        value_name = "VISIBILITY",
+        help = "Update mix visibility (public or private) / 合集公开范围（public 所有人可见 / private 仅自己可见）"
+    )]
+    pub visibility: Option<CreatorMixVisibilityArg>,
+    /// Execute a previously created mix-update plan once (requires `--plan-id`).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video mix-items-edit`.
+#[derive(Debug, Args)]
+pub struct VideoMixItemsEditArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target mix ID (`mix_id`).
+    #[arg(long = "mix-id", value_name = "MIX_ID", conflicts_with = "mix_name")]
+    pub mix_id: Option<String>,
+    /// Target mix name (resolved unambiguously at preview time).
+    #[arg(long = "mix-name", value_name = "NAME", conflicts_with = "mix_id")]
+    pub mix_name: Option<String>,
+    /// Explicit full ordered list of episode `aweme_id`s (replaces/reorders the mix's episode list).
+    #[arg(
+        long = "items",
+        action = clap::ArgAction::Append,
+        value_delimiter = ',',
+        value_name = "AWEME_IDS",
+        conflicts_with_all = ["add", "remove", "position"],
+        help = "Full ordered list of episode aweme_ids / 指定完整目标作品顺序列表（重排或整体替换）"
+    )]
+    pub items: Vec<String>,
+    /// Episode `aweme_id`s to add (appended at end, or inserted at 1-based `--position`).
+    #[arg(
+        long = "add",
+        action = clap::ArgAction::Append,
+        value_delimiter = ',',
+        value_name = "AWEME_IDS",
+        help = "Episode aweme_ids to add / 新增进合集的作品 ID（默认追加末尾，可配 --position）"
+    )]
+    pub add: Vec<String>,
+    /// Existing episode `aweme_id`s to remove from the mix.
+    #[arg(
+        long = "remove",
+        action = clap::ArgAction::Append,
+        value_delimiter = ',',
+        value_name = "AWEME_IDS",
+        help = "Existing episode aweme_ids to remove / 从合集中移除的作品 ID"
+    )]
+    pub remove: Vec<String>,
+    /// Optional 1-based insertion index when adding episodes via `--add`.
+    #[arg(
+        long,
+        value_name = "1_BASED_INDEX",
+        help = "1-based insertion index for --add (1 = first episode) / 新增作品插入位置（从 1 开始）"
+    )]
+    pub position: Option<u64>,
+    /// Execute a previously created mix-items-edit plan once (requires `--plan-id`).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video mix-reorder`.
+#[derive(Debug, Args)]
+pub struct VideoMixReorderArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// First mix ID (`mix_id_a`).
+    #[arg(
+        long = "mix-id-a",
+        value_name = "MIX_ID",
+        conflicts_with = "mix_name_a"
+    )]
+    pub mix_id_a: Option<String>,
+    /// First mix name (`mix_name_a`).
+    #[arg(long = "mix-name-a", value_name = "NAME", conflicts_with = "mix_id_a")]
+    pub mix_name_a: Option<String>,
+    /// Second mix ID (`mix_id_b`).
+    #[arg(
+        long = "mix-id-b",
+        value_name = "MIX_ID",
+        conflicts_with = "mix_name_b"
+    )]
+    pub mix_id_b: Option<String>,
+    /// Second mix name (`mix_name_b`).
+    #[arg(long = "mix-name-b", value_name = "NAME", conflicts_with = "mix_id_b")]
+    pub mix_name_b: Option<String>,
+    /// Execute a previously created mix-reorder plan once (requires `--plan-id`).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
+}
+
+/// Arguments for `doudou video mix-delete`.
+#[derive(Debug, Args)]
+pub struct VideoMixDeleteArgs {
+    /// Profile signed in to Creator Studio.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+    /// Target mix ID (`mix_id`).
+    #[arg(long = "mix-id", value_name = "MIX_ID", conflicts_with = "mix_name")]
+    pub mix_id: Option<String>,
+    /// Target mix name (resolved unambiguously at preview time).
+    #[arg(long = "mix-name", value_name = "NAME", conflicts_with = "mix_id")]
+    pub mix_name: Option<String>,
+    /// Execute a previously created mix-delete plan once (requires `--plan-id`).
+    #[arg(long)]
+    pub confirm: bool,
+    /// Single-use write plan ID returned by the preview step.
+    #[arg(long = "plan-id", value_name = "ID")]
+    pub plan_id: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1712,7 +2405,7 @@ pub enum VideoCommand {
     /// Preview or confirm publishing a video via Creator Studio (two-phase write, defaults to private).
     #[command(
         long_about = "Publish a local video via Douyin Creator Studio using two-phase write safety.\n\nPhase 1 (preview, omit --confirm): hashes the video and optional covers locally, validates metadata, resolves optional --mix-name / --game / --poi-query, and saves a single-use plan (no upload or publish occurs).\nPhase 2 (execute, pass --confirm --plan-id <id>): re-verifies file hashes, uploads media via VOD/ImageX, enables transcoding, and submits create_v2 once.\nOn WRITE_RESULT_UNKNOWN, never auto-retry; inspect with `doudou video works --profile <name>`.",
-        after_help = "EXAMPLES:\n  doudou video publish --profile work --file movie.mp4 --title \"测试标题\" --tags 旅行,美食          # 第一步：生成预览计划（默认私密）\n  doudou video publish --profile work --file movie.mp4 --mix-name \"副本攻略\" --game \"魔兽世界\"      # 直选合集并挂载游戏标签预览\n  doudou video publish --profile work --file movie.mp4 --cover cover.jpg --visibility public        # 带封面与可见范围预览\n  doudou video publish --profile work --confirm --plan-id plan-...                                  # 第二步：用户确认后执行一次\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_ALREADY_USED, PLAN_DRIFTED, VIDEO_FILE_NOT_FOUND, VIDEO_FILE_TOO_LARGE, IMAGE_NOT_FOUND, MIX_NOT_FOUND, MIX_AMBIGUOUS, GAME_ANCHOR_NOT_FOUND, GAME_ANCHOR_AMBIGUOUS, POI_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
+        after_help = "EXAMPLES:\n  doudou video publish --profile work --file movie.mp4 --title \"测试标题\" --tags 旅行,美食          # 第一步：生成预览计划（默认私密）\n  doudou video publish --profile work --file movie.mp4 --mix-name \"副本攻略\" --game \"魔兽世界\"      # 直选合集并挂载游戏标签预览\n  doudou video publish --profile work --file movie.mp4 --cover cover.jpg --visibility public        # 带封面与可见范围预览\n  doudou video publish --profile work --confirm --plan-id plan-...                                  # 第二步：用户确认后执行一次\n\nERROR CODES: PLAN_ID_REQUIRED, PLAN_ALREADY_USED, PLAN_DRIFTED, VIDEO_FILE_NOT_FOUND, VIDEO_FILE_TOO_LARGE, IMAGE_NOT_FOUND, IMAGE_TOO_LARGE, MIX_NOT_FOUND, MIX_AMBIGUOUS, GAME_ANCHOR_NOT_FOUND, GAME_ANCHOR_AMBIGUOUS, POI_NOT_FOUND, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, TRANSCODE_TIMEOUT, WRITE_VERIFICATION_REQUIRED, VIDEO_WRITE_FAILED, WRITE_RESULT_UNKNOWN"
     )]
     Publish {
         #[command(flatten)]
@@ -1738,10 +2431,63 @@ pub enum VideoCommand {
     Collect(Box<VideoCollectArgs>),
     /// List Creator Studio mixes / playlists (read-only query for `--mix-id` / `--mix-name`).
     #[command(
-        long_about = "Read the signed-in creator's mixes/playlists from Douyin Creator Studio (`/web/api/mix/list/`), including mix_id, mix_name, episode count, and play/collect metrics.",
-        after_help = "EXAMPLES:\n  doudou video mixes --profile work\n  doudou video mixes --profile work --count 50 --status 2\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, PROTOCOL_SCHEMA_DRIFTED"
+        long_about = "Read the signed-in creator's mixes/playlists from Douyin Creator Studio (`/web/api/mix/list/`), including mix_id, mix_name, status_label, cover_uri, episode count, and play/collect metrics. Pass `--all` to list across draft, reviewing, public, and private/self-see mixes.",
+        after_help = "EXAMPLES:\n  doudou video mixes --profile work\n  doudou video mixes --profile work --all\n  doudou video mixes --profile work --count 50 --status 2\n\nERROR CODES: CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, PROTOCOL_SCHEMA_DRIFTED"
     )]
     Mixes(Box<VideoMixesArgs>),
+    /// Read a Creator Studio mix's metadata, visibility, cover URI, and episode stats.
+    #[command(
+        name = "mix-detail",
+        long_about = "Read a single Creator Studio mix's metadata (`/web/api/mix/detail/`) by `--mix-id` or `--mix-name`, including title, description, cover_uri, visibility status, episode count, and punish status.",
+        after_help = "EXAMPLES:\n  doudou video mix-detail --profile work --mix-id 7720671173280794666\n  doudou video mix-detail --profile work --mix-name \"副本攻略\"\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_DETAIL_FAILED, PROTOCOL_SCHEMA_DRIFTED"
+    )]
+    MixDetail(Box<VideoMixDetailArgs>),
+    /// List episode works inside a Creator Studio mix in episode order.
+    #[command(
+        name = "mix-items",
+        visible_alias = "mix-episodes",
+        long_about = "List works inside a Creator Studio mix (`/web/api/mix/item/list/`) by `--mix-id` or `--mix-name`, returning episode numbers, aweme_ids, titles, cover URIs, and pagination cursors.",
+        after_help = "EXAMPLES:\n  doudou video mix-items --profile work --mix-name \"副本攻略\"\n  doudou video mix-items --profile work --mix-id 7720671173280794666 --count 50 --cursor 0\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_ITEMS_FAILED, PROTOCOL_SCHEMA_DRIFTED"
+    )]
+    MixItems(Box<VideoMixItemsArgs>),
+    /// Preview or confirm creating a Creator Studio mix / collection (two-phase write).
+    #[command(
+        name = "mix-create",
+        long_about = "Create a new Creator Studio mix/collection (`/web/api/mix/create/`) using 100% protocol-direct two-phase write safety (`dom_operations: 0`). Supports `--title` (2..=20 chars), optional `--desc` (5..=200 chars), optional local `--cover` image (`<= 5 MiB`, uploaded via `ImageX`) or `--cover-uri`, and optional initial ordered `--items`.",
+        after_help = "EXAMPLES:\n  doudou video mix-create --profile work --title \"魔兽副本攻略\" --desc \"从零开始的团本教学合集\" --cover ./cover.png --items 73001,73002\n  doudou video mix-create --profile work --confirm --plan-id plan-...\n\nERROR CODES: INVALID_PARAMS, IMAGE_NOT_FOUND, IMAGE_TOO_LARGE, MEDIA_PROCESSING_FAILED, PLAN_ID_REQUIRED, PLAN_DRIFTED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, UPLOAD_FAILED, CSRF_TOKEN_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_VERIFICATION_REQUIRED, WRITE_RESULT_UNKNOWN"
+    )]
+    MixCreate(Box<VideoMixCreateArgs>),
+    /// Preview or confirm updating a Creator Studio mix's title, description, cover, or visibility.
+    #[command(
+        name = "mix-update",
+        visible_alias = "mix-edit",
+        long_about = "Edit an existing Creator Studio mix's metadata or visibility (`/web/api/mix/update/`) using two-phase write safety. Unspecified fields (`--title`, `--desc`, `--cover`) automatically preserve the mix's current values fetched at preview time.",
+        after_help = "EXAMPLES:\n  doudou video mix-update --profile work --mix-name \"副本攻略\" --title \"大秘境冲层攻略\" --visibility public\n  doudou video mix-update --profile work --mix-id 7720... --cover ./new_cover.jpg --desc \"更新后的完整赛季合集简介\"\n  doudou video mix-update --profile work --mix-id 7720... --visibility private\n  doudou video mix-update --profile work --confirm --plan-id plan-...\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, IMAGE_NOT_FOUND, IMAGE_TOO_LARGE, MEDIA_PROCESSING_FAILED, PLAN_ID_REQUIRED, PLAN_DRIFTED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_DETAIL_FAILED, PROTOCOL_SCHEMA_DRIFTED, UPLOAD_FAILED, CSRF_TOKEN_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_VERIFICATION_REQUIRED, WRITE_RESULT_UNKNOWN"
+    )]
+    MixUpdate(Box<VideoMixUpdateArgs>),
+    /// Preview or confirm adding, removing, or reordering works inside a Creator Studio mix.
+    #[command(
+        name = "mix-items-edit",
+        visible_alias = "mix-edit-items",
+        long_about = "Add, remove, or reorder episode works in a Creator Studio mix (`/web/api/mix/item/editlist/`) using two-phase write safety. Pass `--add` (with optional 1-based `--position`) and/or `--remove` for incremental edits, or `--items` to specify the complete desired episode order.",
+        after_help = "EXAMPLES:\n  doudou video mix-items-edit --profile work --mix-name \"副本攻略\" --add 73003,73004\n  doudou video mix-items-edit --profile work --mix-name \"副本攻略\" --remove 73001 --add 73005 --position 1\n  doudou video mix-items-edit --profile work --mix-id 7720... --items 73002,73001,73003\n  doudou video mix-items-edit --profile work --confirm --plan-id plan-...\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, MIX_ITEM_NOT_FOUND, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_DETAIL_FAILED, CREATOR_MIX_ITEMS_FAILED, PROTOCOL_SCHEMA_DRIFTED, CSRF_TOKEN_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_VERIFICATION_REQUIRED, WRITE_RESULT_UNKNOWN"
+    )]
+    MixItemsEdit(Box<VideoMixItemsEditArgs>),
+    /// Preview or confirm swapping/updating display order between two Creator Studio mixes.
+    #[command(
+        name = "mix-reorder",
+        long_about = "Update Creator Studio mix display ordering between two mixes (`/web/api/mix/order/update/`) using two-phase write safety.",
+        after_help = "EXAMPLES:\n  doudou video mix-reorder --profile work --mix-name-a \"第一季\" --mix-name-b \"第二季\"\n  doudou video mix-reorder --profile work --confirm --plan-id plan-...\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_DETAIL_FAILED, PROTOCOL_SCHEMA_DRIFTED, CSRF_TOKEN_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_VERIFICATION_REQUIRED, WRITE_RESULT_UNKNOWN"
+    )]
+    MixReorder(Box<VideoMixReorderArgs>),
+    /// Preview or confirm deleting a Creator Studio mix / collection (keeps underlying videos).
+    #[command(
+        name = "mix-delete",
+        visible_alias = "mix-destroy",
+        long_about = "Delete/destroy a Creator Studio mix (`/web/api/mix/destroy/`) using two-phase write confirmation and post-delete readback via `video mixes --all`.",
+        after_help = "EXAMPLES:\n  doudou video mix-delete --profile work --mix-name \"旧合集\"\n  doudou video mix-delete --profile work --confirm --plan-id plan-...\n\nERROR CODES: INVALID_PARAMS, MIX_NOT_FOUND, MIX_AMBIGUOUS, PLAN_ID_REQUIRED, PLAN_ALREADY_USED, CREATOR_AUTH_UNAVAILABLE, CREATOR_MIX_LIST_FAILED, CREATOR_MIX_DETAIL_FAILED, PROTOCOL_SCHEMA_DRIFTED, CSRF_TOKEN_UNAVAILABLE, VIDEO_WRITE_FAILED, WRITE_VERIFICATION_REQUIRED, WRITE_RESULT_UNKNOWN"
+    )]
+    MixDelete(Box<VideoMixDeleteArgs>),
     /// Search or browse attachable Creator Studio game anchor tags (type `13017`, e.g. `魔兽世界`).
     #[command(
         visible_alias = "anchors",

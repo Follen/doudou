@@ -312,13 +312,20 @@ where
     })?;
     guard.defuse();
 
-    Ok(json!({
+    let mut out = json!({
         "status": status_str,
         "plan_id": plan.plan_id,
         "results": results,
         "interval_seconds": interval_seconds,
         "files": files,
-    }))
+    });
+    if status_str == "unknown"
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("error_code".to_owned(), json!("WRITE_RESULT_UNKNOWN"));
+        obj.insert("retry_prohibited".to_owned(), json!(true));
+    }
+    Ok(out)
 }
 
 /// Execute a confirmed `chat.send.batch` write plan against the live browser session.

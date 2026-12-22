@@ -35,10 +35,17 @@ pub const DETERMINISTIC_WRITE_ERRORS: &[&str] = &[
     "PLAN_OPERATION_MISMATCH",
     "INVALID_PLAN_TRANSITION",
     "IMAGE_NOT_FOUND",
+    "IMAGE_TOO_LARGE",
     "VIDEO_FILE_NOT_FOUND",
     "VIDEO_FILE_TOO_LARGE",
     "CREATOR_AUTH_UNAVAILABLE",
     "CREATOR_COMMENTS_FAILED",
+    "CREATOR_MIX_LIST_FAILED",
+    "CREATOR_MIX_DETAIL_FAILED",
+    "CREATOR_MIX_ITEMS_FAILED",
+    "MIX_NOT_FOUND",
+    "MIX_AMBIGUOUS",
+    "MIX_ITEM_NOT_FOUND",
     "UPLOAD_FAILED",
     "TRANSCODE_TIMEOUT",
     "WRITE_VERIFICATION_REQUIRED",
@@ -49,8 +56,16 @@ pub const DETERMINISTIC_WRITE_ERRORS: &[&str] = &[
     "IMAGE_REPLY_UNSUPPORTED",
     "CONVERSATION_UI_AMBIGUOUS",
     "REPLY_TARGET_NOT_VISIBLE",
+    "MENTION_REQUIRES_GROUP",
     "MENTION_TARGET_NOT_VISIBLE",
+    "MENTION_TARGET_NOT_FOUND",
+    "MENTION_TARGET_AMBIGUOUS",
+    "MENTION_MEMBER_NOT_FOUND",
+    "MENTION_MEMBER_AMBIGUOUS",
     "MENTION_UNSUPPORTED",
+    "PARTICIPANT_LIST_FAILED",
+    "SEND_PAYLOAD_INVALID",
+    "AUDIO_RECOGNITION_FAILED",
     "STRANGER_WRITE_UNSUPPORTED",
     "MESSAGE_TARGET_NOT_VISIBLE",
     "MESSAGE_TARGET_AMBIGUOUS",
@@ -199,8 +214,11 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
     match command {
         "conversations.refresh" | "messages.collect" | "identity.resolve" => 690.0,
         "page.doctor" => 780.0,
-        "video.publish.execute" => 600.0,
-        "video.comments.list" => 180.0,
+        "video.publish.execute" | "chat.send.execute" => 600.0,
+        "video.mix.create.execute"
+        | "video.mix.update.execute"
+        | "video.interaction.execute"
+        | "video.comments.list" => 180.0,
         "videos.collect" | "video.collect" => MAX_COMMAND_TIMEOUT_SECONDS,
         "chat.send.batch.execute" => {
             let tasks = params
@@ -220,10 +238,20 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
                 600.0
             }
         }
+        "chat.watch" => {
+            let requested = params
+                .get("timeout_seconds")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+                .unwrap_or(30.0)
+                .clamp(0.1, 300.0);
+            (requested + 45.0).clamp(15.0, MAX_COMMAND_TIMEOUT_SECONDS)
+        }
         "login.wait" | "protocol.capture" | "session.auth.wait" => {
             let requested = params
                 .get("timeout_seconds")
                 .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
                 .unwrap_or(600.0);
             (requested + 30.0).clamp(30.0, MAX_COMMAND_TIMEOUT_SECONDS)
         }
@@ -320,7 +348,14 @@ mod tests {
         );
         assert!((command_timeout_seconds("page.doctor", &json!({})) - 780.0).abs() < f64::EPSILON);
         assert!(
-            (command_timeout_seconds("chat.send.execute", &json!({})) - 90.0).abs() < f64::EPSILON
+            (command_timeout_seconds("chat.send.execute", &json!({})) - 600.0).abs() < f64::EPSILON
+        );
+        assert!(
+            (command_timeout_seconds("video.interaction.execute", &json!({})) - 180.0).abs()
+                < f64::EPSILON
+        );
+        assert!(
+            (command_timeout_seconds("chat.send.preview", &json!({})) - 90.0).abs() < f64::EPSILON
         );
         assert!(
             (command_timeout_seconds("chat.send.batch.execute", &json!({})) - 600.0).abs()

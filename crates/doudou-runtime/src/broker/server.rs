@@ -12,12 +12,15 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use doudou_cdp::{AuthPolicy, ChromeSession, PreserveUrl, SessionConfig, SessionMode};
+use doudou_cdp::{
+    AuthPolicy, ChromeSession, MultiTabFakeSession, PreserveUrl, SessionConfig, SessionMode,
+    TabDomain,
+};
 use doudou_core::{
     DoudouError, ProfilePaths, Result, absolutize_path, atomic_write_json, atomic_write_text,
     read_json, utc_now,
 };
-use doudou_storage::load_profile;
+use doudou_storage::{load_plan, load_profile};
 use rand::RngCore as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -28,14 +31,32 @@ use tracing::{debug, info, warn};
 
 use crate::broker::protocol::{
     BROKER_DESCRIPTOR_SCHEMA, BrokerDescriptor, BrokerEndpoint, CommandSemantics,
-    DEFAULT_COMMAND_TIMEOUT_SECONDS, DETERMINISTIC_WRITE_ERRORS, MAX_COMMAND_TIMEOUT_SECONDS,
-    MAX_FRAME_BYTES, MIN_COMMAND_TIMEOUT_SECONDS, constant_time_eq, read_bounded_line,
+    DETERMINISTIC_WRITE_ERRORS, MAX_COMMAND_TIMEOUT_SECONDS, MAX_FRAME_BYTES,
+    MIN_COMMAND_TIMEOUT_SECONDS, command_timeout_seconds, constant_time_eq, read_bounded_line,
 };
 use crate::broker::registry::{register_broker, unregister_broker};
 use crate::lock::ProfileLock;
 use crate::process::current_process_identity;
 
-const MAX_CACHED_REQUEST_RESULTS: usize = 256;
+const MAX_CACHED_WRITE_RESULTS: usize = 256;
+const MAX_CACHED_READ_RESULTS: usize = 32;
+const MAX_CACHED_READ_BYTES: usize = 64 * 1024;
+
+/// Per-request session and storage handles passed to [`BrokerHandler::handle_with_context`].
+#[derive(Clone, Copy)]
+pub struct BrokerDispatchContext<'a> {
+    /// Primary locked-domain browser session handle for this command.
+    pub session: &'a Arc<AsyncMutex<ChromeSession>>,
+    /// Optional sibling `TabDomain::Creator` session handle, populated **only** when `BrokerState`
+    /// acquired `creator_lock` for this request.
+    pub creator_session: Option<&'a Arc<AsyncMutex<ChromeSession>>>,
+    /// User-level Doudou home root.
+    pub home: &'a Path,
+    /// Business data root for this request.
+    pub data_root: &'a Path,
+    /// Canonical profile name.
+    pub profile_name: &'a str,
+}
 
 /// Trait implemented by business command routers plugged into [`BrokerServer`].
 #[async_trait]
@@ -50,6 +71,25 @@ pub trait BrokerHandler: Send + Sync {
         data_root: &Path,
         profile_name: &str,
     ) -> Result<Option<Value>>;
+
+    /// Execute a business command with full [`BrokerDispatchContext`] (including an optional
+    /// pre-locked `TabDomain::Creator` session handle).
+    async fn handle_with_context(
+        &self,
+        command: &str,
+        params: &Value,
+        ctx: BrokerDispatchContext<'_>,
+    ) -> Result<Option<Value>> {
+        self.handle(
+            command,
+            params,
+            ctx.session,
+            ctx.home,
+            ctx.data_root,
+            ctx.profile_name,
+        )
+        .await
+    }
 }
 
 /// Closure-backed [`BrokerHandler`] helper for tests and lightweight custom brokers.
@@ -122,6 +162,11 @@ pub struct BrokerServerConfig {
     pub chrome_flags: Vec<String>,
     /// Maximum time to wait during interactive takeover recovery on reads.
     pub takeover_timeout: Duration,
+    /// Whether read commands automatically open a headed Chrome takeover window on
+    /// `LOGIN_REQUIRED` / `VERIFICATION_REQUIRED`. Defaults to `false` so CLI/daemon reads
+    /// fail fast instead of popping up unsolicited browser windows; explicit login commands
+    /// (`session login`, `profile login`) still use interactive takeover.
+    pub auto_takeover_on_read: bool,
 }
 
 impl BrokerServerConfig {
@@ -136,6 +181,7 @@ impl BrokerServerConfig {
             chrome_binary: None,
             chrome_flags: Vec::new(),
             takeover_timeout: Duration::from_secs(600),
+            auto_takeover_on_read: false,
         }
     }
 
@@ -173,6 +219,13 @@ impl BrokerServerConfig {
         self.takeover_timeout = timeout;
         self
     }
+
+    /// Enable or disable automatic headed takeover recovery on read commands.
+    #[must_use]
+    pub fn with_auto_takeover_on_read(mut self, enabled: bool) -> Self {
+        self.auto_takeover_on_read = enabled;
+        self
+    }
 }
 
 #[derive(Debug, Default)]
@@ -187,16 +240,106 @@ impl ResultCache {
     }
 
     fn insert(&mut self, key: String, value: Value) {
+        self.insert_bounded(key, value, MAX_CACHED_WRITE_RESULTS);
+    }
+
+    fn insert_bounded(&mut self, key: String, value: Value, max_entries: usize) {
         if !self.entries.contains_key(&key) {
             self.order.push_back(key.clone());
         }
         self.entries.insert(key, value);
-        while self.entries.len() > MAX_CACHED_REQUEST_RESULTS {
+        while self.entries.len() > max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
             } else {
                 break;
             }
+        }
+    }
+}
+
+fn classify_broker_open_url(raw: &str) -> Result<TabDomain> {
+    let disallowed = || {
+        DoudouError::new(
+            "BROKER_URL_NOT_ALLOWED",
+            "The broker only opens supported Douyin pages.",
+        )
+    };
+    let parsed = url::Url::parse(raw.trim()).map_err(|_| disallowed())?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(disallowed());
+    }
+    match parsed.host_str() {
+        Some("creator.douyin.com") => Ok(TabDomain::Creator),
+        Some("www.douyin.com") => {
+            let path = parsed.path();
+            if path == "/chat" || path.starts_with("/chat/") {
+                Ok(TabDomain::Chat)
+            } else {
+                Ok(TabDomain::Web)
+            }
+        }
+        _ => Err(disallowed()),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandLockScope {
+    /// Lock-free instant control/status inspection or concurrent read-only `chat.watch`.
+    LockFree,
+    /// Serialized strictly within a single task domain (`Chat`, `Creator`, or `Web`), allowing
+    /// distinct domains to execute in parallel on their dedicated tabs without blocking each other.
+    Domain(TabDomain),
+    /// Coordinates both `Creator` and `Web` tabs in canonical order (`Creator -> Web`) without
+    /// blocking `Chat`.
+    CreatorAndWeb,
+    /// Browser-wide lifecycle / mode-switch / auth operation acquiring all domain locks in
+    /// canonical order (`Chat -> Creator -> Web`).
+    ExclusiveAll,
+}
+
+struct HeldCommandLocks {
+    chat: Option<tokio::sync::OwnedMutexGuard<()>>,
+    creator: Option<tokio::sync::OwnedMutexGuard<()>>,
+    web: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl HeldCommandLocks {
+    const fn is_exclusive_all(&self) -> bool {
+        self.chat.is_some() && self.creator.is_some() && self.web.is_some()
+    }
+
+    const fn holds_creator(&self) -> bool {
+        self.creator.is_some()
+    }
+
+    fn downgrade_to(&mut self, scope: CommandLockScope) {
+        match scope {
+            CommandLockScope::LockFree => {
+                self.chat = None;
+                self.creator = None;
+                self.web = None;
+            }
+            CommandLockScope::Domain(TabDomain::Chat) => {
+                self.creator = None;
+                self.web = None;
+            }
+            CommandLockScope::Domain(TabDomain::Creator) => {
+                self.chat = None;
+                self.web = None;
+            }
+            CommandLockScope::Domain(TabDomain::Web) => {
+                self.chat = None;
+                self.creator = None;
+            }
+            CommandLockScope::CreatorAndWeb => {
+                self.chat = None;
+            }
+            CommandLockScope::ExclusiveAll => {}
         }
     }
 }
@@ -208,16 +351,29 @@ struct BrokerState {
     paths: ProfilePaths,
     idle_timeout: Duration,
     takeover_timeout: Duration,
+    auto_takeover_on_read: bool,
+    fake_browser: bool,
     token: String,
-    session: Arc<AsyncMutex<ChromeSession>>,
+    status_session: ChromeSession,
+    chat_session: Arc<AsyncMutex<ChromeSession>>,
+    creator_session: Arc<AsyncMutex<ChromeSession>>,
+    web_session: Arc<AsyncMutex<ChromeSession>>,
     handler: Option<Arc<dyn BrokerHandler>>,
-    /// Single-flight mutex serializing all broker commands per profile (`NoConcurrentWrites`).
-    command_lock: Arc<AsyncMutex<()>>,
+    /// Per-domain command serialization locks (canonical acquisition order: `Chat -> Creator -> Web`).
+    chat_lock: Arc<AsyncMutex<()>>,
+    creator_lock: Arc<AsyncMutex<()>>,
+    web_lock: Arc<AsyncMutex<()>>,
     queue_count: AtomicUsize,
-    active_request: Mutex<Option<String>>,
+    /// Number of active concurrent read-only `chat.watch` subscribers (prevents idle exit while watching).
+    active_watchers: AtomicUsize,
+    /// Number of in-flight external write commands (prevents shutdown teardown mid-write).
+    active_writes: AtomicUsize,
+    active_requests: Mutex<Vec<String>>,
     last_completed_monotonic: Mutex<Instant>,
     last_completed_at: Mutex<String>,
-    request_results: Mutex<ResultCache>,
+    last_failed_takeover_at: Mutex<Option<Instant>>,
+    write_results: Mutex<ResultCache>,
+    read_results: Mutex<ResultCache>,
     stopped: std::sync::atomic::AtomicBool,
     stop_notify: Notify,
     registration_path: Mutex<Option<PathBuf>>,
@@ -234,6 +390,214 @@ impl BrokerState {
         self.stop_notify.notify_waiters();
     }
 
+    fn any_domain_locked(&self) -> bool {
+        self.chat_lock.try_lock().is_err()
+            || self.creator_lock.try_lock().is_err()
+            || self.web_lock.try_lock().is_err()
+    }
+
+    fn session_for_domain(&self, domain: TabDomain) -> &Arc<AsyncMutex<ChromeSession>> {
+        match domain {
+            TabDomain::Chat => &self.chat_session,
+            TabDomain::Creator => &self.creator_session,
+            TabDomain::Web => &self.web_session,
+        }
+    }
+
+    fn resolve_command_scope(
+        &self,
+        command: &str,
+        params: &Value,
+        semantics: CommandSemantics,
+        data_root: &Path,
+    ) -> (CommandLockScope, TabDomain) {
+        match command {
+            "ping" | "status" | "session.status" | "shutdown" => {
+                (CommandLockScope::LockFree, TabDomain::Chat)
+            }
+            "chat.watch" if semantics == CommandSemantics::Read => {
+                (CommandLockScope::LockFree, TabDomain::Chat)
+            }
+            "browser.visible" | "login.wait" | "protocol.capture" => {
+                (CommandLockScope::ExclusiveAll, TabDomain::Chat)
+            }
+            cmd if cmd.starts_with("session.auth.") => {
+                (CommandLockScope::ExclusiveAll, TabDomain::Chat)
+            }
+            "session.refresh" | "conversations.refresh" | "messages.collect" => {
+                (CommandLockScope::Domain(TabDomain::Chat), TabDomain::Chat)
+            }
+            cmd if cmd.starts_with("chat.") => {
+                (CommandLockScope::Domain(TabDomain::Chat), TabDomain::Chat)
+            }
+            "page.open" => {
+                let url = params.get("url").and_then(Value::as_str).unwrap_or("");
+                match classify_broker_open_url(url) {
+                    Ok(TabDomain::Chat) => {
+                        (CommandLockScope::Domain(TabDomain::Chat), TabDomain::Chat)
+                    }
+                    Ok(domain) => (CommandLockScope::Domain(domain), domain),
+                    Err(_) => (CommandLockScope::LockFree, TabDomain::Web),
+                }
+            }
+            "page.doctor" => {
+                let has_conversation = params
+                    .get("conversation")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if has_conversation {
+                    (CommandLockScope::Domain(TabDomain::Chat), TabDomain::Chat)
+                } else {
+                    match params.get("domain").and_then(Value::as_str) {
+                        Some("creator") => (
+                            CommandLockScope::Domain(TabDomain::Creator),
+                            TabDomain::Creator,
+                        ),
+                        Some("web") => (CommandLockScope::Domain(TabDomain::Web), TabDomain::Web),
+                        _ => (CommandLockScope::Domain(TabDomain::Chat), TabDomain::Chat),
+                    }
+                }
+            }
+            "video.works.list"
+            | "video.mixes.list"
+            | "video.mix.detail"
+            | "video.mix.items"
+            | "video.mix.create.preview"
+            | "video.mix.create.execute"
+            | "video.mix.update.preview"
+            | "video.mix.update.execute"
+            | "video.mix.items.edit.preview"
+            | "video.mix.items.edit.execute"
+            | "video.mix.reorder.preview"
+            | "video.mix.reorder.execute"
+            | "video.mix.delete.preview"
+            | "video.mix.delete.execute"
+            | "video.games.search"
+            | "video.pois.search"
+            | "video.tags.search"
+            | "video.item.info"
+            | "video.comments.list"
+            | "video.publish.preview"
+            | "video.publish.execute"
+            | "video.delete.preview"
+            | "video.delete.execute" => (
+                CommandLockScope::Domain(TabDomain::Creator),
+                TabDomain::Creator,
+            ),
+            "video.interaction.execute" => {
+                let op = params
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let plan_opt = params
+                    .get("plan_id")
+                    .and_then(Value::as_str)
+                    .and_then(|pid| {
+                        load_plan(&self.home, data_root, &self.profile_name, pid, None).ok()
+                    });
+                let is_creator_block_delete = op == "video.comment.delete"
+                    && plan_opt
+                        .as_ref()
+                        .is_some_and(|plan| plan.payload["block"].as_bool() == Some(true));
+                let can_try_creator_fast_path =
+                    matches!(
+                        op,
+                        "video.comment.create" | "video.comment.reply" | "video.comment.like"
+                    ) && self.status_session.has_open_tab(TabDomain::Creator)
+                        && plan_opt.as_ref().is_some_and(|plan| {
+                            plan.payload["sec_uid"]
+                                .as_str()
+                                .is_some_and(|s| !s.trim().is_empty())
+                                && plan.payload["image_path"]
+                                    .as_str()
+                                    .is_none_or(|s| s.trim().is_empty())
+                        });
+                if is_creator_block_delete {
+                    (
+                        CommandLockScope::Domain(TabDomain::Creator),
+                        TabDomain::Creator,
+                    )
+                } else if can_try_creator_fast_path {
+                    (CommandLockScope::CreatorAndWeb, TabDomain::Web)
+                } else {
+                    (CommandLockScope::Domain(TabDomain::Web), TabDomain::Web)
+                }
+            }
+            "identity.resolve"
+            | "videos.collect"
+            | "video.collect"
+            | "video.interaction.preview" => {
+                (CommandLockScope::Domain(TabDomain::Web), TabDomain::Web)
+            }
+            // Custom handler commands default to full single-flight serialization.
+            _ => (CommandLockScope::ExclusiveAll, TabDomain::Chat),
+        }
+    }
+
+    async fn acquire_locks(
+        &self,
+        scope: CommandLockScope,
+        deadline: Instant,
+    ) -> std::result::Result<HeldCommandLocks, ()> {
+        async fn lock_owned_with_deadline(
+            mutex: &Arc<AsyncMutex<()>>,
+            deadline: Instant,
+        ) -> std::result::Result<tokio::sync::OwnedMutexGuard<()>, ()> {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(());
+            }
+            tokio::time::timeout(remaining, Arc::clone(mutex).lock_owned())
+                .await
+                .map_err(|_| ())
+        }
+
+        match scope {
+            CommandLockScope::LockFree => Ok(HeldCommandLocks {
+                chat: None,
+                creator: None,
+                web: None,
+            }),
+            CommandLockScope::Domain(TabDomain::Chat) => Ok(HeldCommandLocks {
+                chat: Some(lock_owned_with_deadline(&self.chat_lock, deadline).await?),
+                creator: None,
+                web: None,
+            }),
+            CommandLockScope::Domain(TabDomain::Creator) => Ok(HeldCommandLocks {
+                chat: None,
+                creator: Some(lock_owned_with_deadline(&self.creator_lock, deadline).await?),
+                web: None,
+            }),
+            CommandLockScope::Domain(TabDomain::Web) => Ok(HeldCommandLocks {
+                chat: None,
+                creator: None,
+                web: Some(lock_owned_with_deadline(&self.web_lock, deadline).await?),
+            }),
+            CommandLockScope::CreatorAndWeb => {
+                // Canonical order: Creator -> Web.
+                let creator = lock_owned_with_deadline(&self.creator_lock, deadline).await?;
+                let web = lock_owned_with_deadline(&self.web_lock, deadline).await?;
+                Ok(HeldCommandLocks {
+                    chat: None,
+                    creator: Some(creator),
+                    web: Some(web),
+                })
+            }
+            CommandLockScope::ExclusiveAll => {
+                // Canonical order: Chat -> Creator -> Web (prevents any lock-ordering cycle).
+                let chat = lock_owned_with_deadline(&self.chat_lock, deadline).await?;
+                let creator = lock_owned_with_deadline(&self.creator_lock, deadline).await?;
+                let web = lock_owned_with_deadline(&self.web_lock, deadline).await?;
+                Ok(HeldCommandLocks {
+                    chat: Some(chat),
+                    creator: Some(creator),
+                    web: Some(web),
+                })
+            }
+        }
+    }
+
     async fn refresh_descriptor(&self) {
         if self.is_stopped() {
             return;
@@ -245,12 +609,10 @@ impl BrokerState {
         if desc.get("pid").and_then(Value::as_u64) != Some(u64::from(pid)) {
             return;
         }
-        let status = tokio::time::timeout(Duration::from_secs(2), async {
-            let guard = self.session.lock().await;
-            guard.status().await
-        })
-        .await
-        .ok();
+        // Read-only status probe never blocks on any domain command mutex.
+        let status = tokio::time::timeout(Duration::from_secs(2), self.status_session.status())
+            .await
+            .ok();
         let last_activity = self
             .last_completed_at
             .lock()
@@ -272,9 +634,47 @@ impl BrokerState {
         }
     }
 
-    async fn cleanup(&self) {
+    fn get_cached_result(&self, request_id: &str) -> Option<Value> {
+        if let Some(w) = self
+            .write_results
+            .lock()
+            .expect("write_results cache poisoned")
+            .get(request_id)
         {
-            let mut guard = self.session.lock().await;
+            return Some(w);
+        }
+        self.read_results
+            .lock()
+            .expect("read_results cache poisoned")
+            .get(request_id)
+    }
+
+    fn cache_result(&self, request_id: String, semantics: CommandSemantics, response: Value) {
+        if semantics == CommandSemantics::Write {
+            self.write_results
+                .lock()
+                .expect("write_results cache poisoned")
+                .insert(request_id, response);
+        } else if serde_json::to_vec(&response)
+            .is_ok_and(|bytes| bytes.len() <= MAX_CACHED_READ_BYTES)
+        {
+            self.read_results
+                .lock()
+                .expect("read_results cache poisoned")
+                .insert_bounded(request_id, response, MAX_CACHED_READ_RESULTS);
+        }
+    }
+
+    async fn cleanup(&self) {
+        // Acquire all domain command locks in canonical order (`Chat -> Creator -> Web`) before
+        // tearing down Chrome or releasing `ProfileLock` so an in-flight write can never race
+        // against browser termination or `.lock.json` release.
+        let drain_deadline = Instant::now() + Duration::from_secs(60);
+        let _exclusive = self
+            .acquire_locks(CommandLockScope::ExclusiveAll, drain_deadline)
+            .await;
+        {
+            let mut guard = self.chat_session.lock().await;
             let _ = guard.close().await;
         }
         let _ = fs::remove_file(&self.paths.broker_descriptor);
@@ -295,7 +695,7 @@ impl BrokerState {
         }
     }
 
-    /// Execute one already-authenticated request JSON value under the single-flight command lock.
+    /// Execute one already-authenticated request JSON value under its per-domain or exclusive lock.
     async fn execute(&self, request: &Value) -> Value {
         let request_id = request
             .get("request_id")
@@ -331,63 +731,75 @@ impl BrokerState {
         }
 
         // Idempotent replay check: return cached result immediately without re-executing.
-        if let Some(cached) = self
-            .request_results
-            .lock()
-            .expect("result cache poisoned")
-            .get(&request_id)
-        {
+        if let Some(cached) = self.get_cached_result(&request_id) {
             return cached;
         }
 
-        let received_at = std::time::Instant::now();
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let effective_data_root = request
+            .get("data_root")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || self.data_root.clone(),
+                |s| absolutize_path(&doudou_core::expand_tilde(Path::new(s))),
+            );
+
+        let received_at = Instant::now();
         let requested_timeout = request
             .get("command_timeout_seconds")
             .and_then(Value::as_f64)
-            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECONDS);
+            .filter(|v| v.is_finite())
+            .unwrap_or_else(|| command_timeout_seconds(&command, &params));
         let command_timeout =
             requested_timeout.clamp(MIN_COMMAND_TIMEOUT_SECONDS, MAX_COMMAND_TIMEOUT_SECONDS);
+        let lock_deadline = received_at + Duration::from_secs_f64(command_timeout);
 
-        self.queue_count.fetch_add(1, Ordering::SeqCst);
-        let queue_guard = QueueDecrementGuard(&self.queue_count);
-        let Ok(cmd_guard) = tokio::time::timeout(
-            Duration::from_secs_f64(command_timeout),
-            self.command_lock.lock(),
-        )
-        .await
-        else {
-            drop(queue_guard);
-            let err = DoudouError::new(
-                "BROKER_COMMAND_TIMEOUT",
-                "The queued broker command timed out waiting for an earlier command to finish; execution did not start.",
-            )
-            .with_details(json!({
-                "request_id": request_id,
-                "timeout_seconds": command_timeout,
-                "write_started": false,
-            }));
-            return json!({
-                "ok": false,
-                "request_id": request_id,
-                "semantics": semantics.as_str(),
-                "error": {
-                    "code": err.code,
-                    "message": err.message,
-                    "details": err.details,
-                },
-            });
+        let (scope, domain) =
+            self.resolve_command_scope(&command, &params, semantics, &effective_data_root);
+        let is_concurrent_watch = command == "chat.watch" && semantics == CommandSemantics::Read;
+        let _watch_guard = if is_concurrent_watch {
+            self.active_watchers.fetch_add(1, Ordering::SeqCst);
+            Some(QueueDecrementGuard(&self.active_watchers))
+        } else {
+            None
         };
-        // Decrement queue count as soon as we hold the command lock.
-        drop(queue_guard);
 
-        // Re-check cache after acquiring single-flight lock in case an identical request_id
-        // completed while we were waiting in the queue!
-        if let Some(cached) = self
-            .request_results
-            .lock()
-            .expect("result cache poisoned")
-            .get(&request_id)
-        {
+        let mut cmd_guard = if scope == CommandLockScope::LockFree {
+            None
+        } else {
+            self.queue_count.fetch_add(1, Ordering::SeqCst);
+            let queue_guard = QueueDecrementGuard(&self.queue_count);
+            let Ok(guard) = self.acquire_locks(scope, lock_deadline).await else {
+                drop(queue_guard);
+                let err = DoudouError::new(
+                    "BROKER_COMMAND_TIMEOUT",
+                    "The queued broker command timed out waiting for an earlier command to finish; execution did not start.",
+                )
+                .with_details(json!({
+                    "request_id": request_id,
+                    "timeout_seconds": command_timeout,
+                    "write_started": false,
+                }));
+                return json!({
+                    "ok": false,
+                    "request_id": request_id,
+                    "semantics": semantics.as_str(),
+                    "error": {
+                        "code": err.code,
+                        "message": err.message,
+                        "details": err.details,
+                    },
+                });
+            };
+            drop(queue_guard);
+            Some(guard)
+        };
+
+        // Re-check cache after acquiring domain lock(s) in case an identical request_id
+        // completed while we were waiting in the queue.
+        if let Some(cached) = self.get_cached_result(&request_id) {
             return cached;
         }
 
@@ -414,22 +826,71 @@ impl BrokerState {
             });
         }
 
-        let active_guard = ActiveRequestGuard::new(&self.active_request, request_id.clone());
+        let active_guard = if scope == CommandLockScope::LockFree {
+            None
+        } else {
+            Some(ActiveRequestGuard::new(
+                &self.active_requests,
+                request_id.clone(),
+            ))
+        };
+        let _write_guard = if semantics == CommandSemantics::Write {
+            self.active_writes.fetch_add(1, Ordering::SeqCst);
+            Some(QueueDecrementGuard(&self.active_writes))
+        } else {
+            None
+        };
 
         let started_at = utc_now();
-        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
-        let effective_data_root = request
-            .get("data_root")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| self.data_root.clone(), |s| absolutize_path(Path::new(s)));
+        let outcome = if semantics == CommandSemantics::Write {
+            tokio::time::timeout(
+                Duration::from_secs_f64(remaining_timeout),
+                self.dispatch_with_read_recovery(
+                    &command,
+                    &params,
+                    semantics,
+                    &effective_data_root,
+                    scope,
+                    domain,
+                    &mut cmd_guard,
+                    lock_deadline,
+                ),
+            )
+            .await
+        } else {
+            tokio::select! {
+                res = tokio::time::timeout(
+                    Duration::from_secs_f64(remaining_timeout),
+                    self.dispatch_with_read_recovery(
+                        &command,
+                        &params,
+                        semantics,
+                        &effective_data_root,
+                        scope,
+                        domain,
+                        &mut cmd_guard,
+                        lock_deadline,
+                    ),
+                ) => res,
+                () = self.stop_notify.notified() => {
+                    Ok(Err(DoudouError::new(
+                        "BROKER_STOPPING",
+                        "The broker was stopped while the command was in progress.",
+                    )))
+                }
+            }
+        };
 
-        let outcome = tokio::time::timeout(
-            Duration::from_secs_f64(remaining_timeout),
-            self.dispatch_with_read_recovery(&command, &params, semantics, &effective_data_root),
-        )
-        .await;
+        let held_exclusive = cmd_guard
+            .as_ref()
+            .is_some_and(HeldCommandLocks::is_exclusive_all);
+        if held_exclusive
+            && command != "browser.visible"
+            && (outcome.is_err() || matches!(&outcome, Ok(Err(e)) if e.code == "BROKER_STOPPING"))
+        {
+            let mut guard = self.chat_session.lock().await;
+            guard.ensure_headless_restored().await;
+        }
 
         let response = match outcome {
             Ok(Ok(result)) => {
@@ -441,10 +902,7 @@ impl BrokerState {
                     "completed_at": utc_now(),
                     "result": result,
                 });
-                self.request_results
-                    .lock()
-                    .expect("result cache poisoned")
-                    .insert(request_id.clone(), resp.clone());
+                self.cache_result(request_id.clone(), semantics, resp.clone());
                 resp
             }
             Err(_) => {
@@ -465,15 +923,12 @@ impl BrokerState {
                 }));
                 let resp = error_response(Some(&request_id), &err);
                 if semantics == CommandSemantics::Write {
-                    self.request_results
-                        .lock()
-                        .expect("result cache poisoned")
-                        .insert(request_id.clone(), resp.clone());
+                    self.cache_result(request_id.clone(), semantics, resp.clone());
                 }
                 resp
             }
             Ok(Err(err)) => {
-                self.classify_command_error(&request_id, semantics, err)
+                self.classify_command_error(&request_id, semantics, domain, err)
                     .await
             }
         };
@@ -498,6 +953,7 @@ impl BrokerState {
         &self,
         request_id: &str,
         semantics: CommandSemantics,
+        domain: TabDomain,
         err: DoudouError,
     ) -> Value {
         if matches!(
@@ -512,7 +968,7 @@ impl BrokerState {
                 .cloned()
                 .unwrap_or_default();
             let kind = {
-                let mut guard = self.session.lock().await;
+                let mut guard = self.session_for_domain(domain).lock().await;
                 guard.detect_verification_kind().await.ok().flatten()
             };
             let takeover = if err.code == "LOGIN_REQUIRED" || kind.is_some() {
@@ -546,22 +1002,23 @@ impl BrokerState {
             };
             let resp = error_response(Some(request_id), &enriched);
             if semantics == CommandSemantics::Write {
-                self.request_results
-                    .lock()
-                    .expect("result cache poisoned")
-                    .insert(request_id.to_owned(), resp.clone());
+                self.cache_result(request_id.to_owned(), semantics, resp.clone());
             }
             return resp;
         }
 
         let write_started = err.is_write_started();
+        let explicitly_known_failure = err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("result_known"))
+            .and_then(Value::as_bool)
+            == Some(true)
+            && DETERMINISTIC_WRITE_ERRORS.contains(&err.code.as_str());
 
-        if DETERMINISTIC_WRITE_ERRORS.contains(&err.code.as_str()) || !write_started {
+        if !write_started || explicitly_known_failure {
             let resp = error_response(Some(request_id), &err);
-            self.request_results
-                .lock()
-                .expect("result cache poisoned")
-                .insert(request_id.to_owned(), resp.clone());
+            self.cache_result(request_id.to_owned(), semantics, resp.clone());
             return resp;
         }
 
@@ -577,27 +1034,37 @@ impl BrokerState {
                 "cause_details": err.details,
             }));
             let resp = error_response(Some(request_id), &wrapped);
-            self.request_results
-                .lock()
-                .expect("result cache poisoned")
-                .insert(request_id.to_owned(), resp.clone());
+            self.cache_result(request_id.to_owned(), semantics, resp.clone());
             return resp;
         }
 
         error_response(Some(request_id), &err)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn dispatch_with_read_recovery(
         &self,
         command: &str,
         params: &Value,
         semantics: CommandSemantics,
         data_root: &Path,
+        initial_scope: CommandLockScope,
+        domain: TabDomain,
+        held_locks: &mut Option<HeldCommandLocks>,
+        lock_deadline: Instant,
     ) -> Result<Value> {
-        match self.dispatch(command, params, data_root).await {
+        let held_creator = held_locks
+            .as_ref()
+            .is_some_and(HeldCommandLocks::holds_creator);
+        match self
+            .dispatch(command, params, data_root, domain, held_creator)
+            .await
+        {
             Ok(val) => Ok(val),
             Err(err) => {
-                if semantics != CommandSemantics::Read
+                if !self.auto_takeover_on_read
+                    || semantics != CommandSemantics::Read
                     || !matches!(
                         err.code.as_str(),
                         "LOGIN_REQUIRED" | "VERIFICATION_REQUIRED"
@@ -606,42 +1073,99 @@ impl BrokerState {
                     return Err(err);
                 }
                 let kind = {
-                    let mut guard = self.session.lock().await;
+                    let mut guard = self.session_for_domain(domain).lock().await;
                     guard.detect_verification_kind().await.ok().flatten()
                 };
                 if err.code == "VERIFICATION_REQUIRED" && kind.is_none() {
                     return Err(err);
                 }
-                {
-                    let mut guard = self.session.lock().await;
-                    let _ = guard
+                if !self.fake_browser {
+                    let in_cooldown = self
+                        .last_failed_takeover_at
+                        .lock()
+                        .expect("takeover cooldown mutex poisoned")
+                        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(120));
+                    if in_cooldown {
+                        return Err(err);
+                    }
+                }
+                // Upgrade cleanly to ExclusiveAll (`Chat -> Creator -> Web`) before restarting
+                // Chrome in headed takeover mode so no sibling domain tab is interrupted mid-flight.
+                *held_locks = None;
+                let exclusive = self
+                    .acquire_locks(CommandLockScope::ExclusiveAll, lock_deadline)
+                    .await
+                    .map_err(|()| err.clone())?;
+                *held_locks = Some(exclusive);
+
+                let takeover_res = {
+                    let mut guard = self.chat_session.lock().await;
+                    guard
                         .ensure_authenticated(AuthPolicy::InteractiveTakeover {
                             timeout: self.takeover_timeout,
                             poll_interval: Duration::from_millis(500),
                         })
-                        .await?;
+                        .await
+                };
+                match takeover_res {
+                    Ok(_) => {
+                        *self
+                            .last_failed_takeover_at
+                            .lock()
+                            .expect("takeover cooldown mutex poisoned") = None;
+                    }
+                    Err(takeover_err) => {
+                        *self
+                            .last_failed_takeover_at
+                            .lock()
+                            .expect("takeover cooldown mutex poisoned") = Some(Instant::now());
+                        return Err(takeover_err);
+                    }
                 }
-                self.dispatch(command, params, data_root).await
+                // Restore original lock scope before retrying so `LockFree` commands (e.g.
+                // `chat.watch`, which locks `chat_lock` internally) never self-deadlock and
+                // sibling domain locks are released immediately after takeover finishes.
+                if initial_scope == CommandLockScope::LockFree {
+                    *held_locks = None;
+                } else if let Some(guards) = held_locks.as_mut() {
+                    guards.downgrade_to(initial_scope);
+                }
+                let retry_held_creator = held_locks
+                    .as_ref()
+                    .is_some_and(HeldCommandLocks::holds_creator);
+                self.dispatch(command, params, data_root, domain, retry_held_creator)
+                    .await
             }
         }
     }
 
-    async fn dispatch(&self, command: &str, params: &Value, data_root: &Path) -> Result<Value> {
+    async fn inspect_status_nonblocking(&self) -> doudou_cdp::SessionStatus {
+        self.status_session.status().await
+    }
+
+    async fn dispatch(
+        &self,
+        command: &str,
+        params: &Value,
+        data_root: &Path,
+        domain: TabDomain,
+        held_creator_lock: bool,
+    ) -> Result<Value> {
+        let domain_session = self.session_for_domain(domain);
         match command {
             "ping" => Ok(json!({
                 "pong": true,
                 "pid": std::process::id(),
             })),
             "status" => {
-                let browser = {
-                    let guard = self.session.lock().await;
-                    guard.status().await
+                let browser = self.inspect_status_nonblocking().await;
+                let (active, active_list) = {
+                    let guard = self
+                        .active_requests
+                        .lock()
+                        .expect("active_requests lock poisoned");
+                    (guard.first().cloned(), guard.clone())
                 };
-                let active = self
-                    .active_request
-                    .lock()
-                    .expect("active_request lock poisoned")
-                    .clone();
                 let last_completed = self
                     .last_completed_at
                     .lock()
@@ -652,7 +1176,14 @@ impl BrokerState {
                     "profile_id": self.paths.profile_id,
                     "data_root": self.data_root.display().to_string(),
                     "queue_count": self.queue_count.load(Ordering::SeqCst),
+                    "active_watchers": self.active_watchers.load(Ordering::SeqCst),
                     "active_request": active,
+                    "active_requests": active_list,
+                    "domain_locks": {
+                        "chat": self.chat_lock.try_lock().is_err(),
+                        "creator": self.creator_lock.try_lock().is_err(),
+                        "web": self.web_lock.try_lock().is_err(),
+                    },
                     "idle_timeout_seconds": self.idle_timeout.as_secs_f64(),
                     "last_completed_at": last_completed,
                     "browser": browser,
@@ -668,7 +1199,7 @@ impl BrokerState {
                 } else {
                     SessionMode::Headless
                 };
-                let mut guard = self.session.lock().await;
+                let mut guard = self.chat_session.lock().await;
                 let transition = guard
                     .switch_mode(target, PreserveUrl::KeepDouyinUrl)
                     .await?;
@@ -682,15 +1213,18 @@ impl BrokerState {
             }
             "page.open" => {
                 let url = params.get("url").and_then(Value::as_str).unwrap_or("");
-                if !url.starts_with("https://www.douyin.com/") && url != "https://www.douyin.com" {
-                    return Err(DoudouError::new(
-                        "BROKER_URL_NOT_ALLOWED",
-                        "The broker only opens supported Douyin pages.",
-                    ));
-                }
-                let mut guard = self.session.lock().await;
+                let target_domain = classify_broker_open_url(url)?;
+                let mut guard = self.session_for_domain(target_domain).lock().await;
                 let nav = guard.navigate_douyin(url).await?;
                 Ok(serde_json::to_value(nav).unwrap_or(Value::Null))
+            }
+            "chat.watch" => {
+                crate::features::chat::watch_with_domain_lock(
+                    &self.chat_session,
+                    Some(&self.chat_lock),
+                    params,
+                )
+                .await
             }
             "login.wait" => {
                 let timeout_secs = params
@@ -698,7 +1232,7 @@ impl BrokerState {
                     .and_then(Value::as_f64)
                     .unwrap_or(600.0)
                     .clamp(0.1, MAX_COMMAND_TIMEOUT_SECONDS);
-                let mut guard = self.session.lock().await;
+                let mut guard = self.chat_session.lock().await;
                 let auth = guard
                     .ensure_authenticated(AuthPolicy::InteractiveTakeover {
                         timeout: Duration::from_secs_f64(timeout_secs),
@@ -715,15 +1249,19 @@ impl BrokerState {
                 Ok(json!({ "stopping": true }))
             }
             _ => {
+                let creator_fast_session = held_creator_lock.then_some(&self.creator_session);
                 if let Some(handler) = &self.handler
                     && let Some(handled) = handler
-                        .handle(
+                        .handle_with_context(
                             command,
                             params,
-                            &self.session,
-                            &self.home,
-                            data_root,
-                            &self.profile_name,
+                            BrokerDispatchContext {
+                                session: domain_session,
+                                creator_session: creator_fast_session,
+                                home: &self.home,
+                                data_root,
+                                profile_name: &self.profile_name,
+                            },
                         )
                         .await?
                 {
@@ -731,17 +1269,14 @@ impl BrokerState {
                 }
                 match command {
                     "session.status" => {
-                        let status = {
-                            let guard = self.session.lock().await;
-                            guard.status().await
-                        };
+                        let status = self.inspect_status_nonblocking().await;
                         Ok(json!({
                             "status": "ok",
                             "browser": status,
                         }))
                     }
                     "session.refresh" => {
-                        let mut guard = self.session.lock().await;
+                        let mut guard = self.chat_session.lock().await;
                         let login = guard.ensure_authenticated(AuthPolicy::FailFast).await?;
                         let status = guard.status().await;
                         Ok(json!({
@@ -769,19 +1304,24 @@ impl Drop for QueueDecrementGuard<'_> {
     }
 }
 
-struct ActiveRequestGuard<'a>(&'a Mutex<Option<String>>);
+struct ActiveRequestGuard<'a> {
+    slot: &'a Mutex<Vec<String>>,
+    request_id: String,
+}
 
 impl<'a> ActiveRequestGuard<'a> {
-    fn new(slot: &'a Mutex<Option<String>>, request_id: String) -> Self {
-        *slot.lock().expect("active_request lock poisoned") = Some(request_id);
-        Self(slot)
+    fn new(slot: &'a Mutex<Vec<String>>, request_id: String) -> Self {
+        slot.lock()
+            .expect("active_requests lock poisoned")
+            .push(request_id.clone());
+        Self { slot, request_id }
     }
 }
 
 impl Drop for ActiveRequestGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.slot.lock() {
+            guard.retain(|id| id != &self.request_id);
         }
     }
 }
@@ -894,7 +1434,7 @@ impl BrokerServer {
     ) -> Result<Self> {
         let (_meta, paths) = load_profile(&config.home, &config.data_root, &config.profile_name)?;
         let session = if config.fake_browser {
-            doudou_cdp::FakeBrowserSession::authenticated(paths).into_chrome_session()
+            MultiTabFakeSession::authenticated(paths).into_chrome_session()
         } else {
             let mut sc = SessionConfig::new(paths)
                 .with_mode(SessionMode::Headless)
@@ -1006,6 +1546,11 @@ impl BrokerServer {
             }
         };
 
+        let status_session = session.for_domain(TabDomain::Chat);
+        let creator_session = Arc::new(AsyncMutex::new(session.for_domain(TabDomain::Creator)));
+        let web_session = Arc::new(AsyncMutex::new(session.for_domain(TabDomain::Web)));
+        let chat_session = Arc::new(AsyncMutex::new(session.for_domain(TabDomain::Chat)));
+
         let state = Arc::new(BrokerState {
             home,
             data_root,
@@ -1013,15 +1558,26 @@ impl BrokerServer {
             paths,
             idle_timeout: config.idle_timeout,
             takeover_timeout: config.takeover_timeout,
+            auto_takeover_on_read: config.auto_takeover_on_read,
+            fake_browser: config.fake_browser,
             token,
-            session: Arc::new(AsyncMutex::new(session)),
+            status_session,
+            chat_session,
+            creator_session,
+            web_session,
             handler,
-            command_lock: Arc::new(AsyncMutex::new(())),
+            chat_lock: Arc::new(AsyncMutex::new(())),
+            creator_lock: Arc::new(AsyncMutex::new(())),
+            web_lock: Arc::new(AsyncMutex::new(())),
             queue_count: AtomicUsize::new(0),
-            active_request: Mutex::new(None),
+            active_watchers: AtomicUsize::new(0),
+            active_writes: AtomicUsize::new(0),
+            active_requests: Mutex::new(Vec::new()),
             last_completed_monotonic: Mutex::new(Instant::now()),
             last_completed_at: Mutex::new(started_at),
-            request_results: Mutex::new(ResultCache::default()),
+            last_failed_takeover_at: Mutex::new(None),
+            write_results: Mutex::new(ResultCache::default()),
+            read_results: Mutex::new(ResultCache::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             stop_notify: Notify::new(),
             registration_path: Mutex::new(reg_path),
@@ -1066,23 +1622,38 @@ impl BrokerServer {
         self.state.is_stopped()
     }
 
-    /// Return `true` when a command currently holds the single-flight lock.
+    /// Return `true` when any domain command lock is currently held.
     pub fn is_command_locked(&self) -> bool {
-        self.state.command_lock.try_lock().is_err()
+        self.state.any_domain_locked()
     }
 
-    /// Return the currently executing `request_id`, if any.
+    /// Return the oldest currently executing `request_id`, if any.
     pub fn active_request(&self) -> Option<String> {
         self.state
-            .active_request
+            .active_requests
             .lock()
-            .expect("active_request lock poisoned")
+            .expect("active_requests lock poisoned")
+            .first()
+            .cloned()
+    }
+
+    /// Return all currently executing `request_id`s across active domain tabs.
+    pub fn active_requests(&self) -> Vec<String> {
+        self.state
+            .active_requests
+            .lock()
+            .expect("active_requests lock poisoned")
             .clone()
     }
 
-    /// Access the shared browser session mutex.
+    /// Access the primary [`TabDomain::Chat`] browser session handle.
     pub fn session(&self) -> &Arc<AsyncMutex<ChromeSession>> {
-        &self.state.session
+        &self.state.chat_session
+    }
+
+    /// Access the browser session handle for a specific [`TabDomain`].
+    pub fn domain_session(&self, domain: TabDomain) -> &Arc<AsyncMutex<ChromeSession>> {
+        self.state.session_for_domain(domain)
     }
 
     /// Execute an in-process authenticated broker request directly (bypassing TCP framing).
@@ -1149,14 +1720,15 @@ async fn run_broker_loop(state: Arc<BrokerState>, listener: TcpListener) {
                 }
             }
             _ = idle_tick.tick() => {
-                let locked = state.command_lock.try_lock().is_err();
+                let locked = state.any_domain_locked();
                 let queued = state.queue_count.load(Ordering::SeqCst);
+                let watchers = state.active_watchers.load(Ordering::SeqCst);
                 let idle_for = state
                     .last_completed_monotonic
                     .lock()
                     .expect("last_completed_monotonic lock poisoned")
                     .elapsed();
-                if !locked && queued == 0 && idle_for >= state.idle_timeout {
+                if !locked && queued == 0 && watchers == 0 && idle_for >= state.idle_timeout {
                     debug!(
                         profile = %state.paths.profile_id,
                         idle_ms = idle_for.as_millis(),
@@ -1175,9 +1747,15 @@ async fn run_broker_loop(state: Arc<BrokerState>, listener: TcpListener) {
         connection_tasks.retain(|handle| !handle.is_finished());
     }
 
-    // Drain active client handlers briefly before tearing down resources.
+    // Drain active client handlers before tearing down resources (giving in-flight writes time
+    // to finalize their plan status & receipts cleanly before Chrome or ProfileLock is closed).
     for task in connection_tasks {
-        let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        let drain_budget = if state.active_writes.load(Ordering::SeqCst) > 0 {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(2)
+        };
+        let _ = tokio::time::timeout(drain_budget, task).await;
     }
     state.cleanup().await;
 }

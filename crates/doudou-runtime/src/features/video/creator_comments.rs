@@ -14,8 +14,8 @@ use std::time::Duration;
 use doudou_cdp::{CdpPageOps, ChromeSession, FetchRequest, SessionMode};
 use doudou_core::{DoudouError, Result};
 use doudou_protocol::{
-    CreatorCommentPage, creator_comment_select_options, creator_comment_sort_option,
-    parse_creator_comments_response, parse_creator_works_response, web_path,
+    CreatorCommentPage, creator_comment_select_options, creator_comment_sort_option, creator_i64,
+    creator_u64, parse_creator_comments_response, parse_creator_works_response, web_path,
 };
 use futures_util::stream::{self, StreamExt as _};
 use serde_json::{Value, json};
@@ -80,7 +80,7 @@ async fn collect_creator_works_with_comments(
     max_works: usize,
 ) -> Result<(usize, Vec<WorkMeta>)> {
     let mut cursor: u64 = 0;
-    let mut seen_cursors: BTreeSet<u64> = BTreeSet::new();
+    let mut seen_cursors: BTreeSet<u64> = BTreeSet::from([cursor]);
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
     let mut works_scanned: usize = 0;
     let mut with_comments: Vec<WorkMeta> = Vec::new();
@@ -108,7 +108,7 @@ async fn collect_creator_works_with_comments(
             works_scanned += 1;
             let comment_count = work
                 .pointer("/statistics/comment_count")
-                .and_then(Value::as_u64)
+                .and_then(creator_u64)
                 .unwrap_or(0);
             if comment_count > 0 {
                 let desc = work
@@ -118,7 +118,7 @@ async fn collect_creator_works_with_comments(
                     .unwrap_or("")
                     .trim()
                     .to_owned();
-                let create_time = work.get("create_time").and_then(Value::as_i64).unwrap_or(0);
+                let create_time = work.get("create_time").and_then(creator_i64).unwrap_or(0);
                 with_comments.push(WorkMeta {
                     aweme_id,
                     desc,
@@ -131,7 +131,7 @@ async fn collect_creator_works_with_comments(
             }
         }
         let has_more = parsed["has_more"].as_bool().unwrap_or(false);
-        let next_cursor = parsed["max_cursor"].as_u64().unwrap_or(0);
+        let next_cursor = creator_u64(&parsed["max_cursor"]).unwrap_or(0);
         if !has_more || !seen_cursors.insert(next_cursor) {
             break;
         }
@@ -157,6 +157,7 @@ async fn fetch_work_comment_pages(
     query: &SelectQuery<'_>,
 ) -> Result<CreatorCommentPage> {
     let mut cursor: i64 = query.start_cursor as i64;
+    let mut seen_cursors: BTreeSet<i64> = BTreeSet::from([cursor]);
     let mut all_comments: Vec<Value> = Vec::new();
     let mut seen_cids: BTreeSet<String> = BTreeSet::new();
     let mut total: u64 = 0;
@@ -198,7 +199,7 @@ async fn fetch_work_comment_pages(
             }
         }
         has_more = parsed.has_more;
-        if !has_more || parsed.cursor == cursor {
+        if !has_more || !seen_cursors.insert(parsed.cursor) {
             cursor = parsed.cursor;
             break;
         }
@@ -220,6 +221,7 @@ async fn fetch_comment_replies(
     max_reply_pages: usize,
 ) -> Result<Vec<Value>> {
     let mut cursor: i64 = 0;
+    let mut seen_cursors: BTreeSet<i64> = BTreeSet::from([cursor]);
     let mut replies: Vec<Value> = Vec::new();
     let mut seen_cids: BTreeSet<String> = BTreeSet::new();
 
@@ -250,7 +252,7 @@ async fn fetch_comment_replies(
                 replies.push(item);
             }
         }
-        if !parsed.has_more || parsed.cursor == cursor {
+        if !parsed.has_more || !seen_cursors.insert(parsed.cursor) {
             break;
         }
         cursor = parsed.cursor;
@@ -269,7 +271,7 @@ async fn attach_nested_replies(
         .filter_map(|(idx, item)| {
             let reported = item
                 .get("reported_reply_count")
-                .and_then(Value::as_u64)
+                .and_then(creator_u64)
                 .unwrap_or(0);
             if reported == 0 {
                 return None;
@@ -314,24 +316,24 @@ async fn attach_nested_replies(
 fn sort_comments_globally(comments: &mut [Value], sort: &str) {
     match sort {
         "latest" => comments.sort_by(|a, b| {
-            let ct_a = a.get("create_time").and_then(Value::as_i64).unwrap_or(0);
-            let ct_b = b.get("create_time").and_then(Value::as_i64).unwrap_or(0);
+            let ct_a = a.get("create_time").and_then(creator_i64).unwrap_or(0);
+            let ct_b = b.get("create_time").and_then(creator_i64).unwrap_or(0);
             let cid_a = a.get("cid").and_then(Value::as_str).unwrap_or("");
             let cid_b = b.get("cid").and_then(Value::as_str).unwrap_or("");
             (Reverse(ct_a), Reverse(cid_a)).cmp(&(Reverse(ct_b), Reverse(cid_b)))
         }),
         "oldest" => comments.sort_by(|a, b| {
-            let ct_a = a.get("create_time").and_then(Value::as_i64).unwrap_or(0);
-            let ct_b = b.get("create_time").and_then(Value::as_i64).unwrap_or(0);
+            let ct_a = a.get("create_time").and_then(creator_i64).unwrap_or(0);
+            let ct_b = b.get("create_time").and_then(creator_i64).unwrap_or(0);
             let cid_a = a.get("cid").and_then(Value::as_str).unwrap_or("");
             let cid_b = b.get("cid").and_then(Value::as_str).unwrap_or("");
             (ct_a, cid_a).cmp(&(ct_b, cid_b))
         }),
         "hot" => comments.sort_by(|a, b| {
-            let d_a = a.get("digg_count").and_then(Value::as_i64).unwrap_or(0);
-            let d_b = b.get("digg_count").and_then(Value::as_i64).unwrap_or(0);
-            let ct_a = a.get("create_time").and_then(Value::as_i64).unwrap_or(0);
-            let ct_b = b.get("create_time").and_then(Value::as_i64).unwrap_or(0);
+            let d_a = a.get("digg_count").and_then(creator_i64).unwrap_or(0);
+            let d_b = b.get("digg_count").and_then(creator_i64).unwrap_or(0);
+            let ct_a = a.get("create_time").and_then(creator_i64).unwrap_or(0);
+            let ct_b = b.get("create_time").and_then(creator_i64).unwrap_or(0);
             let cid_a = a.get("cid").and_then(Value::as_str).unwrap_or("");
             let cid_b = b.get("cid").and_then(Value::as_str).unwrap_or("");
             (Reverse(d_a), Reverse(ct_a), Reverse(cid_a)).cmp(&(
@@ -556,15 +558,25 @@ mod tests {
         page.set_url(COMMENT_PAGE);
 
         page.push_fetch_result(
-            "work_list",
+            "work_list?status=0&count=30&max_cursor=0",
+            Ok(ok_json(&json!({
+                "status_code": 0,
+                "has_more": "1",
+                "max_cursor": "1715000000000",
+                "aweme_list": [
+                    {"aweme_id": "100", "desc": "No comments", "create_time": 1000, "statistics": {"comment_count": "0"}},
+                    {"aweme_id": "200", "desc": "Video A", "create_time": "2000", "statistics": {"comment_count": 2}}
+                ]
+            }))),
+        );
+        page.push_fetch_result(
+            "work_list?status=0&count=30&max_cursor=1715000000000",
             Ok(ok_json(&json!({
                 "status_code": 0,
                 "has_more": 0,
                 "max_cursor": 0,
                 "aweme_list": [
-                    {"aweme_id": "100", "desc": "No comments", "create_time": 1000, "statistics": {"comment_count": 0}},
-                    {"aweme_id": "200", "desc": "Video A", "create_time": 2000, "statistics": {"comment_count": 2}},
-                    {"aweme_id": "300", "desc": "Video B", "create_time": 3000, "statistics": {"comment_count": 1}}
+                    {"aweme_id": "300", "desc": "Video B", "create_time": "3000", "statistics": {"comment_count": "1"}}
                 ]
             }))),
         );
@@ -572,17 +584,17 @@ mod tests {
             "aweme_id=200",
             Ok(ok_json(&json!({
                 "status_code": 0,
-                "total": 1,
-                "cursor": 20,
-                "has_more": 0,
+                "total": "1",
+                "cursor": "20",
+                "has_more": "0",
                 "comments": [
                     {
                         "cid": "c200",
                         "aweme_id": "200",
                         "text": "Older comment",
-                        "create_time": 500,
-                        "digg_count": 10,
-                        "reply_comment_total": 1,
+                        "create_time": "500",
+                        "digg_count": "10",
+                        "reply_comment_total": "1",
                         "is_author_digged": false,
                         "user": {"uid": "u1", "nickname": "Alice"}
                     }
@@ -601,7 +613,7 @@ mod tests {
                         "cid": "c300",
                         "aweme_id": "300",
                         "text": "Newer comment",
-                        "create_time": 900,
+                        "create_time": "900",
                         "digg_count": 2,
                         "reply_comment_total": 0,
                         "user": {"uid": "u2", "nickname": "Bob"}

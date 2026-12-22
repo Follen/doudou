@@ -437,12 +437,14 @@ version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "doudou-core",
+ "flate2",
  "hex",
  "md-5",
  "reqwest",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
  "url",
 ]
 

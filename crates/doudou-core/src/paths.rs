@@ -270,11 +270,19 @@ fn has_legacy_identity(value: &Value, identity_context: bool) -> bool {
             {
                 return true;
             }
-            if let Some(props) = map.get("property_list")
-                && props.is_object()
-                && has_legacy_identity(props, true)
-            {
-                return true;
+            if let Some(Value::Object(props)) = map.get("property_list") {
+                for bucket in props.values() {
+                    let has_legacy = match bucket {
+                        Value::Array(_) => has_legacy_identity(bucket, true),
+                        Value::Object(bucket_map) => bucket_map
+                            .get("items")
+                            .is_some_and(|items| has_legacy_identity(items, true)),
+                        _ => false,
+                    };
+                    if has_legacy {
+                        return true;
+                    }
+                }
             }
             false
         }

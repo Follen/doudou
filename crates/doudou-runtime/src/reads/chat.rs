@@ -20,7 +20,7 @@ use doudou_protocol::{
     find_conversation_tickets, find_conversations, get_field, messages_request,
     parse_participants_page, parse_stranger_conversations, parse_stranger_messages,
     participants_request, response_body, stranger_conversations_request, stranger_messages_request,
-    stranger_request, stranger_response_body, web_path,
+    stranger_request, stranger_response_body, web_path, with_envelope_inbox_type,
 };
 use doudou_storage::{
     merge_messages_with_existing, read_conversation_index, read_messages,
@@ -42,8 +42,9 @@ const INIT_V2_ENDPOINT: &str = "https://imapi.douyin.com/v2/message/get_by_user_
 
 async fn im_envelope(session: &mut ChromeSession) -> Result<Vec<u8>> {
     let captured = |s: &ChromeSession| {
-        s.captured_im_envelope()
-            .or_else(|| s.captured_im_init().map(|(req, _)| req))
+        s.captured_im_init()
+            .map(|(req, _)| req)
+            .or_else(|| s.captured_im_envelope())
     };
     if let Some(req) = captured(session) {
         return Ok(req);
@@ -1016,6 +1017,7 @@ pub async fn collect_messages_for_target(
     let mut anchor: i64 = start_anchor
         .and_then(|value| i64::try_from(value).ok())
         .unwrap_or(0);
+    let mut seen_anchors = HashSet::from([anchor.max(0)]);
     let mut reached_end = false;
     let mut found_target = false;
 
@@ -1036,7 +1038,18 @@ pub async fn collect_messages_for_target(
                 .unwrap_or(1);
             let short_id = value_as_u64(conversation.get("conversation_short_id"));
             let body = messages_request(&conv_id, conv_type, short_id, anchor.max(0) as u64, 50, 1);
-            let req = build_command_request(&init_request, 301, &body, None)?;
+            let target_env = conversation
+                .get("inbox_type")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    conversation
+                        .pointer("/core_info/inbox_type")
+                        .and_then(Value::as_u64)
+                })
+                .filter(|&inbox| inbox > 0)
+                .and_then(|inbox| with_envelope_inbox_type(&init_request, inbox).ok())
+                .unwrap_or_else(|| init_request.clone());
+            let req = build_command_request(&target_env, 301, &body, None)?;
             (GET_MESSAGES_ENDPOINT, 301u32, req)
         };
 
@@ -1168,7 +1181,7 @@ pub async fn collect_messages_for_target(
             reached_end = true;
             break;
         }
-        if next_cursor == anchor {
+        if !seen_anchors.insert(next_cursor.max(0)) {
             return Err(DoudouError::new(
                 "MESSAGE_CURSOR_STALLED",
                 "Douyin returned a repeated message pagination cursor while reporting more history.",
@@ -1268,8 +1281,10 @@ pub async fn collect_messages_for_target(
                 || "1970-01-01".to_owned(),
                 |dt| dt.format("%Y-%m-%d").to_string(),
             );
-            let mid = value_as_non_empty_str(message.get("message_id"))
+            let raw_mid = value_as_non_empty_str(message.get("message_id"))
                 .unwrap_or_else(|| "unknown".to_owned());
+            let mid =
+                doudou_core::safe_segment(&raw_mid, 96).unwrap_or_else(|_| "unknown".to_owned());
             let directory = paths.conversations.join("media").join(day).join(mid);
             let results = download_message_images(message, &directory).await;
             attempted += results.len();
@@ -1315,29 +1330,29 @@ pub async fn collect_messages_for_target(
     }))
 }
 
-/// Resolve group members for `requested` queries using cmd 605 participant pagination.
-pub async fn resolve_members(
+const MAX_PARTICIPANT_PAGES: usize = 100;
+
+/// Paginate `cmd 605` (`participants_by_conversation`) to completion when `participants.has_more`
+/// is set (or participants were omitted), enrich member identities via [`resolve_user_identities`],
+/// and write the complete roster back onto `conversation["participants"]`.
+pub async fn hydrate_group_participants(
     session: &mut ChromeSession,
     home: &Path,
     data_root: &Path,
     profile: &str,
-    conversation: &Value,
-    requested: &[String],
+    conversation: &mut Value,
 ) -> Result<Vec<Value>> {
-    if requested.is_empty() {
-        return Ok(Vec::new());
-    }
-    if conversation
+    let is_group = conversation
         .get("conversation_type")
         .and_then(Value::as_u64)
-        != Some(2)
-    {
+        == Some(2)
+        || conversation.get("kind").and_then(Value::as_str) == Some("group");
+    if !is_group {
         return Err(DoudouError::new(
             "MENTION_REQUIRES_GROUP",
             "Mentions are only valid in group conversations.",
         ));
     }
-    let init_request = im_envelope(session).await?;
 
     let initial = conversation
         .get("participants")
@@ -1353,70 +1368,107 @@ pub async fn resolve_members(
     let mut has_more = initial
         .get("has_more")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or_else(|| members.is_empty() && !initial.contains_key("participants"));
 
-    for _ in 0..100 {
-        if !has_more {
-            break;
+    if has_more {
+        let init_request = im_envelope(session).await?;
+        let mut seen_cursors = std::collections::HashSet::from([cursor]);
+
+        for _ in 0..MAX_PARTICIPANT_PAGES {
+            if !has_more {
+                break;
+            }
+            let conv_id =
+                value_as_non_empty_str(conversation.get("conversation_id")).unwrap_or_default();
+            let short_id = value_as_u64(conversation.get("conversation_short_id"));
+            let conv_type = conversation
+                .get("conversation_type")
+                .and_then(Value::as_u64)
+                .unwrap_or(2);
+            let body = participants_request(&conv_id, short_id, conv_type, cursor, 100);
+            let target_env = conversation
+                .get("inbox_type")
+                .and_then(Value::as_u64)
+                .or_else(|| {
+                    conversation
+                        .pointer("/core_info/inbox_type")
+                        .and_then(Value::as_u64)
+                })
+                .filter(|&inbox| inbox > 0)
+                .and_then(|inbox| with_envelope_inbox_type(&init_request, inbox).ok())
+                .unwrap_or_else(|| init_request.clone());
+            let req = build_command_request(&target_env, 605, &body, None)?;
+            let (http_status, raw) = session.post_protobuf(PARTICIPANTS_ENDPOINT, &req).await?;
+            let im_resp = response_body(&raw, 605)?;
+            if im_resp.gateway.is_some() {
+                return Err(DoudouError::new(
+                    "VERIFICATION_REQUIRED",
+                    "Member lookup reached a JSON verification gateway.",
+                ));
+            }
+            let Some(payload) = im_resp.body else {
+                return Err(DoudouError::new(
+                    "PARTICIPANT_LIST_FAILED",
+                    "Group member protocol request failed.",
+                )
+                .with_details(json!({
+                    "http_status": http_status,
+                    "status": im_resp.status,
+                    "status_text": im_resp.status_text,
+                })));
+            };
+            if http_status != 200 || im_resp.status != 0 {
+                return Err(DoudouError::new(
+                    "PARTICIPANT_LIST_FAILED",
+                    "Group member protocol request failed.",
+                )
+                .with_details(json!({
+                    "http_status": http_status,
+                    "status": im_resp.status,
+                    "status_text": im_resp.status_text,
+                })));
+            }
+            let wrapper = decode_fields(&payload)?;
+            let page_bytes = get_field(&wrapper, 1, Some(2))
+                .and_then(|f| f.as_bytes())
+                .unwrap_or(&[]);
+            let page = parse_participants_page(page_bytes);
+            if let Some(items) = page.get("participants").and_then(Value::as_array) {
+                members.extend(items.iter().cloned());
+            }
+            let next_cursor = value_as_u64(page.get("cursor"));
+            has_more = page
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if has_more && (next_cursor == 0 || !seen_cursors.insert(next_cursor)) {
+                return Err(DoudouError::new(
+                    "PARTICIPANT_LIST_FAILED",
+                    "Group member pagination cursor stalled before returning the full member list.",
+                )
+                .with_details(json!({ "cursor": next_cursor })));
+            }
+            cursor = next_cursor;
         }
-        let conv_id =
-            value_as_non_empty_str(conversation.get("conversation_id")).unwrap_or_default();
-        let short_id = value_as_u64(conversation.get("conversation_short_id"));
-        let conv_type = conversation
-            .get("conversation_type")
-            .and_then(Value::as_u64)
-            .unwrap_or(2);
-        let body = participants_request(&conv_id, short_id, conv_type, cursor, 100);
-        let req = build_command_request(&init_request, 605, &body, None)?;
-        let (http_status, raw) = session.post_protobuf(PARTICIPANTS_ENDPOINT, &req).await?;
-        let im_resp = response_body(&raw, 605)?;
-        if im_resp.gateway.is_some() {
-            return Err(DoudouError::new(
-                "VERIFICATION_REQUIRED",
-                "Member lookup reached a JSON verification gateway.",
-            ));
-        }
-        let Some(payload) = im_resp.body else {
+        if has_more {
             return Err(DoudouError::new(
                 "PARTICIPANT_LIST_FAILED",
-                "Group member protocol request failed.",
+                format!("Group member pagination exceeded {MAX_PARTICIPANT_PAGES} pages."),
             )
             .with_details(json!({
-                "http_status": http_status,
-                "status": im_resp.status,
-                "status_text": im_resp.status_text,
-            })));
-        };
-        if http_status != 200 || im_resp.status != 0 {
-            return Err(DoudouError::new(
-                "PARTICIPANT_LIST_FAILED",
-                "Group member protocol request failed.",
-            )
-            .with_details(json!({
-                "http_status": http_status,
-                "status": im_resp.status,
-                "status_text": im_resp.status_text,
+                "cursor": cursor,
+                "max_pages": MAX_PARTICIPANT_PAGES,
             })));
         }
-        let wrapper = decode_fields(&payload)?;
-        let page_bytes = get_field(&wrapper, 1, Some(2))
-            .and_then(|f| f.as_bytes())
-            .unwrap_or(&[]);
-        let page = parse_participants_page(page_bytes);
-        if let Some(items) = page.get("participants").and_then(Value::as_array) {
-            members.extend(items.iter().cloned());
-        }
-        cursor = value_as_u64(page.get("cursor"));
-        has_more = page
-            .get("has_more")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
     }
 
     let mut by_uid: BTreeMap<String, Value> = BTreeMap::new();
     for member in members {
         if let Some(uid) = value_as_non_empty_str(member.get("uid")) {
-            by_uid.insert(uid, member);
+            by_uid
+                .entry(uid)
+                .and_modify(|existing| *existing = merge_json_objects(existing, &member))
+                .or_insert(member);
         }
     }
     let mut unique_members: Vec<Value> = by_uid.into_values().collect();
@@ -1425,12 +1477,18 @@ pub async fn resolve_members(
         .filter_map(|m| {
             m.get("sec_uid")
                 .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned)
         })
         .collect();
     let identities = resolve_user_identities(session, home, data_root, profile, &sec_uids).await?;
     for member in &mut unique_members {
-        if let Some(sec_uid) = member.get("sec_uid").and_then(Value::as_str)
+        if let Some(sec_uid) = member
+            .get("sec_uid")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             && let Some(resolved) = identities.get(sec_uid)
         {
             *member = merge_json_objects(member, resolved);
@@ -1439,19 +1497,59 @@ pub async fn resolve_members(
             let name = obj
                 .get("display_name")
                 .and_then(Value::as_str)
-                .or_else(|| obj.get("alias").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    obj.get("nickname")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .or_else(|| {
+                    obj.get("alias")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
                 .unwrap_or("")
                 .to_owned();
             obj.insert("name".to_owned(), json!(name));
         }
     }
 
+    if let Some(conv_obj) = conversation.as_object_mut() {
+        conv_obj.insert(
+            "participants".to_owned(),
+            json!({
+                "participants": unique_members,
+                "has_more": false,
+                "cursor": cursor.to_string(),
+            }),
+        );
+    }
+
+    Ok(unique_members)
+}
+
+/// Resolve group members for `requested` queries using cmd 605 participant pagination.
+pub async fn resolve_members(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversation: &Value,
+    requested: &[String],
+) -> Result<Vec<Value>> {
+    if requested.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut hydrated = conversation.clone();
+    let unique_members =
+        hydrate_group_participants(session, home, data_root, profile, &mut hydrated).await?;
+
     let mut resolved_by_uid: BTreeMap<String, Value> = BTreeMap::new();
     for query in requested {
         let matches: Vec<&Value> = unique_members
             .iter()
             .filter(|m| {
-                ["name", "alias", "uid", "sec_uid"]
+                ["name", "nickname", "alias", "unique_id", "uid", "sec_uid"]
                     .iter()
                     .any(|k| value_as_non_empty_str(m.get(*k)).as_deref() == Some(query.as_str()))
             })

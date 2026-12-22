@@ -17,6 +17,17 @@ const IDENTITY_LIST_FIELDS: &[&str] = &[
     "system_event.source_users",
 ];
 
+const IDENTITY_OBJECT_FIELDS: &[&str] = &[
+    "sender",
+    "reference_user",
+    "reference_info.reference_user",
+    "author",
+    "user",
+    "mention",
+    "system_event.operator",
+    "system_event.target",
+];
+
 const AUTHORITATIVE_INCOMING_FIELDS: &[&str] = &[
     "schema",
     "type",
@@ -331,6 +342,33 @@ fn has_identity_anchor(map: &Map<String, Value>) -> bool {
         .any(|key| !is_empty_value(map.get(*key)))
 }
 
+fn is_non_identity_payload_path(field_path: &str) -> bool {
+    let root = field_path.split('.').next().unwrap_or(field_path);
+    matches!(root, "content" | "ext" | "unknown_fields" | "images")
+        || field_path == "reference_info"
+        || field_path == "reference_info.hint"
+        || field_path.starts_with("reference_info.hint.")
+        || field_path == "reference_info.ext"
+        || field_path.starts_with("reference_info.ext.")
+}
+
+fn is_identity_object_slot(
+    field_path: &str,
+    ex_obj: &Map<String, Value>,
+    cand_obj: &Map<String, Value>,
+) -> bool {
+    if is_non_identity_payload_path(field_path) {
+        return false;
+    }
+    if !(has_identity_anchor(ex_obj) || has_identity_anchor(cand_obj)) {
+        return false;
+    }
+    let has_identity_schema = ex_obj.get("schema").and_then(Value::as_str)
+        == Some("doudou.user-identity.v1")
+        || cand_obj.get("schema").and_then(Value::as_str) == Some("doudou.user-identity.v1");
+    has_identity_schema || IDENTITY_OBJECT_FIELDS.contains(&field_path)
+}
+
 fn merge_value(
     existing: Option<&Value>,
     candidate: &Value,
@@ -357,7 +395,7 @@ fn merge_value(
         return merge_identity_list(ex_arr, cand_arr);
     }
     if let (Value::Object(ex_obj), Value::Object(cand_obj)) = (existing_val, candidate) {
-        if has_identity_anchor(ex_obj) || has_identity_anchor(cand_obj) {
+        if is_identity_object_slot(field_path, ex_obj, cand_obj) {
             return merge_identity_value(ex_obj, cand_obj);
         }
         let mut merged = ex_obj.clone();
@@ -540,6 +578,10 @@ pub fn merge_messages_with_existing(
                     continue;
                 }
                 if key == "property_list" && value.is_object() {
+                    merged.insert(key.clone(), value.clone());
+                    continue;
+                }
+                if key == "content" && !is_empty_value(Some(value)) {
                     merged.insert(key.clone(), value.clone());
                     continue;
                 }

@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 
-function expandTilde(raw, home) {
+export function expandTilde(raw, home) {
   if (!raw) return raw;
   const userHome = home || os.homedir();
   if (raw === "~") return userHome;
@@ -98,7 +98,18 @@ export function firstCommand(argv) {
       }
       continue;
     }
-    if (value.startsWith("--home=") || value.startsWith("--data-root=") || value.startsWith("-")) {
+    if (value === "--chrome-flags") {
+      if (index + 1 < argv.length) {
+        index += 1;
+      }
+      continue;
+    }
+    if (
+      value.startsWith("--home=") ||
+      value.startsWith("--data-root=") ||
+      value.startsWith("--chrome-flags=") ||
+      value.startsWith("-")
+    ) {
       continue;
     }
     return value;

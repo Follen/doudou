@@ -3,6 +3,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+import { expandTilde } from "./options.mjs";
+
 const DEFAULT_REPO = "Follen/doudou";
 const DOWNLOAD_TIMEOUT_MS = 120_000;
 
@@ -164,7 +166,7 @@ export async function ensureBinary({
 }) {
   const explicit = env.DOUDOU_BINARY && env.DOUDOU_BINARY.trim();
   if (explicit) {
-    const resolved = path.resolve(explicit);
+    const resolved = path.resolve(expandTilde(explicit));
     if (!fs.existsSync(resolved)) {
       throw new BinaryInstallError(
         "BINARY_NOT_FOUND",

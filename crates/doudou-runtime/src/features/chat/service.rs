@@ -329,29 +329,135 @@ pub(super) fn client_message_id() -> String {
     )
 }
 
+fn strip_volatile_cdn_url_lists(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut cleaned = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "large_url_list"
+                        | "medium_url_list"
+                        | "origin_url_list"
+                        | "thumb_url_list"
+                        | "url_list"
+                ) {
+                    continue;
+                }
+                cleaned.insert(k.clone(), strip_volatile_cdn_url_lists(v));
+            }
+            Value::Object(cleaned)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_volatile_cdn_url_lists).collect()),
+        other => other.clone(),
+    }
+}
+
+fn compact_refmsg_content(raw_content: &Value, fallback_text: &str) -> String {
+    const MAX_REFMSG_CONTENT_BYTES: usize = 640;
+
+    let parsed_obj = match raw_content {
+        Value::Null => return json!({ "text": fallback_text }).to_string(),
+        Value::String(raw) => {
+            if let Ok(val @ Value::Object(_)) = serde_json::from_str::<Value>(raw) {
+                val
+            } else {
+                if raw.len() <= MAX_REFMSG_CONTENT_BYTES {
+                    return raw.clone();
+                }
+                let mut end = MAX_REFMSG_CONTENT_BYTES;
+                while end > 0 && !raw.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return raw[..end].to_owned();
+            }
+        }
+        other => other.clone(),
+    };
+
+    let stripped = strip_volatile_cdn_url_lists(&parsed_obj);
+    let encoded = stripped.to_string();
+    if encoded.len() <= MAX_REFMSG_CONTENT_BYTES {
+        return encoded;
+    }
+
+    if let Value::Object(map) = stripped {
+        let mut slim = serde_json::Map::new();
+        for key in [
+            "aweType",
+            "type",
+            "text",
+            "itemId",
+            "item_id",
+            "content_title",
+            "description",
+            "md5",
+            "cover_width",
+            "cover_height",
+            "width",
+            "height",
+            "from_gallery",
+            "resource_url",
+            "poster",
+            "video",
+        ] {
+            if let Some(val) = map.get(key) {
+                slim.insert(key.to_owned(), val.clone());
+            }
+        }
+        let slim_str = Value::Object(slim).to_string();
+        if slim_str.len() <= MAX_REFMSG_CONTENT_BYTES {
+            return slim_str;
+        }
+    }
+
+    json!({ "text": fallback_text }).to_string()
+}
+
 fn reply_reference(reply: &Value) -> Result<SendMessageReference> {
-    let text = reply["text"].as_str().unwrap_or_default();
     let kind = reply
         .get("message_type")
         .filter(|v| !v.is_null())
         .map_or(Ok(7), |v| plan_number(v, "reply.message_type"))?;
-    let content = match &reply["content"] {
-        Value::String(raw) => raw.clone(),
-        Value::Null => json!({"text": text}).to_string(),
-        value => value.to_string(),
+    let summary_text = reply["text"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match kind {
+            27 => "[图片]",
+            30 => "[视频]",
+            5 => "[表情]",
+            17 | 109 | 501 => "[语音]",
+            _ => reply
+                .pointer("/content/content_title")
+                .or_else(|| reply.pointer("/content/description"))
+                .or_else(|| reply.pointer("/content/text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        });
+    let content = compact_refmsg_content(&reply["content"], summary_text);
+    let referenced_message_id = plan_number(&reply["message_id"], "reply.message_id")?;
+    let parse_opt_u64 = |ptr: &str| -> Option<u64> {
+        reply
+            .pointer(ptr)
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+            .filter(|&v| v > 0)
     };
-    let root_message_id = reply
-        .pointer("/reference_info/root_message_id")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        .filter(|&v| v > 0);
-    let root_message_conv_index = reply
-        .pointer("/reference_info/root_message_conv_index")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        .filter(|&v| v > 0);
+    let (root_message_id, root_message_conv_index) =
+        if reply.get("reference_info").is_some_and(Value::is_object) {
+            (
+                parse_opt_u64("/reference_info/root_message_id")
+                    .or_else(|| parse_opt_u64("/reference_info/referenced_message_id")),
+                parse_opt_u64("/reference_info/root_message_conv_index"),
+            )
+        } else if let Some(conv_idx) = parse_opt_u64("/index_in_conversation") {
+            (Some(referenced_message_id), Some(conv_idx))
+        } else {
+            (None, None)
+        };
     Ok(SendMessageReference {
-        referenced_message_id: plan_number(&reply["message_id"], "reply.message_id")?,
+        referenced_message_id,
         hint: build_reference_hint(
-            text,
+            summary_text,
             &content,
             kind,
             &value_as_string(reply.pointer("/sender/uid")),
@@ -1214,91 +1320,94 @@ pub(crate) async fn collect_readback_for_message(
     target_message_id: Option<&str>,
     target_index: Option<u64>,
 ) -> Result<(Value, Vec<Value>)> {
-    let now = Utc::now();
-    let lower = match since_ms {
-        Some(ms) if ms > 0 => DateTime::from_timestamp_millis(ms).map_or_else(
-            || now - ChronoDuration::minutes(10),
-            |dt| dt - ChronoDuration::minutes(1),
-        ),
-        _ => now - ChronoDuration::minutes(10),
-    };
-    let upper = now + ChronoDuration::minutes(2);
-    let lower_rfc3339 = lower.to_rfc3339();
-    let upper_rfc3339 = upper.to_rfc3339();
-    let conv_id = value_as_string(conversation.get("conversation_id"));
-    let target_mid = target_message_id.map(str::trim).filter(|s| !s.is_empty());
+    Box::pin(async move {
+        let now = Utc::now();
+        let lower = match since_ms {
+            Some(ms) if ms > 0 => DateTime::from_timestamp_millis(ms).map_or_else(
+                || now - ChronoDuration::minutes(10),
+                |dt| dt - ChronoDuration::minutes(1),
+            ),
+            _ => now - ChronoDuration::minutes(10),
+        };
+        let upper = now + ChronoDuration::minutes(2);
+        let lower_rfc3339 = lower.to_rfc3339();
+        let upper_rfc3339 = upper.to_rfc3339();
+        let conv_id = value_as_string(conversation.get("conversation_id"));
+        let target_mid = target_message_id.map(str::trim).filter(|s| !s.is_empty());
 
-    let run = {
-        let mut guard = session.lock().await;
-        if let (Some(mid), Some(idx)) = (target_mid, target_index.filter(|v| *v > 0)) {
-            let anchored = collect_messages_for_target(
-                &mut guard,
-                home,
-                data_root,
-                profile,
-                &conv_id,
-                Some(&lower_rfc3339),
-                Some(&upper_rfc3339),
-                3,
-                false,
-                Some(mid),
-                Some(idx.saturating_add(1)),
-            )
-            .await;
-            match anchored {
-                Ok(run)
-                    if run
-                        .get("target_message_found")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false) =>
-                {
-                    run
+        let run = {
+            let mut guard = session.lock().await;
+            if let (Some(mid), Some(idx)) = (target_mid, target_index.filter(|v| *v > 0)) {
+                let anchored = collect_messages_for_target(
+                    &mut guard,
+                    home,
+                    data_root,
+                    profile,
+                    &conv_id,
+                    Some(&lower_rfc3339),
+                    Some(&upper_rfc3339),
+                    3,
+                    false,
+                    Some(mid),
+                    Some(idx.saturating_add(1)),
+                )
+                .await;
+                match anchored {
+                    Ok(run)
+                        if run
+                            .get("target_message_found")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false) =>
+                    {
+                        run
+                    }
+                    _ => {
+                        collect_messages_for_target(
+                            &mut guard,
+                            home,
+                            data_root,
+                            profile,
+                            &conv_id,
+                            Some(&lower_rfc3339),
+                            Some(&upper_rfc3339),
+                            100,
+                            false,
+                            Some(mid),
+                            None,
+                        )
+                        .await?
+                    }
                 }
-                _ => {
-                    collect_messages_for_target(
-                        &mut guard,
-                        home,
-                        data_root,
-                        profile,
-                        &conv_id,
-                        Some(&lower_rfc3339),
-                        Some(&upper_rfc3339),
-                        100,
-                        false,
-                        Some(mid),
-                        None,
-                    )
-                    .await?
-                }
+            } else {
+                let max_pages = if target_mid.is_some() { 100 } else { 10 };
+                collect_messages_for_target(
+                    &mut guard,
+                    home,
+                    data_root,
+                    profile,
+                    &conv_id,
+                    Some(&lower_rfc3339),
+                    Some(&upper_rfc3339),
+                    max_pages,
+                    false,
+                    target_mid,
+                    None,
+                )
+                .await?
             }
-        } else {
-            let max_pages = if target_mid.is_some() { 100 } else { 10 };
-            collect_messages_for_target(
-                &mut guard,
-                home,
-                data_root,
-                profile,
-                &conv_id,
-                Some(&lower_rfc3339),
-                Some(&upper_rfc3339),
-                max_pages,
-                false,
-                target_mid,
-                None,
-            )
-            .await?
+        };
+        if target_mid.is_some()
+            && !run
+                .get("target_message_found")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+        {
+            return Ok((run, Vec::new()));
         }
-    };
-    if target_mid.is_some()
-        && !run
-            .get("target_message_found")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return Ok((run, Vec::new()));
-    }
-    let stored = read_messages(home, data_root, profile, conversation)?;
-    Ok((run, stored))
+        let stored = read_messages(home, data_root, profile, conversation)?;
+        Ok((run, stored))
+    })
+    .await
 }
 
 /// List conversations filtered by `kind` (`all|direct|group`) and `inbox` (`all|established|request`).
@@ -1934,6 +2043,7 @@ pub fn plan_send_for_conversation(
                 "reply".to_owned(),
                 json!({
                     "message_id": target_msg.get("message_id").cloned().unwrap_or(Value::Null),
+                    "index_in_conversation": target_msg.get("index_in_conversation").cloned().unwrap_or(Value::Null),
                     "text": target_msg["text"],
                     "message_type": target_msg["message_type"],
                     "content": target_msg["content"],
@@ -2153,32 +2263,39 @@ pub(super) async fn send_and_read_back(
     plan_id: &str,
     payload: &Value,
 ) -> Result<Value> {
-    let target = ChatTarget::from_plan(payload)?;
-    let result = {
-        let mut guard = session.lock().await;
-        match payload["mode"].as_str().unwrap_or("text") {
-            "text" | "reply" => send_text(&mut guard, plan_id, payload, &target).await?,
-            "image" | "image_reply" => send_image(&mut guard, plan_id, payload, &target).await?,
-            "video" | "video_reply" => send_video(&mut guard, plan_id, payload, &target).await?,
-            _ => return Err(DoudouError::new("INVALID_PLAN", "Unknown chat send mode.")),
-        }
-    };
-    let message_id = value_as_string(result.pointer("/verification/server_message_id"));
-    run_send_readback(
-        Some(plan_id),
-        payload,
-        result,
-        collect_readback_for_message(
-            session,
-            home,
-            data_root,
-            profile,
-            &payload["conversation"],
-            None,
-            Some(&message_id),
-            None,
-        ),
-    )
+    Box::pin(async move {
+        let target = ChatTarget::from_plan(payload)?;
+        let result = {
+            let mut guard = session.lock().await;
+            match payload["mode"].as_str().unwrap_or("text") {
+                "text" | "reply" => send_text(&mut guard, plan_id, payload, &target).await?,
+                "image" | "image_reply" => {
+                    send_image(&mut guard, plan_id, payload, &target).await?
+                }
+                "video" | "video_reply" => {
+                    send_video(&mut guard, plan_id, payload, &target).await?
+                }
+                _ => return Err(DoudouError::new("INVALID_PLAN", "Unknown chat send mode.")),
+            }
+        };
+        let message_id = value_as_string(result.pointer("/verification/server_message_id"));
+        run_send_readback(
+            Some(plan_id),
+            payload,
+            result,
+            collect_readback_for_message(
+                session,
+                home,
+                data_root,
+                profile,
+                &payload["conversation"],
+                None,
+                Some(&message_id),
+                None,
+            ),
+        )
+        .await
+    })
     .await
 }
 
@@ -2502,7 +2619,7 @@ pub async fn execute_like(
         plan_id,
         "chat.message.like",
         ReceiptKind::Interaction,
-        |plan| like_and_read_back(session, home, data_root, profile, plan),
+        |plan| Box::pin(like_and_read_back(session, home, data_root, profile, plan)),
     )
     .await
 }

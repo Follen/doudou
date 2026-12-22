@@ -376,6 +376,7 @@ struct BrokerState {
     read_results: Mutex<ResultCache>,
     stopped: std::sync::atomic::AtomicBool,
     stop_notify: Notify,
+    auth_cancel_notify: Notify,
     registration_path: Mutex<Option<PathBuf>>,
     profile_lock: Mutex<Option<ProfileLock>>,
 }
@@ -758,6 +759,12 @@ impl BrokerState {
 
         let (scope, domain) =
             self.resolve_command_scope(&command, &params, semantics, &effective_data_root);
+        if matches!(
+            command.as_str(),
+            "session.auth.start" | "session.auth.refresh_qr" | "session.auth.wait" | "login.wait"
+        ) {
+            self.auth_cancel_notify.notify_waiters();
+        }
         let is_concurrent_watch = command == "chat.watch" && semantics == CommandSemantics::Read;
         let _watch_guard = if is_concurrent_watch {
             self.active_watchers.fetch_add(1, Ordering::SeqCst);
@@ -842,6 +849,7 @@ impl BrokerState {
         };
 
         let started_at = utc_now();
+        let is_auth_wait = matches!(command.as_str(), "session.auth.wait" | "login.wait");
         let outcome = if semantics == CommandSemantics::Write {
             tokio::time::timeout(
                 Duration::from_secs_f64(remaining_timeout),
@@ -858,6 +866,8 @@ impl BrokerState {
             )
             .await
         } else {
+            let auth_cancel = self.auth_cancel_notify.notified();
+            tokio::pin!(auth_cancel);
             tokio::select! {
                 res = tokio::time::timeout(
                     Duration::from_secs_f64(remaining_timeout),
@@ -876,6 +886,12 @@ impl BrokerState {
                     Ok(Err(DoudouError::new(
                         "BROKER_STOPPING",
                         "The broker was stopped while the command was in progress.",
+                    )))
+                }
+                () = &mut auth_cancel, if is_auth_wait => {
+                    Ok(Err(DoudouError::new(
+                        "AUTH_LOGIN_TIMEOUT",
+                        "Authentication wait was superseded by a newer authentication command.",
                     )))
                 }
             }
@@ -1580,6 +1596,7 @@ impl BrokerServer {
             read_results: Mutex::new(ResultCache::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),
             stop_notify: Notify::new(),
+            auth_cancel_notify: Notify::new(),
             registration_path: Mutex::new(reg_path),
             profile_lock: Mutex::new(Some(lock)),
         });

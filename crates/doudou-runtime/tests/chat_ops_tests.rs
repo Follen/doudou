@@ -1073,3 +1073,122 @@ async fn mention_span_matching_protects_prefixes_duplicates_and_nested_reply_roo
     assert_eq!(wire["reference_info"]["root_message_id"], "600");
     assert_eq!(wire["reference_info"]["root_message_conv_index"], "42");
 }
+
+#[tokio::test]
+async fn reply_to_collected_image_compacts_signed_cdn_urls_and_populates_first_level_root_index() {
+    let h = Harness::new();
+    let group = Harness::group_conv();
+    let long_signed_url = format!(
+        "https://p11-sign.douyinpic.com/tos-cn-o-00061/27f74406d0ee446787b521ca6ab66f4c~tplv-x-get:large.image?x-signature={}",
+        "A".repeat(480)
+    );
+    merge_messages(
+        &h.home,
+        &h.root,
+        "work",
+        &group,
+        &[json!({
+            "message_id": "701",
+            "index_in_conversation": "1672502400150000",
+            "text": Value::Null,
+            "message_type": 27,
+            "content": {
+                "aweType": 2702,
+                "cover_width": 160,
+                "cover_height": 120,
+                "from_gallery": 1,
+                "md5": "d3cec47829442633e802d642e056389c",
+                "resource_url": {
+                    "oid": "tos-cn-o-00061/27f74406d0ee446787b521ca6ab66f4c",
+                    "skey": "cb42a90ea72511209f5f62a7e7969d234549a764693e65f2db4b9ab84d51f574",
+                    "data_size": 439,
+                    "md5": "d3cec47829442633e802d642e056389c",
+                    "large_url_list": [long_signed_url, long_signed_url],
+                    "medium_url_list": [long_signed_url],
+                    "origin_url_list": [long_signed_url],
+                    "thumb_url_list": [long_signed_url]
+                }
+            },
+            "sender": {"uid": "1001", "sec_uid": "s1001", "nickname": "Alice"},
+            "reference_info": Value::Null
+        })],
+    )
+    .unwrap();
+
+    let planned = plan_send_for_conversation(
+        &h.home,
+        &h.root,
+        "work",
+        &group,
+        &json!({
+            "text": "nice picture",
+            "reply": "701"
+        }),
+    )
+    .unwrap();
+    let plan_id = planned["plan"]["plan_id"].as_str().unwrap();
+
+    h.respond_proto(
+        SEND_MESSAGE_CMD,
+        &wire_response(
+            SEND_MESSAGE_CMD,
+            &[varint_field(1, 702), varint_field(3, 0)],
+        ),
+    );
+    let readback = encode_fields(&[
+        string_field(1, "group-1"),
+        varint_field(3, 702),
+        varint_field(6, 7),
+        string_field(8, r#"{"text":"nice picture"}"#),
+        varint_field(10, 1_700_000_000_000),
+        bytes_field(18, encode_fields(&[varint_field(1, 701)])),
+    ]);
+    h.page.push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(wire_response(301, &[bytes_field(1, readback)]))),
+        }),
+    );
+
+    let res = execute_send(
+        &h.session,
+        &h.home,
+        &h.root,
+        "work",
+        &json!({"plan_id": plan_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["status"], "sent");
+
+    let sent_reqs = h.requests_for(SEND_MESSAGE_CMD);
+    let wire = parse_send_request(sent_reqs.last().unwrap()).unwrap();
+    assert_eq!(wire["referenced_message_id"], "701");
+    assert_eq!(wire["reference_info"]["root_message_id"], "701");
+    assert_eq!(
+        wire["reference_info"]["root_message_conv_index"],
+        "1672502400150000"
+    );
+    assert_eq!(wire["reference_info"]["hint"]["content"], "[图片]");
+    let hint_raw = wire["reference_info"]["hint_raw"].as_str().unwrap();
+    assert!(
+        hint_raw.len() < 700,
+        "compacted image reply hint must stay well below Douyin IM 1KB check_code=2 limit, got {} bytes",
+        hint_raw.len()
+    );
+    let refmsg: Value = serde_json::from_str(
+        wire["reference_info"]["hint"]["refmsg_content"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        refmsg["resource_url"]["oid"],
+        "tos-cn-o-00061/27f74406d0ee446787b521ca6ab66f4c"
+    );
+    assert!(refmsg["resource_url"].get("large_url_list").is_none());
+}

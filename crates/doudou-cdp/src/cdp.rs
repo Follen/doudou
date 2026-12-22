@@ -2424,9 +2424,6 @@ impl CdpPageOps for CdpPage {
       headers: req.headers || {{}},
       signal: controller.signal,
     }};
-    if (req.noRedirect) {{
-      init.redirect = 'manual';
-    }}
     if (req.bodyBase64 !== null && req.bodyBase64 !== undefined) {{
       const raw = atob(req.bodyBase64);
       const bytes = new Uint8Array(raw.length);
@@ -2434,6 +2431,26 @@ impl CdpPageOps for CdpPage {
       init.body = req.textBody ? new TextDecoder('utf-8').decode(bytes) : bytes;
     }}
     const resp = await fetch(req.url, init);
+    // Do not set `init.redirect = 'manual'`: Chromium returns an `opaqueredirect` Response with
+    // `status === 0`, which crashes Douyin's in-page `sec_sdk_build` fetch interceptor
+    // (`RangeError: The status provided (0) is outside the range [200, 599]`) on benign
+    // same-origin trailing-slash 307 canonicalizations (e.g. `/web/api/mix/create/` -> `/create`).
+    // Instead, permit same-origin trailing-slash canonicalization and reject any cross-origin
+    // or cross-path redirect when `req.noRedirect` is enabled.
+    if (req.noRedirect && resp.redirected) {{
+      const normPath = (p) => (p.length > 1 && p.endsWith('/') ? p.slice(0, -1) : p);
+      const origUrl = new URL(req.url, location.href);
+      const finalUrl = new URL(resp.url || req.url, location.href);
+      if (finalUrl.origin !== origUrl.origin || normPath(finalUrl.pathname) !== normPath(origUrl.pathname)) {{
+        return {{
+          status: 302,
+          ok: false,
+          headers: {{ location: finalUrl.href }},
+          body_text: req.wantText ? '' : null,
+          body_base64: req.wantBase64 ? '' : null,
+        }};
+      }}
+    }}
     const headers = {{}};
     resp.headers.forEach((value, key) => {{ headers[key.toLowerCase()] = value; }});
     const buf = new Uint8Array(await resp.arrayBuffer());

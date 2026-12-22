@@ -210,9 +210,13 @@ impl ChromeProcess {
             )
         })?;
 
-        // Remove any stale DevToolsActivePort file left behind by an earlier crash.
+        // If an earlier Broker died abruptly (e.g. SIGKILL / host restart) while leaving an
+        // orphaned Chrome holding this profile's `user_data_dir`, close that exact browser over
+        // its stale `DevToolsActivePort` WebSocket so SQLite cookies flush cleanly and the new
+        // Chrome launch does not exit immediately with code 0 (`SingletonLock` delegation).
         let port_file = options.user_data_dir.join("DevToolsActivePort");
         if port_file.exists() {
+            close_orphaned_chrome_from_port_file(&port_file).await;
             let _ = fs::remove_file(&port_file);
         }
 
@@ -387,6 +391,49 @@ impl Drop for ChromeProcess {
         if let Some(task) = self.stderr_task.take() {
             task.abort();
         }
+    }
+}
+
+async fn close_orphaned_chrome_from_port_file(port_file: &Path) {
+    let Ok(raw) = fs::read_to_string(port_file) else {
+        return;
+    };
+    let Ok(ep) = parse_devtools_active_port(&raw) else {
+        return;
+    };
+    let Ok(Ok(conn)) = tokio::time::timeout(
+        Duration::from_millis(1200),
+        crate::cdp::CdpConnection::connect(&ep.ws_url),
+    )
+    .await
+    else {
+        return;
+    };
+    debug!(
+        port = ep.port,
+        ws_url = %ep.ws_url,
+        "closing orphaned Chrome instance discovered via stale DevToolsActivePort"
+    );
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1200),
+        conn.send_command("Browser.close", json!({}), None),
+    )
+    .await;
+    drop(conn);
+
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], ep.port));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let still_listening = tokio::time::timeout(
+            Duration::from_millis(150),
+            tokio::net::TcpStream::connect(addr),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok());
+        if !still_listening {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

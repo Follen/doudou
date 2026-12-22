@@ -1058,7 +1058,6 @@ impl BrokerState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn dispatch_with_read_recovery(
         &self,
         command: &str,

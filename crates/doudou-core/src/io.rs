@@ -244,29 +244,21 @@ fn persist_replace(tmp_path: tempfile::TempPath, dest: &Path) -> Result<()> {
     // `rename(2)` on Unix. Never unlink `dest` before retrying: if a transient AV/indexer sharing
     // violation occurs on Windows, retry atomic `persist` with brief bounded backoff so `dest`
     // can never be lost if a retry or crash occurs mid-replace.
-    let mut current = tmp_path;
-    let backoff_ms = [15u64, 30, 60];
-    for &delay in &backoff_ms {
-        match current.persist(dest) {
-            Ok(()) => return Ok(()),
-            Err(err) => {
-                current = err.path;
-                #[cfg(windows)]
-                {
+    #[cfg(windows)]
+    let tmp_path = {
+        let mut current = tmp_path;
+        for delay in [15, 30, 60] {
+            match current.persist(dest) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    current = err.path;
                     std::thread::sleep(std::time::Duration::from_millis(delay));
-                }
-                #[cfg(not(windows))]
-                {
-                    let _ = delay;
-                    return Err(DoudouError::new(
-                        "IO_ERROR",
-                        format!("Failed atomic replace {}: {}", dest.display(), err.error),
-                    ));
                 }
             }
         }
-    }
-    current.persist(dest).map_err(|err| {
+        current
+    };
+    tmp_path.persist(dest).map_err(|err| {
         DoudouError::new(
             "IO_ERROR",
             format!("Failed atomic replace {}: {}", dest.display(), err.error),

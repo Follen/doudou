@@ -794,11 +794,7 @@ pub fn render_qr_terminal(matrix: &[String]) -> Option<TerminalQr> {
         let mut text_line = String::with_capacity(total);
         for c in 0..total {
             let top_dark = is_dark(r, c);
-            let bot_dark = if r + 1 < total {
-                is_dark(r + 1, c)
-            } else {
-                false
-            };
+            let bot_dark = r + 1 < total && is_dark(r + 1, c);
             // In ANSI black-fg (30) on white-bg (47), filled block = dark module, space = light.
             let ansi_ch = match (top_dark, bot_dark) {
                 (true, true) => '█',

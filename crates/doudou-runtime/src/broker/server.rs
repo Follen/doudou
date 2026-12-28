@@ -1234,9 +1234,10 @@ impl BrokerState {
                 Ok(serde_json::to_value(nav).unwrap_or(Value::Null))
             }
             "chat.watch" => {
-                crate::features::chat::watch_with_domain_lock(
+                crate::features::chat::watch_with_context(
                     &self.chat_session,
                     Some(&self.chat_lock),
+                    Some((&self.home, data_root, &self.profile_name)),
                     params,
                 )
                 .await

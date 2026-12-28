@@ -828,17 +828,32 @@ fn stranger_display_name_filtering_wire_format_and_readonly_write_guard() {
         Some(0)
     );
 
-    // 4. Write plans reject stranger inbox before creating any plan file.
+    // 4. Stranger inbox supports single text/reply plans (marked stranger_request), while
+    //    image/video/batch/like plans remain rejected before creating any plan file.
     let dir = TempDir::new().expect("tempdir");
     let home = dir.path().join("home");
     let root = dir.path().join("project");
     create_profile(&home, &root, "work", None).expect("profile");
     let req_c = stranger_conv();
 
-    assert_eq!(
+    let stranger_text_plan =
         plan_send_for_conversation(&home, &root, "work", &req_c, &json!({ "text": "x" }))
-            .expect_err("send rejected")
-            .code,
+            .expect("stranger text plan allowed");
+    assert_eq!(stranger_text_plan["status"], "confirmation_required");
+    assert_eq!(
+        stranger_text_plan["plan"]["payload"]["stranger_request"],
+        true
+    );
+    assert_eq!(
+        plan_send_for_conversation(
+            &home,
+            &root,
+            "work",
+            &req_c,
+            &json!({ "image": "demo.png" })
+        )
+        .expect_err("stranger image rejected")
+        .code,
         "STRANGER_WRITE_UNSUPPORTED"
     );
     assert_eq!(

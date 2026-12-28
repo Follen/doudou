@@ -13,7 +13,7 @@ pub use ops::{
     execute_delete_message, execute_group_add, execute_group_create, execute_group_leave,
     execute_mark_read, execute_recall, plan_conversation_setting, plan_delete_conversation,
     plan_delete_message, plan_group_add, plan_group_create, plan_group_leave, plan_mark_read,
-    plan_recall, read_index, watch, watch_with_domain_lock,
+    plan_recall, read_index, watch, watch_with_context, watch_with_domain_lock,
 };
 pub use service::{
     PlanExecutionGuard, collect, conversations, execute_like, execute_like_with_readback,

@@ -15,28 +15,31 @@ use doudou_core::{
     resolve_message, sha256_bytes,
 };
 use doudou_protocol::{
-    ConversationRef, DEFAULT_LIKE_PROPERTY_KEY, GET_CONVERSATION_INFO_LIST_V2_CMD, GET_TICKET_CMD,
-    ImImageFormat, MentionSpan, SendImageMessageParams, SendImagePayload, SendMessageReference,
-    SendTextMessageParams, SendVideoMessageParams, SendVideoPayload, SetPropertyParams,
-    VodUploadEndpoints, build_get_conversation_info_list_v2_request, build_get_ticket_request,
-    build_reference_hint, build_send_image_message_request,
+    ConversationRef, DEFAULT_LIKE_PROPERTY_KEY, GET_CONVERSATION_INFO_LIST_V2_CMD,
+    GET_MESSAGE_BY_ID_CMD, GET_TICKET_CMD, ImImageFormat, MentionSpan, SendImageMessageParams,
+    SendImagePayload, SendMessageReference, SendTextMessageParams, SendVideoMessageParams,
+    SendVideoPayload, SetPropertyParams, VodUploadEndpoints, build_command_request,
+    build_get_conversation_info_list_v2_request, build_get_message_by_id_request,
+    build_get_ticket_request, build_reference_hint, build_send_image_message_request,
     build_send_text_message_with_mentions_request, build_send_video_message_request,
-    build_set_property_request, build_web_api_url, detect_image, im_endpoint,
-    parse_get_conversation_info_list_v2_response, parse_get_ticket_response,
-    parse_im_upload_config, parse_send_response, parse_set_property_response,
-    upload_im_image_to_vod, upload_im_video_to_vod, web_path, with_envelope_inbox_type,
+    build_set_property_request, build_web_api_url, detect_image, extract_messages, im_endpoint,
+    messages_request, parse_get_conversation_info_list_v2_response,
+    parse_get_message_by_id_response, parse_get_ticket_response, parse_im_upload_config,
+    parse_send_response, parse_set_property_response, response_body, upload_im_image_to_vod,
+    upload_im_video_to_vod, web_path, with_envelope_inbox_type,
 };
 use doudou_storage::{
     DEFAULT_PLAN_TTL_SECONDS, ReceiptKind, TerminalPlanStatus, WritePlan, complete_plan,
-    confirm_plan, create_plan, load_plan, read_conversation_index, read_messages, write_receipt,
+    confirm_plan, create_plan, load_plan, merge_messages_with_existing, read_conversation_index,
+    read_messages, write_receipt,
 };
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::reads::chat::{
-    collect_messages, collect_messages_for_target, ensure_im_envelope_and_tickets,
-    hydrate_group_participants, list_conversations, refresh_session_index,
-    resolve_session_self_uid,
+    GET_MESSAGES_ENDPOINT, collect_messages, collect_messages_for_target,
+    ensure_im_envelope_and_tickets, hydrate_group_participants, list_conversations,
+    refresh_session_index, resolve_session_self_uid,
 };
 
 const SEND_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/send";
@@ -59,6 +62,7 @@ pub(super) struct ChatTarget {
     pub(super) short_id: u64,
     pub(super) kind: u64,
     pub(super) inbox_type: Option<u64>,
+    pub(super) is_stranger_request: bool,
 }
 
 /// Apply a non-zero conversation `inbox_type` onto outer IM `Request` field `6`.
@@ -88,6 +92,12 @@ impl ChatTarget {
                     .pointer("/core_info/inbox_type")
                     .and_then(Value::as_u64)
             });
+        let is_stranger_request = conversation.get("inbox").and_then(Value::as_str)
+            == Some("request")
+            || payload
+                .get("stranger_request")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
         Ok(Self {
             id,
             short_id: plan_number(
@@ -99,6 +109,7 @@ impl ChatTarget {
                 .filter(|v| !v.is_null())
                 .map_or(Ok(1), |v| plan_number(v, "conversation_type"))?,
             inbox_type,
+            is_stranger_request,
         })
     }
 
@@ -160,12 +171,19 @@ impl ChatTarget {
                 }
             }
         }
-        let ticket = ticket.ok_or_else(|| {
-            DoudouError::new(
-                "CONVERSATION_TICKET_MISSING",
-                "No live ticket was found for the confirmed conversation.",
-            )
-        })?;
+        // Douyin Web `StrangerConversation` sends via cmd 100 without requiring a pre-fetched
+        // ticket (`SendMessageRequestBody` omits field 7 when ticket is empty). Established
+        // conversations still strictly require a live ticket.
+        let ticket = match ticket {
+            Some(t) => t,
+            None if self.is_stranger_request => String::new(),
+            None => {
+                return Err(DoudouError::new(
+                    "CONVERSATION_TICKET_MISSING",
+                    "No live ticket was found for the confirmed conversation.",
+                ));
+            }
+        };
         session.ensure_authenticated(AuthPolicy::FailFast).await?;
         Ok((envelope, ticket))
     }
@@ -476,6 +494,17 @@ fn reply_reference(reply: &Value) -> Result<SendMessageReference> {
     })
 }
 
+fn send_business_status_name(status: Option<u64>) -> Option<&'static str> {
+    match status? {
+        0 => Some("SEND_SUCCEED"),
+        1 => Some("USER_NOT_IN_CONVERSATION"),
+        2 => Some("CHECK_CONV_NOT_PASS"),
+        3 => Some("CHECK_MSG_NOT_PASS"),
+        4 => Some("CHECK_MSG_NOT_PASS_BUT_SELF_VISIBLE"),
+        _ => None,
+    }
+}
+
 pub(super) fn check_write_response(
     http_status: u16,
     parsed: &Value,
@@ -506,20 +535,44 @@ pub(super) fn check_write_response(
         || parsed[business_field].as_u64() != Some(0)
         || check_code_failed
     {
+        let mut details = serde_json::Map::new();
+        details.insert("http_status".to_owned(), json!(http_status));
+        details.insert(
+            "protobuf_status".to_owned(),
+            parsed["protobuf_status"].clone(),
+        );
+        details.insert(
+            "status_text".to_owned(),
+            parsed.get("status_text").cloned().unwrap_or(Value::Null),
+        );
+        details.insert(business_field.to_owned(), parsed[business_field].clone());
+        if business_field == "business_status"
+            && let Some(name) = send_business_status_name(parsed[business_field].as_u64())
+        {
+            details.insert("business_status_name".to_owned(), json!(name));
+        }
+        details.insert(
+            "check_code".to_owned(),
+            parsed.get("check_code").cloned().unwrap_or(Value::Null),
+        );
+        let check_message = parsed.get("check_message").cloned().unwrap_or(Value::Null);
+        if let Some(raw_msg) = check_message.as_str()
+            && let Ok(parsed_cm) = serde_json::from_str::<Value>(raw_msg)
+            && let Some(decision_conf) = parsed_cm.get("decision_conf")
+        {
+            details.insert("decision_conf".to_owned(), decision_conf.clone());
+        }
+        details.insert("check_message".to_owned(), check_message);
+        details.insert(
+            "extra_info".to_owned(),
+            parsed.get("extra_info").cloned().unwrap_or(Value::Null),
+        );
+        details.insert("gateway".to_owned(), parsed["gateway"].clone());
         return Err(DoudouError::new(
             "WRITE_RESULT_UNKNOWN",
             "The server did not confirm the chat write.",
         )
-        .with_details(json!({
-            "http_status": http_status,
-            "protobuf_status": parsed["protobuf_status"],
-            "status_text": parsed.get("status_text").cloned().unwrap_or(Value::Null),
-            business_field: parsed[business_field],
-            "check_code": parsed.get("check_code").cloned().unwrap_or(Value::Null),
-            "check_message": parsed.get("check_message").cloned().unwrap_or(Value::Null),
-            "extra_info": parsed.get("extra_info").cloned().unwrap_or(Value::Null),
-            "gateway": parsed["gateway"],
-        })));
+        .with_details(Value::Object(details)));
     }
     Ok(())
 }
@@ -1309,6 +1362,87 @@ pub fn verify_like_readback(payload: &Value, messages: &[Value]) -> Value {
     })
 }
 
+async fn direct_readback_message(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversation: &Value,
+    target_mid: &str,
+) -> Option<(&'static str, Vec<Value>)> {
+    let conv_id = value_as_string(conversation.get("conversation_id"));
+    let short_id = conversation
+        .get("conversation_short_id")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(0);
+    let conv_type = conversation
+        .get("conversation_type")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let inbox_type = conversation
+        .get("inbox_type")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            conversation
+                .pointer("/core_info/inbox_type")
+                .and_then(Value::as_u64)
+        });
+    let (raw_envelope, _) = ensure_im_envelope_and_tickets(session).await.ok()?;
+    let envelope = apply_target_inbox_type(raw_envelope, inbox_type);
+    let conv_ref = ConversationRef {
+        conversation_id: &conv_id,
+        conversation_short_id: short_id,
+        conversation_type: conv_type,
+    };
+
+    // 1. Direct single-message lookup via cmd 211 (GET_MESSAGE_BY_ID), which works across both
+    //    stranger and freshly upgraded established conversations.
+    if let Ok(msg_id_num) = target_mid.parse::<u64>()
+        && msg_id_num > 0
+        && let Ok(req) = build_get_message_by_id_request(&envelope, &conv_ref, msg_id_num, None)
+        && let Some(ep) = im_endpoint(GET_MESSAGE_BY_ID_CMD)
+        && let Ok((200, resp)) = session.post_protobuf(ep, &req).await
+        && let Ok(parsed) = parse_get_message_by_id_response(&resp)
+        && parsed["protobuf_status"].as_i64() == Some(0)
+        && let Some(msg) = parsed.get("message").filter(|v| v.is_object())
+        && value_as_string(msg.get("message_id")) == target_mid
+    {
+        let msgs = vec![msg.clone()];
+        let _ = merge_messages_with_existing(home, data_root, profile, conversation, &msgs, None);
+        return Some(("get_message_by_id", msgs));
+    }
+
+    // 2. Fallback to cmd 301 (GET_MESSAGES_BY_CONVERSATION): replying to a stranger message
+    //    request upgrades the thread to established (`50010 MODE_CHANGE`), so cmd 1002 may
+    //    return empty while cmd 301 immediately contains the sent message.
+    let body = messages_request(&conv_id, conv_type, short_id, 0, 20, 1);
+    if let Ok(req) = build_command_request(&envelope, 301, &body, None)
+        && let Ok((200, resp)) = session.post_protobuf(GET_MESSAGES_ENDPOINT, &req).await
+        && let Ok(im_resp) = response_body(&resp, 301)
+        && im_resp.gateway.is_none()
+        && im_resp.status == 0
+        && let Some(payload) = im_resp.body
+    {
+        let extracted = extract_messages(&payload, &conv_id);
+        if extracted
+            .iter()
+            .any(|m| value_as_string(m.get("message_id")) == target_mid)
+        {
+            let _ = merge_messages_with_existing(
+                home,
+                data_root,
+                profile,
+                conversation,
+                &extracted,
+                None,
+            );
+            return Some(("established_messages_fallback", extracted));
+        }
+    }
+
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn collect_readback_for_message(
     session: &Arc<AsyncMutex<ChromeSession>>,
@@ -1334,8 +1468,9 @@ pub(crate) async fn collect_readback_for_message(
         let upper_rfc3339 = upper.to_rfc3339();
         let conv_id = value_as_string(conversation.get("conversation_id"));
         let target_mid = target_message_id.map(str::trim).filter(|s| !s.is_empty());
+        let is_request = conversation.get("inbox").and_then(Value::as_str) == Some("request");
 
-        let run = {
+        let run_result = {
             let mut guard = session.lock().await;
             if let (Some(mid), Some(idx)) = (target_mid, target_index.filter(|v| *v > 0)) {
                 let anchored = collect_messages_for_target(
@@ -1359,7 +1494,7 @@ pub(crate) async fn collect_readback_for_message(
                             .and_then(Value::as_bool)
                             .unwrap_or(false) =>
                     {
-                        run
+                        Ok(run)
                     }
                     _ => {
                         collect_messages_for_target(
@@ -1375,7 +1510,7 @@ pub(crate) async fn collect_readback_for_message(
                             Some(mid),
                             None,
                         )
-                        .await?
+                        .await
                     }
                 }
             } else {
@@ -1393,15 +1528,36 @@ pub(crate) async fn collect_readback_for_message(
                     target_mid,
                     None,
                 )
-                .await?
+                .await
             }
         };
-        if target_mid.is_some()
-            && !run
-                .get("target_message_found")
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+
+        let found_in_collect = run_result
+            .as_ref()
+            .ok()
+            .and_then(|run| run.get("target_message_found").and_then(Value::as_bool))
+            .unwrap_or(false);
+
+        if let Some(mid) = target_mid
+            && (!found_in_collect)
+            && (is_request || run_result.is_ok())
         {
+            let mut guard = session.lock().await;
+            if let Some((source, msgs)) =
+                direct_readback_message(&mut guard, home, data_root, profile, conversation, mid)
+                    .await
+            {
+                let mut run = run_result.unwrap_or_else(|_| json!({}));
+                if let Some(obj) = run.as_object_mut() {
+                    obj.insert("target_message_found".to_owned(), json!(true));
+                    obj.insert("readback_source".to_owned(), json!(source));
+                }
+                return Ok((run, msgs));
+            }
+        }
+
+        let run = run_result?;
+        if target_mid.is_some() && !found_in_collect {
             return Ok((run, Vec::new()));
         }
         let stored = read_messages(home, data_root, profile, conversation)?;
@@ -1878,12 +2034,7 @@ pub fn plan_send_for_conversation(
     conversation: &Value,
     params: &Value,
 ) -> Result<Value> {
-    if conversation.get("inbox").and_then(Value::as_str) == Some("request") {
-        return Err(DoudouError::new(
-            "STRANGER_WRITE_UNSUPPORTED",
-            "Message requests are read-only and cannot be used for send plans.",
-        ));
-    }
+    let is_stranger_request = conversation.get("inbox").and_then(Value::as_str) == Some("request");
     let text = params
         .get("text")
         .and_then(Value::as_str)
@@ -1922,6 +2073,12 @@ pub fn plan_send_for_conversation(
             "Group @mentions (--at) require a --text message.",
         ));
     }
+    if is_stranger_request && (image.is_some() || video.is_some() || !raw_at.is_empty()) {
+        return Err(DoudouError::new(
+            "STRANGER_WRITE_UNSUPPORTED",
+            "Message requests only support text and reply sends; image, video, and group mentions are unsupported.",
+        ));
+    }
 
     let base_mode = if image.is_some() {
         "image"
@@ -1934,6 +2091,13 @@ pub fn plan_send_for_conversation(
         "conversation": conversation,
         "mode": base_mode,
     });
+    if is_stranger_request && let Some(obj) = payload.as_object_mut() {
+        obj.insert("stranger_request".to_owned(), json!(true));
+        obj.insert(
+            "platform_note".to_owned(),
+            json!("Replying to a stranger message request submits cmd 100 directly and may upgrade the thread to established; Douyin platform anti-spam/single-message limits still apply."),
+        );
+    }
 
     if let Some(image_raw) = image {
         let source = absolutize_path(&expand_tilde(Path::new(image_raw)));
@@ -2031,7 +2195,14 @@ pub fn plan_send_for_conversation(
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
     {
-        let messages = read_messages(home, data_root, profile, conversation)?;
+        let mut messages = read_messages(home, data_root, profile, conversation)?;
+        if messages.is_empty()
+            && is_stranger_request
+            && let Some(summary) = conversation.get("last_message").filter(|v| v.is_object())
+            && !value_as_string(summary.get("message_id")).is_empty()
+        {
+            messages.push(summary.clone());
+        }
         let target_msg = resolve_message(&messages, reply_query)?;
         let reply_mode = match base_mode {
             "image" => "image_reply",

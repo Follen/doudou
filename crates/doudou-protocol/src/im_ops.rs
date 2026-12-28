@@ -72,6 +72,7 @@ pub fn im_endpoint(command: u32) -> Option<&'static str> {
         2038 => Some(
             "https://imapi.douyin.com/v1/conversation/batch_get_conversation_participants_readindex",
         ),
+        2043 => Some("https://imapi.douyin.com/v1/message/get_message_by_init"),
         2105 => Some("https://imapi.douyin.com/v3/conversation/batch_mark_read"),
         _ => None,
     }
@@ -573,9 +574,18 @@ fn parse_setting_info_bytes(raw: &[u8]) -> Option<Value> {
         "conversation_id": text_value(get_field(&sf, 1, Some(2))),
         "conversation_short_id": get_field(&sf, 2, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
         "conversation_type": get_field(&sf, 3, Some(0)).and_then(Field::as_varint),
+        "min_index": get_field(&sf, 4, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "read_index": get_field(&sf, 5, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
         "mute": get_field(&sf, 6, Some(0)).and_then(Field::as_varint).is_some_and(|v| v != 0),
         "stick_on_top": get_field(&sf, 7, Some(0)).and_then(Field::as_varint).is_some_and(|v| v != 0),
+        "inbox_type": get_field(&sf, 8, Some(0)).and_then(Field::as_varint),
+        "setting_version": get_field(&sf, 10, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
         "favorite": get_field(&sf, 11, Some(0)).and_then(Field::as_varint).is_some_and(|v| v != 0),
+        "set_top_time": get_field(&sf, 12, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "set_favorite_time": get_field(&sf, 13, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "read_index_v2": get_field(&sf, 14, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "min_index_v2": get_field(&sf, 15, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+        "read_badge_count": get_field(&sf, 16, Some(0)).and_then(Field::as_varint),
         "push_status": get_field(&sf, 30, Some(0)).and_then(Field::as_varint),
         "ext": parse_map_entries(&sf, 9),
     }))
@@ -1505,6 +1515,8 @@ fn classify_notify_event(
         50001 => {
             let sub = msg
                 .pointer("/content/type")
+                .or_else(|| msg.pointer("/content/command_type"))
+                .or_else(|| msg.pointer("/ext/s:command_type"))
                 .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
             let sub_name = sub.map(im_command_subtype_name);
             ("command", sub, sub_name)
@@ -1520,8 +1532,13 @@ fn classify_notify_event(
                 ("message_ext_updated", None, None)
             }
         }
+        50003 => ("min_index_updated", None, None),
         50005 => ("conversation_dissolved", None, None),
+        50010 => ("stranger_upgraded", None, None),
+        50011 => ("block_updated", None, None),
+        50012 => ("message_marked", None, None),
         50013 => ("read_receipt", None, None),
+        50016 => ("message_unmarked", None, None),
         70001 | 70002 => ("message_property_updated", None, None),
         _ => ("new_message", None, None),
     }
@@ -1591,9 +1608,15 @@ pub fn parse_frontier_push_notify(data: &[u8]) -> Result<Option<Value>> {
 
     match cmd {
         NEW_MSG_NOTIFY_CMD | STRANGER_NEW_MSG_NOTIFY_CMD => {
-            // Both 500 and 1099 carry `NewMessageNotify` in `ResponseBody` field 500 (`has_new_message_notify`).
-            let Some(notify_bytes) =
-                get_field(&wrapper, NEW_MSG_NOTIFY_CMD, Some(2)).and_then(Field::as_bytes)
+            // Verified in Douyin `@pc-im/im`: both 500 and 1099 carry `NewMessageNotify` in
+            // `ResponseBody` field 500 (`has_new_message_notify`). Also tolerate field 1099 defensively.
+            let Some(notify_bytes) = get_field(&wrapper, NEW_MSG_NOTIFY_CMD, Some(2))
+                .or_else(|| {
+                    (cmd == STRANGER_NEW_MSG_NOTIFY_CMD)
+                        .then(|| get_field(&wrapper, STRANGER_NEW_MSG_NOTIFY_CMD, Some(2)))
+                        .flatten()
+                })
+                .and_then(Field::as_bytes)
             else {
                 return Ok(None);
             };
@@ -1609,6 +1632,26 @@ pub fn parse_frontier_push_notify(data: &[u8]) -> Result<Option<Value>> {
                     .and_then(Value::as_str)
                     .map(str::to_owned);
             }
+            let message_id = message
+                .as_ref()
+                .and_then(|m| m.get("message_id"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let sender = message
+                .as_ref()
+                .and_then(|m| m.get("sender"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let text = message
+                .as_ref()
+                .and_then(|m| m.get("text"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let create_time_ms = message
+                .as_ref()
+                .and_then(|m| m.get("create_time_ms"))
+                .cloned()
+                .unwrap_or(Value::Null);
             let (event_name, command_type, command_name) =
                 classify_notify_event(cmd, message.as_ref());
             let mut out = json!({
@@ -1629,6 +1672,10 @@ pub fn parse_frontier_push_notify(data: &[u8]) -> Result<Option<Value>> {
                 "badge_count": get_field(&nf, 13, Some(0)).and_then(Field::as_varint),
                 "ref_msg_info": parse_reference_info(get_field(&nf, 15, Some(2))),
                 "to_user_id": get_field(&nf, 23, Some(0)).and_then(Field::as_varint).map(|v| v.to_string()),
+                "message_id": message_id,
+                "sender": sender,
+                "text": text,
+                "create_time_ms": create_time_ms,
                 "message": message,
             });
             if let Some(obj) = out.as_object_mut() {
@@ -2419,5 +2466,142 @@ mod tests {
         ] {
             assert_eq!(parse_frontier_push_notify(&non_push).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn frontier_push_exposes_top_level_fields_stranger_and_command_subtypes() {
+        // 1. Standard 500 text push mirrors top-level message_id/sender/text/create_time_ms
+        let text_msg = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1),
+            varint_field(3, 9101),
+            varint_field(6, 7),
+            varint_field(7, 100),
+            string_field(8, r#"{"text":"hello private"}"#),
+            varint_field(10, 1_700_000_555_000),
+            string_field(14, "MS4wLjAB_peer"),
+        ]);
+        let notify = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1),
+            bytes_field(5, text_msg.clone()),
+        ]);
+        let resp_500 = encode_fields(&[
+            varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+            varint_field(2, 0),
+            varint_field(3, 0),
+            bytes_field(
+                6,
+                encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify.clone())]),
+            ),
+        ]);
+        let frame_500 = encode_fields(&[
+            varint_field(1, 1),
+            varint_field(2, 1),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(8, resp_500),
+        ]);
+        let ev = parse_frontier_push_notify(&frame_500).unwrap().unwrap();
+        assert_eq!(ev["event"], "new_message");
+        assert_eq!(ev["conversation_id"], "0:1:99:100");
+        assert_eq!(ev["message_id"], "9101");
+        assert_eq!(ev["text"], "hello private");
+        assert_eq!(ev["create_time_ms"], 1_700_000_555_000_i64);
+        assert_eq!(ev["sender"]["uid"], "100");
+        assert_eq!(ev["sender"]["sec_uid"], "MS4wLjAB_peer");
+        assert_eq!(ev["message"]["text"], "hello private");
+
+        // 2. Stranger 1099 push (carrying NewMessageNotify in f500) preserves top-level fields
+        let resp_1099 = encode_fields(&[
+            varint_field(1, u64::from(STRANGER_NEW_MSG_NOTIFY_CMD)),
+            varint_field(2, 0),
+            varint_field(3, 0),
+            bytes_field(6, encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify)])),
+        ]);
+        let frame_1099 = encode_fields(&[
+            varint_field(1, 1),
+            varint_field(2, 1),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(8, resp_1099),
+        ]);
+        let ev_stranger = parse_frontier_push_notify(&frame_1099).unwrap().unwrap();
+        assert_eq!(ev_stranger["event"], "stranger_new_message");
+        assert_eq!(ev_stranger["conversation_id"], "0:1:99:100");
+        assert_eq!(ev_stranger["message_id"], "9101");
+        assert_eq!(ev_stranger["text"], "hello private");
+        assert_eq!(ev_stranger["sender"]["uid"], "100");
+
+        // 3. Special command types: 50001 with content.command_type=7 (mark_read) & 50010 (stranger_upgraded)
+        let cmd_read = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(3, 9102),
+            varint_field(6, 50001),
+            string_field(8, r#"{"command_type":7,"read_index":123}"#),
+            varint_field(10, 1_700_000_556_000),
+        ]);
+        let frame_read = encode_fields(&[
+            varint_field(1, 1),
+            varint_field(2, 1),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(
+                8,
+                encode_fields(&[
+                    varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+                    varint_field(2, 0),
+                    varint_field(3, 0),
+                    bytes_field(
+                        6,
+                        encode_fields(&[bytes_field(
+                            NEW_MSG_NOTIFY_CMD,
+                            encode_fields(&[
+                                string_field(1, "0:1:99:100"),
+                                bytes_field(5, cmd_read),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let ev_read = parse_frontier_push_notify(&frame_read).unwrap().unwrap();
+        assert_eq!(ev_read["event"], "command");
+        assert_eq!(ev_read["command_type"], 7);
+        assert_eq!(ev_read["command_name"], "participant_update");
+
+        let mode_change = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(3, 9103),
+            varint_field(6, 50010),
+            string_field(8, r#"{"mode":0}"#),
+            varint_field(10, 1_700_000_557_000),
+        ]);
+        let frame_upgrade = encode_fields(&[
+            varint_field(1, 1),
+            varint_field(2, 1),
+            varint_field(3, 5),
+            varint_field(4, 1),
+            bytes_field(
+                8,
+                encode_fields(&[
+                    varint_field(1, u64::from(NEW_MSG_NOTIFY_CMD)),
+                    varint_field(2, 0),
+                    varint_field(3, 0),
+                    bytes_field(
+                        6,
+                        encode_fields(&[bytes_field(
+                            NEW_MSG_NOTIFY_CMD,
+                            encode_fields(&[
+                                string_field(1, "0:1:99:100"),
+                                bytes_field(5, mode_change),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            ),
+        ]);
+        let ev_upgrade = parse_frontier_push_notify(&frame_upgrade).unwrap().unwrap();
+        assert_eq!(ev_upgrade["event"], "stranger_upgraded");
     }
 }

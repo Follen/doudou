@@ -569,6 +569,10 @@ pub struct WsFrameBatch {
     pub frames: Vec<(u64, CapturedWebSocketFrame)>,
 }
 
+const MAX_ACTIVE_WS_URLS: usize = 64;
+const CDP_NETWORK_MAX_TOTAL_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const CDP_NETWORK_MAX_RESOURCE_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Default)]
 struct CaptureBufferInner {
     exchanges: Vec<CapturedNetworkExchange>,
@@ -583,6 +587,7 @@ struct CaptureBufferInner {
     ws_seq_source: Option<Arc<AtomicU64>>,
     ws_dropped_count: u64,
     active_ws_urls: BTreeMap<String, String>,
+    active_ws_order: Vec<String>,
 }
 
 impl CaptureBufferInner {
@@ -688,24 +693,37 @@ impl NetworkCaptureBuffer {
     /// Record an active WebSocket connection opened by the page (`Network.webSocketCreated`).
     pub fn record_ws_created(&self, request_id: impl Into<String>, url: impl Into<String>) {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
-        guard.active_ws_urls.insert(request_id.into(), url.into());
+        let req_id = request_id.into();
+        let url = url.into();
+        guard.active_ws_order.retain(|id| id != &req_id);
+        guard.active_ws_order.push(req_id.clone());
+        guard.active_ws_urls.insert(req_id, url);
+        while guard.active_ws_order.len() > MAX_ACTIVE_WS_URLS {
+            let oldest = guard.active_ws_order.remove(0);
+            guard.active_ws_urls.remove(&oldest);
+        }
     }
 
-    /// Remove a closed WebSocket connection (`Network.webSocketClosed`).
+    /// Remove a closed or failed WebSocket connection (`Network.webSocketClosed` / error).
     pub fn record_ws_closed(&self, request_id: &str) {
         let mut guard = self.inner.lock().expect("network capture lock poisoned");
         guard.active_ws_urls.remove(request_id);
+        guard.active_ws_order.retain(|id| id != request_id);
     }
 
-    /// Return the URLs of all currently tracked open WebSocket connections on this page.
+    /// Clear all tracked active WebSocket connections (e.g. on main-frame navigation or lag recovery).
+    pub fn clear_ws_connections(&self) {
+        let mut guard = self.inner.lock().expect("network capture lock poisoned");
+        guard.active_ws_urls.clear();
+        guard.active_ws_order.clear();
+    }
+
+    /// Return the deduplicated URLs of currently tracked open WebSocket connections on this page.
     pub fn active_ws_urls(&self) -> Vec<String> {
-        self.inner
-            .lock()
-            .expect("network capture lock poisoned")
-            .active_ws_urls
-            .values()
-            .cloned()
-            .collect()
+        let guard = self.inner.lock().expect("network capture lock poisoned");
+        let unique: std::collections::BTreeSet<String> =
+            guard.active_ws_urls.values().cloned().collect();
+        unique.into_iter().collect()
     }
 
     /// Bind this buffer's WebSocket frame sequence numbers to a shared monotonic counter so
@@ -2764,7 +2782,16 @@ impl CdpPageOps for CdpPage {
         }
 
         let mut events = self.conn.subscribe();
-        if let Err(err) = self.send("Network.enable", json!({})).await {
+        if let Err(err) = self
+            .send(
+                "Network.enable",
+                json!({
+                    "maxTotalBufferSize": CDP_NETWORK_MAX_TOTAL_BUFFER_BYTES,
+                    "maxResourceBufferSize": CDP_NETWORK_MAX_RESOURCE_BUFFER_BYTES,
+                }),
+            )
+            .await
+        {
             self.capture_started.store(false, Ordering::SeqCst);
             return Err(err);
         }
@@ -2777,29 +2804,74 @@ impl CdpPageOps for CdpPage {
         let task = tokio::spawn(async move {
             let mut tracked: HashMap<String, (String, u64)> = HashMap::new();
             let mut ws_urls: HashMap<String, String> = HashMap::new();
+            let mut ws_order: Vec<String> = Vec::new();
             loop {
                 let event = match events.recv().await {
                     Ok(ev) => ev,
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Missed CDP events may include `Network.webSocketClosed`; clear active
+                        // flags so dead sockets cannot accumulate. Live sockets automatically
+                        // re-register on their next `Network.webSocketFrameReceived` via `ws_urls`.
+                        buffer.clear_ws_connections();
+                        continue;
+                    }
                     Err(broadcast::error::RecvError::Closed) => break,
                 };
                 if event.session_id.as_deref() != Some(session_id.as_str()) {
                     continue;
                 }
                 match event.method.as_str() {
+                    "Page.frameNavigated" => {
+                        let is_top_frame = event
+                            .params
+                            .pointer("/frame/parentId")
+                            .and_then(Value::as_str)
+                            .is_none_or(str::is_empty);
+                        if is_top_frame {
+                            ws_urls.clear();
+                            ws_order.clear();
+                            buffer.clear_ws_connections();
+                        }
+                    }
                     "Network.webSocketCreated" => {
                         if let (Some(req_id), Some(url)) = (
                             event.params.get("requestId").and_then(Value::as_str),
                             event.params.get("url").and_then(Value::as_str),
                         ) {
+                            ws_order.retain(|id| id != req_id);
+                            ws_order.push(req_id.to_owned());
                             ws_urls.insert(req_id.to_owned(), url.to_owned());
+                            while ws_order.len() > MAX_ACTIVE_WS_URLS {
+                                let oldest = ws_order.remove(0);
+                                ws_urls.remove(&oldest);
+                            }
                             buffer.record_ws_created(req_id, url);
+                        }
+                    }
+                    "Network.webSocketHandshakeResponseReceived" => {
+                        if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
+                            && let Some(status) = event
+                                .params
+                                .pointer("/response/status")
+                                .and_then(Value::as_u64)
+                            && status != 101
+                        {
+                            ws_urls.remove(req_id);
+                            ws_order.retain(|id| id != req_id);
+                            buffer.record_ws_closed(req_id);
+                        }
+                    }
+                    "Network.webSocketFrameError" => {
+                        if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
+                        {
+                            buffer.record_ws_closed(req_id);
                         }
                     }
                     "Network.webSocketClosed" => {
                         if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
                         {
                             ws_urls.remove(req_id);
+                            ws_order.retain(|id| id != req_id);
                             buffer.record_ws_closed(req_id);
                         }
                     }
@@ -2809,6 +2881,9 @@ impl CdpPageOps for CdpPage {
                             continue;
                         };
                         let url = ws_urls.get(req_id).cloned().unwrap_or_default();
+                        if !url.is_empty() {
+                            buffer.record_ws_created(req_id, url.clone());
+                        }
                         let opcode = event
                             .params
                             .pointer("/response/opcode")
@@ -2966,6 +3041,9 @@ impl CdpPageOps for CdpPage {
                         if let Some(req_id) = event.params.get("requestId").and_then(Value::as_str)
                         {
                             tracked.remove(req_id);
+                            ws_urls.remove(req_id);
+                            ws_order.retain(|id| id != req_id);
+                            buffer.record_ws_closed(req_id);
                         }
                     }
                     "Network.loadingFinished" => {
@@ -3041,7 +3119,14 @@ impl CdpPageOps for CdpPage {
 
     async fn enable_media_abort(&self, mode: MediaBlockMode) -> Result<()> {
         let mut paused_events = self.conn.subscribe_fetch_paused();
-        self.send("Network.enable", json!({})).await?;
+        self.send(
+            "Network.enable",
+            json!({
+                "maxTotalBufferSize": CDP_NETWORK_MAX_TOTAL_BUFFER_BYTES,
+                "maxResourceBufferSize": CDP_NETWORK_MAX_RESOURCE_BUFFER_BYTES,
+            }),
+        )
+        .await?;
         let urls = match mode {
             MediaBlockMode::MediaOnly => MEDIA_ONLY_BLOCKED_URLS,
             MediaBlockMode::HeavyAssets => HEAVY_ASSET_BLOCKED_URLS,
@@ -4255,5 +4340,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn capture_buffer_deduplicates_caps_and_clears_active_ws_urls() {
+        let buf = NetworkCaptureBuffer::new();
+        for i in 0..80 {
+            buf.record_ws_created(
+                format!("req-{i}"),
+                "wss://frontier-im.douyin.com/ws/v2?aid=6383",
+            );
+        }
+        // Duplicate URLs must collapse to a single entry in active_ws_urls().
+        assert_eq!(
+            buf.active_ws_urls(),
+            vec!["wss://frontier-im.douyin.com/ws/v2?aid=6383".to_owned()]
+        );
+        // Distinct URLs must remain bounded by MAX_ACTIVE_WS_URLS.
+        buf.clear_ws_connections();
+        assert_eq!(buf.active_ws_urls(), Vec::<String>::new());
+        for i in 0..(MAX_ACTIVE_WS_URLS + 10) {
+            buf.record_ws_created(
+                format!("u-{i}"),
+                format!("wss://frontier-im.douyin.com/ws/v2?n={i}"),
+            );
+        }
+        assert!(buf.active_ws_urls().len() <= MAX_ACTIVE_WS_URLS);
+        buf.record_ws_closed(&format!("u-{}", MAX_ACTIVE_WS_URLS + 9));
+        assert!(buf.active_ws_urls().len() < MAX_ACTIVE_WS_URLS);
     }
 }

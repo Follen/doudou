@@ -1028,24 +1028,19 @@ impl ChromeSession {
         // (which would open a second competing Frontier IM WebSocket). When cold-started before
         // `Chat`, validate the authenticated cookie jar directly on `www.douyin.com` or
         // `creator.douyin.com`.
-        let non_chat_domain_direct_valid = if self.domain != TabDomain::Chat
+        let non_chat_domain_direct_valid = self.domain != TabDomain::Chat
             && verification_kind.is_none()
             && !already_verified_in_context
             && has_auth_cookie
-        {
-            if self.core.fake_backend {
+            && if self.core.fake_backend {
                 !self.core.single_fake_page
                     && (current_url.starts_with(DOUYIN_WEB_ORIGIN) || on_creator_page)
             } else if on_creator_page {
                 verify_creator_session(page.as_ref()).await
-            } else if current_url.starts_with(DOUYIN_WEB_ORIGIN) {
-                verify_web_passport_session(page.as_ref()).await
             } else {
-                false
-            }
-        } else {
-            false
-        };
+                current_url.starts_with(DOUYIN_WEB_ORIGIN)
+                    && verify_web_passport_session(page.as_ref()).await
+            };
 
         let direct_session_valid =
             im_initialized || im_sync_verified || chat_loaded || non_chat_domain_direct_valid;

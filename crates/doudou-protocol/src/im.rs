@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use doudou_core::{DoudouError, Result, conversation_kind, normalize_identity};
+use doudou_core::{DoudouError, Result, conversation_kind, infer_self_uid, normalize_identity};
 use serde_json::{Map, Value, json};
 
 use crate::protobuf::{
@@ -16,6 +16,7 @@ const MAX_NESTED_PROTOBUF_BYTES: usize = 10 * 1024 * 1024;
 pub const SEND_MESSAGE_CMD: u32 = 100;
 pub const INIT_V2_CMD: u32 = 203;
 pub const SET_PROPERTY_CMD: u32 = 705;
+pub const GET_MESSAGE_BY_INIT_CMD: u32 = 2043;
 pub const DEFAULT_LIKE_PROPERTY_KEY: &str = "se:[爱心]";
 
 /// Reference attached to an outgoing reply (`SendMessageRequestBody` field 11: `ReferencedMessageInfo`).
@@ -271,9 +272,11 @@ fn build_send_message_request(
         map_entry_field(5, "chat_scene", "normal"),
         map_entry_field(5, "s:client_message_id", client_message_id),
         varint_field(6, message_type),
-        string_field(7, ticket),
-        string_field(8, client_message_id),
     ];
+    if !ticket.is_empty() {
+        fields.push(string_field(7, ticket));
+    }
+    fields.push(string_field(8, client_message_id));
     for &uid in mentioned_users {
         fields.push(varint_field(9, uid));
     }
@@ -477,7 +480,7 @@ pub fn build_set_property_request(
     build_command_request(envelope_template, SET_PROPERTY_CMD, &body, sequence)
 }
 
-/// Request the IM init page starting at `cursor`.
+/// Request the IM init page starting at `cursor` (`203 GET_MESSAGES_BY_USER_INIT_V2`).
 pub fn build_init_v2_request(
     envelope_template: &[u8],
     cursor: u64,
@@ -485,6 +488,78 @@ pub fn build_init_v2_request(
 ) -> Result<Vec<u8>> {
     let body = encode_fields(&[varint_field(1, cursor)]);
     build_command_request(envelope_template, INIT_V2_CMD, &body, sequence)
+}
+
+/// Request one page of `2043 GET_MESSAGE_BY_INIT` (`MessageByInitRequestBody`).
+///
+/// Matches Douyin Web's `AwemeHybridLinkPlugin.getInitMesages` pagination:
+/// `field 1 = version` (omitted on page 0), `field 2 = page`, `field 3 = conv_limit`, `field 4 = msg_limit`.
+pub fn build_message_by_init_request(
+    envelope_template: &[u8],
+    version: Option<u64>,
+    page: u64,
+    conv_limit: Option<u64>,
+    msg_limit: Option<u64>,
+    sequence: Option<u64>,
+) -> Result<Vec<u8>> {
+    let mut fields = Vec::new();
+    if let Some(v) = version.filter(|&v| v > 0) {
+        fields.push(varint_field(1, v));
+    }
+    fields.push(varint_field(2, page));
+    if let Some(cl) = conv_limit.filter(|&v| v > 0) {
+        fields.push(varint_field(3, cl));
+    }
+    if let Some(ml) = msg_limit.filter(|&v| v > 0) {
+        fields.push(varint_field(4, ml));
+    }
+    build_command_request(
+        envelope_template,
+        GET_MESSAGE_BY_INIT_CMD,
+        &encode_fields(&fields),
+        sequence,
+    )
+}
+
+/// Pagination metadata parsed from `2043 MessageByInitResponseBody` or `203 MessagesPerUserInitV2ResponseBody`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InitPageMeta {
+    pub has_more: bool,
+    pub next_cursor: u64,
+}
+
+/// Parse pagination fields from a `2043` (`MessageByInitResponseBody`) response envelope.
+pub fn parse_message_by_init_meta(data: &[u8]) -> Result<InitPageMeta> {
+    let resp = response_body(data, GET_MESSAGE_BY_INIT_CMD)?;
+    let Some(body) = resp.body.as_deref() else {
+        return Ok(InitPageMeta::default());
+    };
+    let fields = decode_fields(body)?;
+    Ok(InitPageMeta {
+        has_more: get_field(&fields, 2, Some(0))
+            .and_then(Field::as_varint)
+            .is_some_and(|v| v != 0),
+        next_cursor: get_field(&fields, 3, Some(0))
+            .and_then(Field::as_varint)
+            .unwrap_or(0),
+    })
+}
+
+/// Parse pagination fields from a `203` (`MessagesPerUserInitV2ResponseBody`) response envelope.
+pub fn parse_init_v2_meta(data: &[u8]) -> Result<InitPageMeta> {
+    let resp = response_body(data, INIT_V2_CMD)?;
+    let Some(body) = resp.body.as_deref() else {
+        return Ok(InitPageMeta::default());
+    };
+    let fields = decode_fields(body)?;
+    Ok(InitPageMeta {
+        has_more: get_field(&fields, 5, Some(0))
+            .and_then(Field::as_varint)
+            .is_some_and(|v| v != 0),
+        next_cursor: get_field(&fields, 4, Some(0))
+            .and_then(Field::as_varint)
+            .unwrap_or(0),
+    })
 }
 
 /// Parse an outer IM Protobuf (or JSON gateway) response for `command`.
@@ -718,14 +793,189 @@ fn collect_stranger_messages_bounded(
     }
 }
 
-/// Walk an IM init response payload and extract all established direct/group conversations.
+fn value_as_u64_field(msg: &Value, key: &str) -> u64 {
+    msg.get(key)
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Match Douyin Web `@pc-im/im` `Message.visible`:
+/// excludes disabled (`status == 1`), special/command (`message_type >= 50000`), and
+/// `s:visible` / `s:invisible` messages hidden from `self_uid`.
+pub fn is_im_message_visible(msg: &Value, self_uid: Option<&str>) -> bool {
+    let status = msg.get("status").and_then(Value::as_u64).unwrap_or(0);
+    if status == 1 {
+        return false;
+    }
+    let msg_type = msg.get("message_type").and_then(Value::as_u64).unwrap_or(0);
+    if msg_type >= 50_000 {
+        return false;
+    }
+    if let Some(uid) = self_uid.filter(|s| !s.is_empty())
+        && let Some(ext) = msg.get("ext").and_then(Value::as_object)
+    {
+        if let Some(vis) = ext
+            .get("s:visible")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return vis.split(',').any(|entry| entry.trim() == uid);
+        }
+        if let Some(invis) = ext
+            .get("s:invisible")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return !invis.split(',').any(|entry| entry.trim() == uid);
+        }
+    }
+    true
+}
+
+/// Match Douyin Web `@pc-im/im` `Message.increaseUnread`.
+pub fn im_message_increases_unread(msg: &Value, self_uid: Option<&str>) -> bool {
+    if !is_im_message_visible(msg, self_uid) {
+        return false;
+    }
+    if let Some(uid) = self_uid.filter(|s| !s.is_empty()) {
+        let sender_uid = msg.pointer("/sender/uid").and_then(Value::as_str);
+        if sender_uid == Some(uid) {
+            return false;
+        }
+    }
+    !msg.pointer("/ext/s:do_not_increase_unread")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
+}
+
+/// Sort key for selecting the latest message in a conversation (prefers visible messages first).
+pub fn im_message_recency_key(msg: &Value, self_uid: Option<&str>) -> (bool, u64, u64, u64, u128) {
+    let visible = is_im_message_visible(msg, self_uid);
+    let order = value_as_u64_field(msg, "order_in_conversation");
+    let idx = value_as_u64_field(msg, "index_in_conversation");
+    let ts = msg
+        .get("create_time_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mid = msg
+        .get("message_id")
+        .and_then(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u128>().ok())
+                .or_else(|| v.as_u64().map(u128::from))
+        })
+        .unwrap_or(0);
+    (visible, ts, order, idx, mid)
+}
+
+/// Compute `unread_count` matching Douyin Web `@pc-im/im` `Conversation.unreadCount`
+/// (`useBadgeCountForUnread: true`):
+/// - If `read_badge_count` (`ConversationSettingInfo.f16`) > 0 and `badge_count` (`ConversationInfoV2.f10`) is present:
+///   `badge_count.saturating_sub(read_badge_count)`.
+/// - Otherwise, when `has_setting_info` is true, count `increaseUnread` messages with
+///   `index_in_conversation > read_index && index_in_conversation > min_index`; if no messages
+///   were delivered and `read_index == 0`, fall back to `badge_count`.
+/// - Returns `None` when neither setting info nor badge info is available.
+pub fn compute_conversation_unread_count(
+    has_setting_info: bool,
+    badge_count: Option<u64>,
+    read_badge_count: Option<u64>,
+    read_index: u64,
+    min_index: u64,
+    messages: &[Value],
+    self_uid: Option<&str>,
+) -> Option<u64> {
+    if let (Some(badge), Some(read_badge)) = (badge_count, read_badge_count.filter(|&v| v > 0)) {
+        return Some(badge.saturating_sub(read_badge));
+    }
+    if !has_setting_info {
+        return None;
+    }
+    let unread_by_index = messages
+        .iter()
+        .filter(|msg| {
+            let idx = value_as_u64_field(msg, "index_in_conversation");
+            idx > read_index && idx > min_index && im_message_increases_unread(msg, self_uid)
+        })
+        .count() as u64;
+    if unread_by_index > 0 || read_index > 0 || !messages.is_empty() {
+        return Some(unread_by_index);
+    }
+    badge_count.or(Some(0))
+}
+
+/// Recursively collect all `MessageBody` records grouped by `conversation_id` from an IM init
+/// payload (`2043 MessageByInitResponseBody` or `203 MessagesPerUserInitV2ResponseBody`).
+pub fn find_init_messages_by_conversation(data: &[u8]) -> BTreeMap<String, Vec<Value>> {
+    fn visit(bytes: &[u8], depth: usize, out: &mut BTreeMap<String, BTreeMap<String, Value>>) {
+        if depth > 10 || bytes.is_empty() {
+            return;
+        }
+        if let Some(msg) = normalize_message_any(bytes)
+            && let Some(cid) = msg
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            && let Some(mid) = msg
+                .get("message_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            out.entry(cid.to_owned())
+                .or_default()
+                .insert(mid.to_owned(), msg);
+            return;
+        }
+        let Ok(fields) = decode_fields(bytes) else {
+            return;
+        };
+        for item in fields {
+            if item.wire == 2
+                && let Some(sub) = item.as_bytes()
+                && sub.len() <= MAX_NESTED_PROTOBUF_BYTES
+            {
+                visit(sub, depth + 1, out);
+            }
+        }
+    }
+    let mut grouped: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    visit(data, 0, &mut grouped);
+    grouped
+        .into_iter()
+        .map(|(cid, msgs)| (cid, msgs.into_values().collect()))
+        .collect()
+}
+
+/// Walk an IM init response payload (`2043` or `203`) and extract all established direct/group
+/// conversations, enriched with `last_message`, `unread_count`, `badge_count`, `read_badge_count`,
+/// `read_index`, `read_index_v2`, and `min_index`.
 pub fn find_conversations(data: &[u8]) -> Vec<Value> {
-    let mut found = BTreeMap::new();
+    find_conversations_with_self_uid(data, None)
+}
+
+/// Same as [`find_conversations`], using `self_uid` when known (or inferring it from direct
+/// conversation participants when absent) to accurately filter visible `last_message` and
+/// `increaseUnread` (`!isFromMe`) messages.
+pub fn find_conversations_with_self_uid(data: &[u8], self_uid: Option<&str>) -> Vec<Value> {
+    struct ParsedConversationEntry {
+        record: Value,
+        has_setting: bool,
+        badge_count: Option<u64>,
+        read_badge_count: Option<u64>,
+        read_index: u64,
+        min_index: u64,
+    }
+
+    let messages_by_conv = find_init_messages_by_conversation(data);
+    let mut found: BTreeMap<String, ParsedConversationEntry> = BTreeMap::new();
     visit_conversations(data, 0, &mut |fields, id, short_id, kind, _ticket| {
         let core_fields = get_field(fields, 50, Some(2))
             .and_then(Field::as_bytes)
             .and_then(|bytes| decode_fields(bytes).ok())
             .filter(|core| text_value(get_field(core, 1, Some(2))).as_deref() == Some(&id));
+        let setting_fields = get_field(fields, 51, Some(2))
+            .and_then(Field::as_bytes)
+            .and_then(|bytes| decode_fields(bytes).ok());
         let display_name = core_fields
             .as_deref()
             .and_then(|core| text_value(get_field(core, 5, Some(2))));
@@ -738,9 +988,33 @@ pub fn find_conversations(data: &[u8]) -> Vec<Value> {
                     .and_then(Field::as_varint)
             })
             .filter(|&v| v > 0);
+        let badge_count = get_field(fields, 10, Some(0)).and_then(Field::as_varint);
+        let min_index = setting_fields
+            .as_deref()
+            .and_then(|sf| get_field(sf, 4, Some(0)))
+            .and_then(Field::as_varint)
+            .unwrap_or(0);
+        let read_index = setting_fields
+            .as_deref()
+            .and_then(|sf| get_field(sf, 5, Some(0)))
+            .and_then(Field::as_varint)
+            .unwrap_or(0);
+        let read_index_v2 = setting_fields
+            .as_deref()
+            .and_then(|sf| get_field(sf, 14, Some(0)))
+            .and_then(Field::as_varint);
+        let min_index_v2 = setting_fields
+            .as_deref()
+            .and_then(|sf| get_field(sf, 15, Some(0)))
+            .and_then(Field::as_varint);
+        let read_badge_count = setting_fields
+            .as_deref()
+            .and_then(|sf| get_field(sf, 16, Some(0)))
+            .and_then(Field::as_varint);
         let participants = get_field(fields, 6, Some(2))
             .and_then(Field::as_bytes)
             .unwrap_or_default();
+
         let mut record = json!({
             "conversation_id": id,
             "conversation_short_id": short_id.to_string(),
@@ -749,15 +1023,114 @@ pub fn find_conversations(data: &[u8]) -> Vec<Value> {
             "inbox": "established",
             "display_name": display_name.as_ref().unwrap_or(&id),
             "participants": parse_participants_page(participants),
+            "last_message": Value::Null,
+            "unread_count": Value::Null,
         });
-        if let Some(inbox) = inbox_type
-            && let Some(obj) = record.as_object_mut()
-        {
-            obj.insert("inbox_type".to_owned(), json!(inbox));
+        if let Some(obj) = record.as_object_mut() {
+            if let Some(inbox) = inbox_type {
+                obj.insert("inbox_type".to_owned(), json!(inbox));
+            }
+            if let Some(badge) = badge_count {
+                obj.insert("badge_count".to_owned(), json!(badge));
+            }
+            if let Some(rb) = read_badge_count {
+                obj.insert("read_badge_count".to_owned(), json!(rb));
+            }
+            if read_index > 0 {
+                obj.insert("read_index".to_owned(), json!(read_index.to_string()));
+            }
+            if let Some(ri2) = read_index_v2.filter(|&v| v > 0) {
+                obj.insert("read_index_v2".to_owned(), json!(ri2.to_string()));
+            }
+            if min_index > 0 {
+                obj.insert("min_index".to_owned(), json!(min_index.to_string()));
+            }
+            if let Some(mi2) = min_index_v2.filter(|&v| v > 0) {
+                obj.insert("min_index_v2".to_owned(), json!(mi2.to_string()));
+            }
+            if let Some(sf) = setting_fields.as_deref() {
+                obj.insert(
+                    "mute".to_owned(),
+                    json!(
+                        get_field(sf, 6, Some(0))
+                            .and_then(Field::as_varint)
+                            .is_some_and(|v| v != 0)
+                    ),
+                );
+                obj.insert(
+                    "stick_on_top".to_owned(),
+                    json!(
+                        get_field(sf, 7, Some(0))
+                            .and_then(Field::as_varint)
+                            .is_some_and(|v| v != 0)
+                    ),
+                );
+                obj.insert(
+                    "favorite".to_owned(),
+                    json!(
+                        get_field(sf, 11, Some(0))
+                            .and_then(Field::as_varint)
+                            .is_some_and(|v| v != 0)
+                    ),
+                );
+            }
         }
-        found.insert(id, record);
+        found.insert(
+            id,
+            ParsedConversationEntry {
+                record,
+                has_setting: setting_fields.is_some(),
+                badge_count,
+                read_badge_count,
+                read_index,
+                min_index,
+            },
+        );
     });
-    found.into_values().collect()
+
+    let mut records: Vec<ParsedConversationEntry> = found.into_values().collect();
+    let inferred_self = self_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let preview: Vec<Value> = records.iter().map(|e| e.record.clone()).collect();
+            infer_self_uid(&preview)
+        });
+    let effective_self = inferred_self.as_deref();
+
+    for entry in &mut records {
+        let cid = entry
+            .record
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let conv_msgs = messages_by_conv.get(cid).map_or(&[][..], Vec::as_slice);
+        let last_message = conv_msgs
+            .iter()
+            .max_by_key(|m| im_message_recency_key(m, effective_self))
+            .cloned();
+        let unread_count = compute_conversation_unread_count(
+            entry.has_setting,
+            entry.badge_count,
+            entry.read_badge_count,
+            entry.read_index,
+            entry.min_index,
+            conv_msgs,
+            effective_self,
+        );
+        if let Some(obj) = entry.record.as_object_mut() {
+            obj.insert(
+                "last_message".to_owned(),
+                last_message.unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "unread_count".to_owned(),
+                unread_count.map_or(Value::Null, |v| json!(v)),
+            );
+        }
+    }
+    records.into_iter().map(|e| e.record).collect()
 }
 
 /// Extract transient tickets separately from the JSON records used by the index.
@@ -1691,5 +2064,286 @@ mod tests {
         assert_eq!(decoded.len(), 1);
         assert_eq!(decoded[0].number, 2);
         assert_eq!(decoded[0].as_varint(), Some(99));
+    }
+
+    #[test]
+    fn init_2043_extracts_last_message_unread_and_setting_fields() {
+        let setting_badge = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1001),
+            varint_field(3, 1),
+            varint_field(4, 10),   // min_index
+            varint_field(5, 20),   // read_index
+            varint_field(6, 1),    // mute
+            varint_field(7, 1),    // stick_on_top
+            varint_field(11, 1),   // favorite
+            varint_field(14, 200), // read_index_v2
+            varint_field(15, 100), // min_index_v2
+            varint_field(16, 12),  // read_badge_count
+        ]);
+        let conv_badge = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1001),
+            varint_field(3, 1),
+            string_field(4, "ticket-1"),
+            varint_field(9, 1),
+            varint_field(10, 15), // badge_count -> unread = 15 - 12 = 3
+            bytes_field(51, setting_badge),
+        ]);
+        let msg_older = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1),
+            varint_field(3, 5001),
+            varint_field(4, 21),
+            varint_field(6, 7),
+            varint_field(7, 100),
+            string_field(8, r#"{"text":"earlier"}"#),
+            varint_field(10, 1_700_000_001_000),
+        ]);
+        let msg_latest = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1),
+            varint_field(3, 5002),
+            varint_field(4, 22),
+            varint_field(6, 7),
+            varint_field(7, 100),
+            string_field(8, r#"{"text":"newest"}"#),
+            varint_field(10, 1_700_000_002_000),
+        ]);
+        let msg_cmd_newer = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(2, 1),
+            varint_field(3, 5003),
+            varint_field(4, 23),
+            varint_field(6, 50001),
+            varint_field(7, 100),
+            string_field(8, r#"{"command_type":7}"#),
+            varint_field(10, 1_700_000_003_000),
+        ]);
+
+        // Second conversation without read_badge_count falls back to read_index + !isFromMe + !do_not_increase_unread
+        let setting_idx = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(2, 2002),
+            varint_field(3, 1),
+            varint_field(4, 1),
+            varint_field(5, 50),
+        ]);
+        let conv_idx = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(2, 2002),
+            varint_field(3, 1),
+            string_field(4, "ticket-2"),
+            bytes_field(51, setting_idx),
+        ]);
+        let msg_self = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(3, 6001),
+            varint_field(4, 51),
+            varint_field(6, 7),
+            varint_field(7, 99), // self_uid
+            string_field(8, r#"{"text":"from me"}"#),
+            varint_field(10, 1_700_000_010_000),
+        ]);
+        let msg_silent = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(3, 6002),
+            varint_field(4, 52),
+            varint_field(6, 7),
+            varint_field(7, 200),
+            string_field(8, r#"{"text":"silent"}"#),
+            map_entry_field(9, "s:do_not_increase_unread", "true"),
+            varint_field(10, 1_700_000_011_000),
+        ]);
+        let msg_peer = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(3, 6003),
+            varint_field(4, 53),
+            varint_field(6, 7),
+            varint_field(7, 200),
+            string_field(8, r#"{"text":"hello there"}"#),
+            varint_field(10, 1_700_000_012_000),
+        ]);
+
+        let cm1 = encode_fields(&[
+            bytes_field(1, conv_badge),
+            bytes_field(2, msg_older),
+            bytes_field(2, msg_latest),
+            bytes_field(2, msg_cmd_newer),
+        ]);
+        let cm2 = encode_fields(&[
+            bytes_field(1, conv_idx),
+            bytes_field(2, msg_self),
+            bytes_field(2, msg_silent),
+            bytes_field(2, msg_peer),
+        ]);
+        let body_2043 = encode_fields(&[
+            bytes_field(1, cm1),
+            bytes_field(1, cm2),
+            varint_field(2, 1),           // has_more
+            varint_field(3, 987_654_321), // next_init_version
+        ]);
+        let resp_2043 = encode_fields(&[
+            varint_field(1, u64::from(GET_MESSAGE_BY_INIT_CMD)),
+            varint_field(3, 0),
+            bytes_field(
+                6,
+                encode_fields(&[bytes_field(GET_MESSAGE_BY_INIT_CMD, body_2043)]),
+            ),
+        ]);
+
+        let meta = parse_message_by_init_meta(&resp_2043).unwrap();
+        assert_eq!(
+            meta,
+            InitPageMeta {
+                has_more: true,
+                next_cursor: 987_654_321
+            }
+        );
+
+        let convs = find_conversations_with_self_uid(&resp_2043, Some("99"));
+        assert_eq!(convs.len(), 2);
+        let c1 = convs
+            .iter()
+            .find(|c| c["conversation_id"] == "0:1:99:100")
+            .unwrap();
+        assert_eq!(c1["badge_count"], 15);
+        assert_eq!(c1["read_badge_count"], 12);
+        assert_eq!(c1["unread_count"], 3);
+        assert_eq!(c1["read_index"], "20");
+        assert_eq!(c1["read_index_v2"], "200");
+        assert_eq!(c1["min_index"], "10");
+        assert_eq!(c1["min_index_v2"], "100");
+        assert_eq!(c1["mute"], true);
+        assert_eq!(c1["stick_on_top"], true);
+        assert_eq!(c1["favorite"], true);
+        // Must pick visible message 5002 rather than newer command message 5003
+        assert_eq!(c1["last_message"]["message_id"], "5002");
+        assert_eq!(c1["last_message"]["text"], "newest");
+
+        let c2 = convs
+            .iter()
+            .find(|c| c["conversation_id"] == "0:1:99:200")
+            .unwrap();
+        assert_eq!(c2["unread_count"], 1);
+        assert_eq!(c2["last_message"]["message_id"], "6003");
+        assert_eq!(c2["last_message"]["text"], "hello there");
+    }
+
+    #[test]
+    fn find_conversations_infers_self_uid_so_self_sent_messages_never_count_unread() {
+        let participants_for = |peer: u64| {
+            encode_fields(&[
+                bytes_field(1, encode_fields(&[varint_field(1, 99)])),
+                bytes_field(1, encode_fields(&[varint_field(1, peer)])),
+            ])
+        };
+        let make_conv = |cid: &str, short_id: u64, peer: u64, read_idx: u64| {
+            encode_fields(&[
+                string_field(1, cid),
+                varint_field(2, short_id),
+                varint_field(3, 1),
+                string_field(4, "ticket"),
+                bytes_field(6, participants_for(peer)),
+                varint_field(10, 0),
+                bytes_field(
+                    51,
+                    encode_fields(&[
+                        string_field(1, cid),
+                        varint_field(5, read_idx),
+                        varint_field(16, 0),
+                    ]),
+                ),
+            ])
+        };
+        let msg_self_1 = encode_fields(&[
+            string_field(1, "0:1:99:100"),
+            varint_field(3, 7001),
+            varint_field(4, 10),
+            varint_field(6, 7),
+            varint_field(7, 99),
+            string_field(8, r#"{"text":"self reply"}"#),
+            varint_field(10, 1_700_000_001_000),
+        ]);
+        let msg_peer_2 = encode_fields(&[
+            string_field(1, "0:1:99:200"),
+            varint_field(3, 7002),
+            varint_field(4, 20),
+            varint_field(6, 7),
+            varint_field(7, 200),
+            string_field(8, r#"{"text":"peer ping"}"#),
+            varint_field(10, 1_700_000_002_000),
+        ]);
+        let body = encode_fields(&[
+            bytes_field(
+                1,
+                encode_fields(&[
+                    bytes_field(1, make_conv("0:1:99:100", 1001, 100, 9)),
+                    bytes_field(2, msg_self_1),
+                ]),
+            ),
+            bytes_field(
+                1,
+                encode_fields(&[
+                    bytes_field(1, make_conv("0:1:99:200", 1002, 200, 19)),
+                    bytes_field(2, msg_peer_2),
+                ]),
+            ),
+        ]);
+        let resp = encode_fields(&[
+            varint_field(1, u64::from(GET_MESSAGE_BY_INIT_CMD)),
+            varint_field(3, 0),
+            bytes_field(
+                6,
+                encode_fields(&[bytes_field(GET_MESSAGE_BY_INIT_CMD, body)]),
+            ),
+        ]);
+
+        let convs = find_conversations(&resp);
+        let c1 = convs
+            .iter()
+            .find(|c| c["conversation_id"] == "0:1:99:100")
+            .unwrap();
+        assert_eq!(c1["unread_count"], 0);
+        let c2 = convs
+            .iter()
+            .find(|c| c["conversation_id"] == "0:1:99:200")
+            .unwrap();
+        assert_eq!(c2["unread_count"], 1);
+    }
+
+    #[test]
+    fn send_message_omits_ticket_field_when_empty_for_strangers() {
+        let env = encode_fields(&[varint_field(1, 203), varint_field(6, 1)]);
+        let req = build_send_text_message_request(
+            &env,
+            &SendTextMessageParams {
+                conversation_id: "0:1:99:777",
+                conversation_type: 1,
+                conversation_short_id: 12345,
+                text: "hi stranger",
+                ticket: "",
+                client_message_id: "cid-stranger",
+                reference: None,
+            },
+            Some(42),
+        )
+        .unwrap();
+        let outer = decode_fields(&req).unwrap();
+        let body_wrapper = get_field(&outer, 8, Some(2)).unwrap().as_bytes().unwrap();
+        let body_fields = decode_fields(body_wrapper).unwrap();
+        let send_body = get_field(&body_fields, SEND_MESSAGE_CMD, Some(2))
+            .unwrap()
+            .as_bytes()
+            .unwrap();
+        let send_fields = decode_fields(send_body).unwrap();
+        assert!(
+            get_field(&send_fields, 7, Some(2)).is_none(),
+            "empty ticket must omit SendMessageRequestBody field 7"
+        );
+        assert_eq!(
+            text_value(get_field(&send_fields, 8, Some(2))).as_deref(),
+            Some("cid-stranger")
+        );
     }
 }

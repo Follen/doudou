@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use doudou_cdp::{
-    AuthPolicy, ChromeSession, FetchRequest, IM_USER_INFO_PATH_MARKER, VerificationKind,
+    AuthPolicy, ChromeSession, FetchRequest, IM_USER_INFO_PATH_MARKER, SessionMode,
+    VerificationKind,
 };
 use doudou_core::{
     DoudouError, IdentityCache, Result, enrich_message_identities, infer_self_uid,
@@ -15,12 +16,15 @@ use doudou_core::{
     utc_now,
 };
 use doudou_protocol::{
-    FetchResponse as ProtoFetchResponse, INIT_V2_CMD, ResponseCodes, build_command_request,
-    build_init_v2_request, decode_fields, download_message_images, extract_messages,
-    find_conversation_tickets, find_conversations, get_field, messages_request,
-    parse_participants_page, parse_stranger_conversations, parse_stranger_messages,
-    participants_request, response_body, stranger_conversations_request, stranger_messages_request,
-    stranger_request, stranger_response_body, web_path, with_envelope_inbox_type,
+    FetchResponse as ProtoFetchResponse, GET_MESSAGE_BY_INIT_CMD, INIT_V2_CMD, ResponseCodes,
+    build_command_request, build_init_v2_request, build_message_by_init_request,
+    compute_conversation_unread_count, decode_fields, download_message_images, extract_messages,
+    find_conversation_tickets, find_conversations_with_self_uid,
+    find_init_messages_by_conversation, get_field, im_message_recency_key, messages_request,
+    parse_init_v2_meta, parse_message_by_init_meta, parse_participants_page,
+    parse_stranger_conversations, parse_stranger_messages, participants_request, response_body,
+    stranger_conversations_request, stranger_messages_request, stranger_request,
+    stranger_response_body, web_path, with_envelope_inbox_type,
 };
 use doudou_storage::{
     merge_messages_with_existing, read_conversation_index, read_messages,
@@ -38,7 +42,9 @@ pub const INDEX_MAX_AGE_SECONDS: f64 = 2.0 * 60.0 * 60.0;
 /// Douyin IM endpoint for fetching established conversation messages (cmd 301).
 pub const GET_MESSAGES_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/get_by_conversation";
 
+const INIT_BY_MESSAGE_ENDPOINT: &str = "https://imapi.douyin.com/v1/message/get_message_by_init";
 const INIT_V2_ENDPOINT: &str = "https://imapi.douyin.com/v2/message/get_by_user_init";
+const MAX_IM_INIT_PAGES: usize = 20;
 
 async fn im_envelope(session: &mut ChromeSession) -> Result<Vec<u8>> {
     let captured = |s: &ChromeSession| {
@@ -89,24 +95,122 @@ async fn im_envelope(session: &mut ChromeSession) -> Result<Vec<u8>> {
     }
 }
 
-async fn fetch_im_init(session: &mut ChromeSession, envelope: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
-    let req = build_init_v2_request(envelope, 0, None)?;
-    let (http_status, resp) = session.post_protobuf(INIT_V2_ENDPOINT, &req).await?;
-    let parsed = response_body(&resp, INIT_V2_CMD)?;
-    if parsed.gateway.is_some() {
-        return Err(DoudouError::new(
-            "VERIFICATION_REQUIRED",
-            "Chat initialization reached a verification gateway.",
-        ));
+async fn fetch_im_init_2043_pages(
+    session: &mut ChromeSession,
+    envelope: &[u8],
+) -> Result<Option<(Vec<u8>, Vec<Vec<u8>>)>> {
+    let mut first_req: Option<Vec<u8>> = None;
+    let mut pages: Vec<Vec<u8>> = Vec::new();
+    let mut version: Option<u64> = None;
+    let mut seen_versions: HashSet<u64> = HashSet::new();
+
+    for page_idx in 0..MAX_IM_INIT_PAGES {
+        let req =
+            build_message_by_init_request(envelope, version, page_idx as u64, None, None, None)?;
+        let (http_status, resp) = match session.post_protobuf(INIT_BY_MESSAGE_ENDPOINT, &req).await
+        {
+            Ok(pair) => pair,
+            Err(_) if page_idx == 0 => return Ok(None),
+            Err(_) => break,
+        };
+        let parsed = match response_body(&resp, GET_MESSAGE_BY_INIT_CMD) {
+            Ok(p) => p,
+            Err(_) if page_idx == 0 => return Ok(None),
+            Err(_) => break,
+        };
+        if parsed.gateway.is_some() {
+            return Err(DoudouError::new(
+                "VERIFICATION_REQUIRED",
+                "Chat initialization reached a verification gateway.",
+            ));
+        }
+        if http_status != 200 || parsed.status != 0 || parsed.body.is_none() {
+            if page_idx == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        if first_req.is_none() {
+            first_req = Some(req);
+        }
+        let meta = parse_message_by_init_meta(&resp).unwrap_or_default();
+        pages.push(resp);
+        if !meta.has_more || meta.next_cursor == 0 || !seen_versions.insert(meta.next_cursor) {
+            break;
+        }
+        version = Some(meta.next_cursor);
     }
-    if http_status != 200 || parsed.status != 0 || parsed.body.is_none() {
-        return Err(DoudouError::new(
+
+    Ok(first_req.map(|req| (req, pages)))
+}
+
+async fn fetch_im_init_203_pages(
+    session: &mut ChromeSession,
+    envelope: &[u8],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    let mut first_req: Option<Vec<u8>> = None;
+    let mut pages: Vec<Vec<u8>> = Vec::new();
+    let mut cursor: u64 = 0;
+    let mut seen_cursors: HashSet<u64> = HashSet::from([0]);
+
+    for page_idx in 0..MAX_IM_INIT_PAGES {
+        let req = build_init_v2_request(envelope, cursor, None)?;
+        let (http_status, resp) = match session.post_protobuf(INIT_V2_ENDPOINT, &req).await {
+            Ok(pair) => pair,
+            Err(err) if page_idx == 0 => return Err(err),
+            Err(_) => break,
+        };
+        let parsed = match response_body(&resp, INIT_V2_CMD) {
+            Ok(p) => p,
+            Err(err) if page_idx == 0 => return Err(err),
+            Err(_) => break,
+        };
+        if parsed.gateway.is_some() {
+            return Err(DoudouError::new(
+                "VERIFICATION_REQUIRED",
+                "Chat initialization reached a verification gateway.",
+            ));
+        }
+        if http_status != 200 || parsed.status != 0 || parsed.body.is_none() {
+            if page_idx == 0 {
+                return Err(DoudouError::new(
+                    "IM_INITIALIZATION_FAILED",
+                    "Chat initialization did not return a successful command response.",
+                )
+                .with_details(
+                    json!({"http_status": http_status, "protobuf_status": parsed.status}),
+                ));
+            }
+            break;
+        }
+        if first_req.is_none() {
+            first_req = Some(req);
+        }
+        let meta = parse_init_v2_meta(&resp).unwrap_or_default();
+        pages.push(resp);
+        if !meta.has_more || meta.next_cursor == 0 || !seen_cursors.insert(meta.next_cursor) {
+            break;
+        }
+        cursor = meta.next_cursor;
+    }
+
+    let req = first_req.ok_or_else(|| {
+        DoudouError::new(
             "IM_INITIALIZATION_FAILED",
             "Chat initialization did not return a successful command response.",
         )
-        .with_details(json!({"http_status": http_status, "protobuf_status": parsed.status})));
+    })?;
+    Ok((req, pages))
+}
+
+async fn fetch_im_init_pages(
+    session: &mut ChromeSession,
+    envelope: &[u8],
+) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
+    if let Some(result) = fetch_im_init_2043_pages(session, envelope).await? {
+        return Ok(result);
     }
-    Ok((req, resp))
+    fetch_im_init_203_pages(session, envelope).await
 }
 
 /// Resolve live conversation tickets without storing them in the conversation index or write plan.
@@ -120,8 +224,12 @@ pub async fn ensure_im_envelope_and_tickets(
             return Ok((req, tickets));
         }
     }
-    let (_, resp) = fetch_im_init(session, &envelope).await?;
-    Ok((envelope, find_conversation_tickets(&resp)))
+    let (_, pages) = fetch_im_init_pages(session, &envelope).await?;
+    let mut tickets = BTreeMap::new();
+    for page in &pages {
+        tickets.extend(find_conversation_tickets(page));
+    }
+    Ok((envelope, tickets))
 }
 
 /// Douyin IM endpoint for fetching group participant lists (cmd 605).
@@ -557,6 +665,26 @@ pub async fn enrich_conversation_identities(
     profile: &str,
     conversations: &mut [Value],
 ) -> Result<()> {
+    let known_self_uid = resolve_session_self_uid(session).await;
+    enrich_conversation_identities_with_self_uid(
+        session,
+        home,
+        data_root,
+        profile,
+        conversations,
+        known_self_uid.as_deref(),
+    )
+    .await
+}
+
+async fn enrich_conversation_identities_with_self_uid(
+    session: &mut ChromeSession,
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversations: &mut [Value],
+    known_self_uid: Option<&str>,
+) -> Result<()> {
     let mut targets: Vec<String> = Vec::new();
     for conversation in conversations.iter() {
         if let Some(participants) = conversation
@@ -577,13 +705,153 @@ pub async fn enrich_conversation_identities(
         }
     }
     let identities = resolve_user_identities(session, home, data_root, profile, &targets).await?;
-    let known_self_uid = resolve_session_self_uid(session).await;
-    apply_conversation_identities_with_self_uid(
-        conversations,
-        &identities,
-        known_self_uid.as_deref(),
-    );
+    apply_conversation_identities_with_self_uid(conversations, &identities, known_self_uid);
     Ok(())
+}
+
+fn merge_established_record(existing: &mut Value, incoming: Value) {
+    let Some(dst) = existing.as_object_mut() else {
+        *existing = incoming;
+        return;
+    };
+    let Some(src) = incoming.as_object() else {
+        return;
+    };
+    for (k, v) in src {
+        if v.is_null() {
+            continue;
+        }
+        if k == "participants" {
+            let dst_len = dst
+                .get("participants")
+                .and_then(|p| p.get("participants"))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            let src_len = v
+                .get("participants")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            if src_len > dst_len {
+                dst.insert(k.clone(), v.clone());
+            }
+            continue;
+        }
+        if k == "display_name" {
+            let cid = dst
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let dst_name = dst
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let src_name = v.as_str().unwrap_or_default();
+            if (dst_name.is_empty() || dst_name == cid) && !src_name.is_empty() && src_name != cid {
+                dst.insert(k.clone(), v.clone());
+            }
+            continue;
+        }
+        if dst.get(k).is_none_or(Value::is_null) {
+            dst.insert(k.clone(), v.clone());
+        }
+    }
+}
+
+fn merge_init_pages(init_pages: &[Vec<u8>], self_uid: Option<&str>) -> Vec<Value> {
+    let mut all_msgs: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut convs_by_id: BTreeMap<String, Value> = BTreeMap::new();
+
+    for page in init_pages {
+        for (cid, msgs) in find_init_messages_by_conversation(page) {
+            let entry = all_msgs.entry(cid).or_default();
+            for msg in msgs {
+                if let Some(mid) = value_as_non_empty_str(msg.get("message_id")) {
+                    entry.insert(mid, msg);
+                }
+            }
+        }
+        for conv in find_conversations_with_self_uid(page, self_uid) {
+            if let Some(cid) = value_as_non_empty_str(conv.get("conversation_id")) {
+                convs_by_id
+                    .entry(cid)
+                    .and_modify(|existing| merge_established_record(existing, conv.clone()))
+                    .or_insert(conv);
+            }
+        }
+    }
+
+    let mut merged: Vec<Value> = convs_by_id.into_values().collect();
+    let inferred_self = self_uid
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "0")
+        .map(ToOwned::to_owned)
+        .or_else(|| infer_self_uid(&merged));
+    let effective_self_uid = inferred_self.as_deref();
+    for conv in &mut merged {
+        let Some(cid) = value_as_non_empty_str(conv.get("conversation_id")) else {
+            continue;
+        };
+        let msgs: Vec<Value> = all_msgs
+            .get(&cid)
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        if !msgs.is_empty() {
+            let best_last = msgs
+                .iter()
+                .max_by_key(|m| im_message_recency_key(m, effective_self_uid))
+                .cloned();
+            let has_setting = conv.get("mute").is_some()
+                || conv.get("read_index").is_some()
+                || conv.get("read_badge_count").is_some();
+            let badge_count = conv.get("badge_count").and_then(Value::as_u64);
+            let read_badge_count = conv.get("read_badge_count").and_then(Value::as_u64);
+            let read_index = value_as_u64(conv.get("read_index"));
+            let min_index = value_as_u64(conv.get("min_index"));
+            let unread = compute_conversation_unread_count(
+                has_setting,
+                badge_count,
+                read_badge_count,
+                read_index,
+                min_index,
+                &msgs,
+                effective_self_uid,
+            );
+            if let Some(obj) = conv.as_object_mut() {
+                if let Some(lm) = best_last {
+                    obj.insert("last_message".to_owned(), lm);
+                }
+                if let Some(uc) = unread {
+                    obj.insert("unread_count".to_owned(), json!(uc));
+                }
+            }
+        }
+    }
+    merged
+}
+
+fn backfill_local_last_messages(
+    home: &Path,
+    data_root: &Path,
+    profile: &str,
+    conversations: &mut [Value],
+    self_uid: Option<&str>,
+) {
+    for conv in conversations.iter_mut() {
+        if conv.get("last_message").is_some_and(|v| !v.is_null()) {
+            continue;
+        }
+        let Ok(local_msgs) = read_messages(home, data_root, profile, conv) else {
+            continue;
+        };
+        if let Some(best) = local_msgs
+            .iter()
+            .max_by_key(|m| im_message_recency_key(m, self_uid))
+            .cloned()
+            && let Some(obj) = conv.as_object_mut()
+        {
+            obj.insert("last_message".to_owned(), best);
+        }
+    }
 }
 
 fn age_seconds(timestamp: Option<&str>) -> Option<f64> {
@@ -631,36 +899,59 @@ pub async fn refresh_session_index(
     let im_init_stale = session
         .captured_im_init_age()
         .is_none_or(|elapsed| elapsed.as_secs_f64() > INDEX_MAX_AGE_SECONDS);
-    let captured = match session.captured_im_init() {
-        Some(_) if force || im_init_stale => match session.refresh_im_init().await {
-            Ok(pair) => Some(pair),
-            Err(err)
-                if err.code == "IM_INITIALIZATION_MISSING"
-                    && session.captured_im_envelope().is_some() =>
-            {
-                None
+    let (init_request, init_pages) = if session.mode() == SessionMode::Fake {
+        if let Some((req, resp)) = session.captured_im_init() {
+            (req, vec![resp])
+        } else {
+            let envelope = im_envelope(session).await?;
+            match session.captured_im_init() {
+                Some((req, resp)) => (req, vec![resp]),
+                None => fetch_im_init_pages(session, &envelope).await?,
             }
-            Err(err) => return Err(err),
-        },
-        pair => pair,
-    };
-    let (init_request, init_response) = if let Some(pair) = captured {
-        pair
+        }
+    } else if !force
+        && !im_init_stale
+        && let Some((req, resp)) = session.captured_im_init()
+    {
+        (req, vec![resp])
     } else {
+        // Refresh IM init in-page via cmd 2043 (with cmd 203 fallback) instead of reloading
+        // `/chat`, which avoids tearing down Frontier WebSockets and triggering warm-IndexedDB
+        // 15s capture timeouts.
         let envelope = im_envelope(session).await?;
-        match session.captured_im_init() {
-            Some(pair) => pair,
-            None => fetch_im_init(session, &envelope).await?,
+        match fetch_im_init_pages(session, &envelope).await {
+            Ok(pair) => pair,
+            Err(err)
+                if matches!(
+                    err.code.as_str(),
+                    "VERIFICATION_REQUIRED" | "LOGIN_REQUIRED"
+                ) =>
+            {
+                return Err(err);
+            }
+            Err(fetch_err) => match session.refresh_im_init().await {
+                Ok((req, resp)) => (req, vec![resp]),
+                Err(err)
+                    if matches!(
+                        err.code.as_str(),
+                        "VERIFICATION_REQUIRED" | "LOGIN_REQUIRED"
+                    ) =>
+                {
+                    return Err(err);
+                }
+                Err(_) => return Err(fetch_err),
+            },
         }
     };
 
+    let init_response = init_pages.first().map_or(&[][..], Vec::as_slice);
     if init_response.is_empty() {
         return Err(DoudouError::new(
             "IM_INITIALIZATION_FAILED",
             "IM initialization returned an empty response.",
         ));
     }
-    let outer_fields = doudou_protocol::decode_fields(&init_response).map_err(|_| {
+    let outer_fields = doudou_protocol::decode_fields(init_response).map_err(|_| {
         DoudouError::new(
             "PROTOCOL_SCHEMA_DRIFTED",
             "IM initialization response could not be decoded as a valid Protobuf envelope.",
@@ -687,7 +978,15 @@ pub async fn refresh_session_index(
             "status_text": status_text,
         })));
     }
-    let mut conversations = find_conversations(&init_response);
+    let known_self_uid = resolve_session_self_uid(session).await;
+    let mut conversations = merge_init_pages(&init_pages, known_self_uid.as_deref());
+    backfill_local_last_messages(
+        home,
+        data_root,
+        profile,
+        &mut conversations,
+        known_self_uid.as_deref(),
+    );
     let established_count = conversations.len();
 
     // Fetch stranger message requests via cmd 1001; merge only after every page succeeds so
@@ -787,8 +1086,8 @@ pub async fn refresh_session_index(
     // If established conversations were empty, require an explicitly confirmed IM init
     // success envelope (`status == 0` with a response body) before overwriting the index.
     if established_count == 0 {
-        let cmd = outer_cmd.unwrap_or(203);
-        let init_resp = response_body(&init_response, cmd)?;
+        let cmd = outer_cmd.unwrap_or(INIT_V2_CMD);
+        let init_resp = response_body(init_response, cmd)?;
         if init_resp.gateway.is_some() {
             return Err(DoudouError::new(
                 "VERIFICATION_REQUIRED",
@@ -808,9 +1107,36 @@ pub async fn refresh_session_index(
         }
     }
 
-    conversations.extend(stranger_by_id.into_values());
+    let mut established_idx_by_id: HashMap<String, usize> = HashMap::new();
+    for (idx, conv) in conversations.iter().enumerate() {
+        if let Some(cid) = value_as_non_empty_str(conv.get("conversation_id")) {
+            established_idx_by_id.insert(cid, idx);
+        }
+    }
+    for (cid, stranger_conv) in stranger_by_id {
+        if let Some(&idx) = established_idx_by_id.get(&cid) {
+            if conversations[idx]
+                .get("last_message")
+                .is_none_or(Value::is_null)
+                && let Some(lm) = stranger_conv.get("last_message").filter(|v| !v.is_null())
+                && let Some(obj) = conversations[idx].as_object_mut()
+            {
+                obj.insert("last_message".to_owned(), lm.clone());
+            }
+        } else {
+            conversations.push(stranger_conv);
+        }
+    }
 
-    enrich_conversation_identities(session, home, data_root, profile, &mut conversations).await?;
+    enrich_conversation_identities_with_self_uid(
+        session,
+        home,
+        data_root,
+        profile,
+        &mut conversations,
+        known_self_uid.as_deref(),
+    )
+    .await?;
     let index = write_conversation_index(home, data_root, profile, &conversations)?;
     let status = session.status().await;
     let direct_count = conversations

@@ -1556,8 +1556,8 @@ pub fn error_code_catalog() -> Vec<ErrorCodeDoc> {
         ErrorCodeDoc {
             code: "STRANGER_WRITE_UNSUPPORTED",
             category: "WRITE",
-            description: "Attempted to send, reply, or like inside a read-only stranger message request.",
-            recovery: "Stranger message requests are read-only; only established conversations support writes.",
+            description: "Attempted an unsupported write (image/video send, group @mention, batch send, like, recall, or setting update) inside a stranger message request.",
+            recovery: "Message requests only support single text/reply sends (`chat send` / `chat reply` / `protocol send` / `protocol reply`); other writes require an established conversation.",
         },
         ErrorCodeDoc {
             code: "MENTION_UNSUPPORTED",

@@ -1192,3 +1192,427 @@ async fn reply_to_collected_image_compacts_signed_cdn_urls_and_populates_first_l
     );
     assert!(refmsg["resource_url"].get("large_url_list").is_none());
 }
+
+#[tokio::test]
+async fn stranger_request_send_and_reply_work_without_ticket_and_verify_via_211_and_301() {
+    use doudou_protocol::{decode_fields, get_field};
+    use doudou_runtime::reads::chat::STRANGER_MESSAGES_ENDPOINT;
+
+    // Case A: Stranger text send with empty ticket fallback + cmd 1002 empty -> cmd 211 readback succeeds
+    let h = Harness::new();
+    let mut stranger = Harness::stranger_conv();
+    stranger["last_message"] = json!({
+        "message_id": "8800",
+        "conversation_id": "stranger-1",
+        "message_type": 7,
+        "text": "求拉群",
+        "content": {"text": "求拉群"},
+        "sender": {"uid": "2001", "sec_uid": "sec-2001", "nickname": "New Player"},
+    });
+
+    let planned = plan_send_for_conversation(
+        &h.home,
+        &h.root,
+        "work",
+        &stranger,
+        &json!({
+            "text": "你好，请看群公告",
+            "reply": "8800",
+        }),
+    )
+    .expect("stranger reply plan succeeds using last_message");
+    assert_eq!(planned["status"], "confirmation_required");
+    assert_eq!(planned["plan"]["payload"]["mode"], "reply");
+    assert_eq!(planned["plan"]["payload"]["stranger_request"], true);
+    let plan_id = planned["plan"]["plan_id"].as_str().unwrap();
+
+    // Ticket lookups (610 / 2005) return no ticket; stranger send must still proceed omitting field 7.
+    h.respond_proto(
+        SEND_MESSAGE_CMD,
+        &wire_response(
+            SEND_MESSAGE_CMD,
+            &[varint_field(1, 8801), varint_field(3, 0)],
+        ),
+    );
+    // Stranger cmd 1002 returns empty payload (real Douyin behavior for upgraded/certain strangers)
+    h.page.push_fetch_result(
+        STRANGER_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(encode_fields(&[
+                varint_field(1, 1002),
+                varint_field(3, 0),
+                bytes_field(6, encode_fields(&[bytes_field(1001, vec![])])),
+            ]))),
+        }),
+    );
+    // Fallback cmd 211 returns the confirmed message
+    let msg_8801 = encode_fields(&[
+        string_field(1, "stranger-1"),
+        varint_field(2, 1),
+        varint_field(3, 8801),
+        varint_field(6, 7),
+        varint_field(7, 99),
+        string_field(8, r#"{"text":"你好，请看群公告"}"#),
+        varint_field(10, 1_700_000_900_000),
+        bytes_field(18, encode_fields(&[varint_field(1, 8800)])),
+    ]);
+    let msg_info = encode_fields(&[varint_field(1, 0), bytes_field(2, msg_8801)]);
+    h.respond_proto(
+        GET_MESSAGE_BY_ID_CMD,
+        &wire_response(GET_MESSAGE_BY_ID_CMD, &[bytes_field(1, msg_info)]),
+    );
+
+    let res = execute_send(
+        &h.session,
+        &h.home,
+        &h.root,
+        "work",
+        &json!({ "plan_id": plan_id }),
+    )
+    .await
+    .expect("stranger send verified via cmd 211");
+    assert_eq!(res["status"], "sent");
+    assert_eq!(res["verification"]["protocol_recheck"]["passed"], true);
+    assert_eq!(
+        res["verification"]["protocol_recheck"]["reference_match"],
+        true
+    );
+
+    let sent_reqs = h.requests_for(SEND_MESSAGE_CMD);
+    assert_eq!(sent_reqs.len(), 1);
+    let outer = decode_fields(&sent_reqs[0]).unwrap();
+    let wrapper =
+        decode_fields(get_field(&outer, 8, Some(2)).unwrap().as_bytes().unwrap()).unwrap();
+    let send_body = decode_fields(
+        get_field(&wrapper, SEND_MESSAGE_CMD, Some(2))
+            .unwrap()
+            .as_bytes()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        get_field(&send_body, 7, Some(2)).is_none(),
+        "stranger send without ticket must omit field 7"
+    );
+
+    // Case B: cmd 1002 empty AND cmd 211 unavailable -> falls back to cmd 301 (upgraded thread)
+    let h2 = Harness::new();
+    let planned2 = plan_send_for_conversation(
+        &h2.home,
+        &h2.root,
+        "work",
+        &Harness::stranger_conv(),
+        &json!({ "text": "已升级到普通私聊" }),
+    )
+    .unwrap();
+    let plan_id2 = planned2["plan"]["plan_id"].as_str().unwrap();
+    h2.respond_proto(
+        SEND_MESSAGE_CMD,
+        &wire_response(
+            SEND_MESSAGE_CMD,
+            &[varint_field(1, 8802), varint_field(3, 0)],
+        ),
+    );
+    h2.page.push_fetch_result(
+        STRANGER_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(encode_fields(&[
+                varint_field(1, 1002),
+                varint_field(3, 0),
+                bytes_field(6, encode_fields(&[bytes_field(1001, vec![])])),
+            ]))),
+        }),
+    );
+    let msg_8802 = encode_fields(&[
+        string_field(1, "stranger-1"),
+        varint_field(2, 1),
+        varint_field(3, 8802),
+        varint_field(6, 7),
+        varint_field(7, 99),
+        string_field(8, r#"{"text":"已升级到普通私聊"}"#),
+        varint_field(10, 1_700_000_901_000),
+    ]);
+    h2.page.push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(wire_response(301, &[bytes_field(1, msg_8802)]))),
+        }),
+    );
+    let res2 = execute_send(
+        &h2.session,
+        &h2.home,
+        &h2.root,
+        "work",
+        &json!({ "plan_id": plan_id2 }),
+    )
+    .await
+    .expect("stranger send verified via cmd 301 fallback");
+    assert_eq!(res2["status"], "sent");
+    assert_eq!(res2["verification"]["protocol_recheck"]["passed"], true);
+}
+
+#[tokio::test]
+async fn refresh_session_index_uses_2043_in_page_populates_last_message_unread_and_dedups_upgraded_stranger()
+ {
+    use doudou_protocol::GET_MESSAGE_BY_INIT_CMD;
+    use doudou_runtime::reads::chat::{STRANGER_CONVERSATIONS_ENDPOINT, refresh_session_index};
+
+    // Page 0 of 2043: established direct chat (upgraded from stranger) with badge_count=10, read_badge_count=8
+    let conv_direct = encode_fields(&[
+        string_field(1, "0:1:99:3001"),
+        varint_field(2, 30010),
+        varint_field(3, 1),
+        string_field(4, "ticket-direct"),
+        varint_field(10, 10),
+        bytes_field(
+            51,
+            encode_fields(&[
+                string_field(1, "0:1:99:3001"),
+                varint_field(5, 50),
+                varint_field(16, 8),
+            ]),
+        ),
+    ]);
+    let msg_direct = encode_fields(&[
+        string_field(1, "0:1:99:3001"),
+        varint_field(2, 1),
+        varint_field(3, 7001),
+        varint_field(4, 51),
+        varint_field(6, 7),
+        varint_field(7, 3001),
+        string_field(8, r#"{"text":"你好在吗"}"#),
+        varint_field(10, 1_700_000_100_000),
+    ]);
+    let page0_body = encode_fields(&[
+        bytes_field(
+            1,
+            encode_fields(&[bytes_field(1, conv_direct), bytes_field(2, msg_direct)]),
+        ),
+        varint_field(2, 1),     // has_more = true
+        varint_field(3, 12345), // next_init_version
+    ]);
+    // Page 1 of 2043: group chat with badge_count=20, read_badge_count=19
+    let conv_group = encode_fields(&[
+        string_field(1, "90001"),
+        varint_field(2, 90001),
+        varint_field(3, 2),
+        string_field(4, "ticket-group"),
+        varint_field(10, 20),
+        bytes_field(
+            50,
+            encode_fields(&[string_field(1, "90001"), string_field(5, "粉丝群")]),
+        ),
+        bytes_field(
+            51,
+            encode_fields(&[string_field(1, "90001"), varint_field(16, 19)]),
+        ),
+    ]);
+    let msg_group = encode_fields(&[
+        string_field(1, "90001"),
+        varint_field(2, 2),
+        varint_field(3, 7002),
+        varint_field(4, 99),
+        varint_field(6, 7),
+        varint_field(7, 4001),
+        string_field(8, r#"{"text":"群里开团了"}"#),
+        varint_field(10, 1_700_000_200_000),
+    ]);
+    let page1_body = encode_fields(&[
+        bytes_field(
+            1,
+            encode_fields(&[bytes_field(1, conv_group), bytes_field(2, msg_group)]),
+        ),
+        varint_field(2, 0),
+    ]);
+
+    let h_clean = Harness::new();
+    {
+        let session = h_clean.session.lock().await;
+        session.capture_buffer().clear();
+    }
+    h_clean
+        .page
+        .push_captured_exchange(CapturedNetworkExchange {
+            request_id: "warm-sync-1".into(),
+            url: "https://imapi.douyin.com/v3/message/get_user_message".into(),
+            method: "POST".into(),
+            status: Some(200),
+            request_body: Some(encode_fields(&[
+                varint_field(1, 2048),
+                string_field(3, "web-sdk"),
+                varint_field(6, 1),
+            ])),
+            response_body: Some(encode_fields(&[varint_field(1, 2048), varint_field(3, 0)])),
+            timestamp: utc_now(),
+            mime_type: None,
+            resource_type: None,
+            request_headers: BTreeMap::new(),
+            response_headers: BTreeMap::new(),
+        });
+    let wrap_2043 = |body: Vec<u8>| {
+        encode_fields(&[
+            varint_field(1, u64::from(GET_MESSAGE_BY_INIT_CMD)),
+            varint_field(3, 0),
+            bytes_field(
+                6,
+                encode_fields(&[bytes_field(GET_MESSAGE_BY_INIT_CMD, body)]),
+            ),
+        ])
+    };
+    h_clean.respond_proto(GET_MESSAGE_BY_INIT_CMD, &wrap_2043(page0_body));
+    h_clean.respond_proto(GET_MESSAGE_BY_INIT_CMD, &wrap_2043(page1_body));
+
+    // Stranger 1001 returns BOTH the already-upgraded 0:1:99:3001 AND an active stranger 0:1:99:5005
+    let stranger_dup = encode_fields(&[
+        varint_field(1, 30010),
+        varint_field(2, 1),
+        string_field(4, "0:1:99:3001"),
+    ]);
+    let stranger_active = encode_fields(&[
+        varint_field(1, 50050),
+        varint_field(2, 2),
+        string_field(4, "0:1:99:5005"),
+    ]);
+    let stranger_body = encode_fields(&[
+        varint_field(1, 0),
+        varint_field(2, 0),
+        bytes_field(4, stranger_dup),
+        bytes_field(4, stranger_active),
+    ]);
+    h_clean.page.push_fetch_result(
+        STRANGER_CONVERSATIONS_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(encode_fields(&[
+                varint_field(1, 1001),
+                varint_field(3, 0),
+                bytes_field(6, encode_fields(&[bytes_field(1000, stranger_body)])),
+            ]))),
+        }),
+    );
+
+    let mut session = h_clean.session.lock().await;
+    let refreshed = refresh_session_index(&mut session, &h_clean.home, &h_clean.root, "work", true)
+        .await
+        .expect("refresh succeeds via 2043");
+    let convs = refreshed["index"]["conversations"].as_array().unwrap();
+    // 2 established (direct + group) + 1 non-duplicate active stranger = 3 total!
+    assert_eq!(convs.len(), 3);
+    let c_direct = convs
+        .iter()
+        .find(|c| c["conversation_id"] == "0:1:99:3001")
+        .unwrap();
+    assert_eq!(c_direct["inbox"], "established");
+    assert_eq!(c_direct["unread_count"], 2);
+    assert_eq!(c_direct["last_message"]["text"], "你好在吗");
+
+    let c_group = convs
+        .iter()
+        .find(|c| c["conversation_id"] == "90001")
+        .unwrap();
+    assert_eq!(c_group["inbox"], "established");
+    assert_eq!(c_group["unread_count"], 1);
+    assert_eq!(c_group["last_message"]["text"], "群里开团了");
+
+    let c_stranger = convs
+        .iter()
+        .find(|c| c["conversation_id"] == "0:1:99:5005")
+        .unwrap();
+    assert_eq!(c_stranger["inbox"], "request");
+    assert_eq!(c_stranger["unread_count"], 2);
+    assert_eq!(h_clean.page.navigations().len(), 0);
+}
+
+#[tokio::test]
+async fn watch_with_context_enriches_private_and_stranger_push_senders_from_identity_cache() {
+    use doudou_core::IdentityCache;
+    use doudou_protocol::STRANGER_NEW_MSG_NOTIFY_CMD;
+    use doudou_runtime::features::chat::watch_with_context;
+
+    let h = Harness::new();
+    let mut cache = IdentityCache::load(&h.home, &h.root, "work").unwrap();
+    cache.merge(
+        &json!({
+            "uid": "2001",
+            "sec_uid": "MS4wLjAB_peer_2001",
+            "nickname": "晚安橙",
+            "display_name": "晚安橙",
+            "unique_id": "wanancheng",
+        }),
+        "test",
+    );
+    cache.save().unwrap();
+
+    let msg = encode_fields(&[
+        string_field(1, "0:1:2001:99"),
+        varint_field(2, 1),
+        varint_field(3, 99001),
+        varint_field(6, 7),
+        varint_field(7, 2001),
+        string_field(8, r#"{"text":"有v群吗"}"#),
+        varint_field(10, 1_700_001_000_000),
+        string_field(14, "MS4wLjAB_peer_2001"),
+    ]);
+    let notify = encode_fields(&[
+        string_field(1, "0:1:2001:99"),
+        varint_field(2, 1),
+        bytes_field(5, msg),
+    ]);
+    let resp_1099 = encode_fields(&[
+        varint_field(1, u64::from(STRANGER_NEW_MSG_NOTIFY_CMD)),
+        varint_field(2, 0),
+        varint_field(3, 0),
+        bytes_field(6, encode_fields(&[bytes_field(NEW_MSG_NOTIFY_CMD, notify)])),
+    ]);
+    let frame_1099 = encode_fields(&[
+        varint_field(1, 1),
+        varint_field(2, 1),
+        varint_field(3, 5),
+        varint_field(4, 1),
+        bytes_field(8, resp_1099),
+    ]);
+    h.page
+        .capture_buffer()
+        .push_ws_frame(CapturedWebSocketFrame {
+            request_id: "ws-1".into(),
+            url: "wss://frontier-im.douyin.com/ws/v2".into(),
+            opcode: 2,
+            payload: frame_1099,
+            timestamp: utc_now(),
+        });
+
+    let out = watch_with_context(
+        &h.session,
+        None,
+        Some((&h.home, &h.root, "work")),
+        &json!({ "include_buffered": true, "timeout_seconds": 1.0, "limit": 5 }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out["event_count"], 1);
+    let ev = &out["events"][0];
+    assert_eq!(ev["event"], "stranger_new_message");
+    assert_eq!(ev["conversation_id"], "0:1:2001:99");
+    assert_eq!(ev["message_id"], "99001");
+    assert_eq!(ev["text"], "有v群吗");
+    assert_eq!(ev["create_time_ms"], 1_700_001_000_000_i64);
+    assert_eq!(ev["sender"]["uid"], "2001");
+    assert_eq!(ev["sender"]["nickname"], "晚安橙");
+    assert_eq!(ev["sender"]["display_name"], "晚安橙");
+    assert_eq!(ev["message"]["sender"]["nickname"], "晚安橙");
+}

@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use doudou_cdp::{AuthPolicy, ChromeSession};
 use doudou_core::{
-    DoudouError, Result, resolve_conversation, resolve_conversation_by_id, resolve_message,
-    sha256_bytes,
+    DoudouError, IdentityCache, Result, resolve_conversation, resolve_conversation_by_id,
+    resolve_message, sha256_bytes,
 };
 use doudou_protocol::{
     ADD_PARTICIPANTS_CMD, AudioRecognitionParams, BATCH_GET_READ_INDEX_CMD,
@@ -1360,10 +1360,47 @@ pub async fn core_info(
     }))
 }
 
+fn enrich_watch_event_sender(ev: &mut Value, cache: &IdentityCache) {
+    let enriched_sender = ev.pointer("/message/sender").and_then(|sender| {
+        sender.is_object().then(|| {
+            let mut merged = cache.enrich(sender, "watch-cache");
+            if let Some(obj) = merged.as_object_mut() {
+                let display = obj.get("display_name").cloned().unwrap_or(Value::Null);
+                obj.insert("name".to_owned(), display);
+            }
+            merged
+        })
+    });
+    if let Some(sender) = enriched_sender {
+        if let Some(msg_obj) = ev.get_mut("message").and_then(Value::as_object_mut) {
+            msg_obj.insert("sender".to_owned(), sender.clone());
+        }
+        if let Some(ev_obj) = ev.as_object_mut() {
+            ev_obj.insert("sender".to_owned(), sender);
+        }
+        return;
+    }
+
+    if let Some(p2p_uid) = ev
+        .pointer("/p2p_message/sender_uid")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && *s != "0")
+    {
+        let mut merged = cache.enrich(&json!({ "uid": p2p_uid }), "watch-cache");
+        if let Some(obj) = merged.as_object_mut() {
+            let display = obj.get("display_name").cloned().unwrap_or(Value::Null);
+            obj.insert("name".to_owned(), display);
+        }
+        if let Some(ev_obj) = ev.as_object_mut() {
+            ev_obj.insert("sender".to_owned(), merged);
+        }
+    }
+}
+
 /// Watch real-time incoming IM WebSocket push notifications (`500`/`504`/`1099`) from Chrome's
 /// active `wss://frontier-im.douyin.com/ws/v2` connection via CDP `Network.webSocketFrameReceived`.
 pub async fn watch(session: &Arc<AsyncMutex<ChromeSession>>, params: &Value) -> Result<Value> {
-    watch_with_domain_lock(session, None, params).await
+    watch_with_context(session, None, None, params).await
 }
 
 /// Variant of [`watch`] that holds `domain_lock` strictly during the initial `/chat` bootstrap
@@ -1373,6 +1410,19 @@ pub async fn watch_with_domain_lock(
     domain_lock: Option<&Arc<AsyncMutex<()>>>,
     params: &Value,
 ) -> Result<Value> {
+    watch_with_context(session, domain_lock, None, params).await
+}
+
+/// Variant of [`watch_with_domain_lock`] that also enriches incoming push event senders from the
+/// profile's local read-only [`IdentityCache`] (without issuing network lookups).
+pub async fn watch_with_context(
+    session: &Arc<AsyncMutex<ChromeSession>>,
+    domain_lock: Option<&Arc<AsyncMutex<()>>>,
+    identity_ctx: Option<(&Path, &Path, &str)>,
+    params: &Value,
+) -> Result<Value> {
+    let identity_cache = identity_ctx
+        .and_then(|(home, data_root, profile)| IdentityCache::load(home, data_root, profile).ok());
     let timeout_seconds = params
         .get("timeout_seconds")
         .and_then(Value::as_f64)
@@ -1475,6 +1525,9 @@ pub async fn watch_with_domain_lock(
                     if !event_types.iter().any(|t| t == ev_type) {
                         continue;
                     }
+                }
+                if let Some(ref cache) = identity_cache {
+                    enrich_watch_event_sender(&mut ev, cache);
                 }
                 if let Some(obj) = ev.as_object_mut() {
                     obj.insert("cursor".to_owned(), json!(seq));

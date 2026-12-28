@@ -192,7 +192,15 @@ impl BrokerHandler for DefaultBrokerHandler {
             "chat.conversation.core_info" => {
                 chat::core_info(session, home, data_root, profile_name, params).await?
             }
-            "chat.watch" => chat::watch(session, params).await?,
+            "chat.watch" => {
+                chat::watch_with_context(
+                    session,
+                    None,
+                    Some((home, data_root, profile_name)),
+                    params,
+                )
+                .await?
+            }
             "identity.resolve" => {
                 let douyin_id = params
                     .get("douyin_id")

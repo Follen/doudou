@@ -13,8 +13,8 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use doudou_cdp::{
-    AuthPolicy, ChromeSession, MultiTabFakeSession, PreserveUrl, SessionConfig, SessionMode,
-    TabDomain,
+    AuthPolicy, ChromeSession, DomainRecoveryOutcome, MultiTabFakeSession, PreserveUrl,
+    SessionConfig, SessionMode, TabDomain, is_cdp_unhealthy_error,
 };
 use doudou_core::{
     DoudouError, ProfilePaths, Result, absolutize_path, atomic_write_json, atomic_write_text,
@@ -372,6 +372,7 @@ struct BrokerState {
     last_completed_monotonic: Mutex<Instant>,
     last_completed_at: Mutex<String>,
     last_failed_takeover_at: Mutex<Option<Instant>>,
+    last_browser_recovery_at: Mutex<Option<Instant>>,
     write_results: Mutex<ResultCache>,
     read_results: Mutex<ResultCache>,
     stopped: std::sync::atomic::AtomicBool,
@@ -908,6 +909,49 @@ impl BrokerState {
             guard.ensure_headless_restored().await;
         }
 
+        // If a read command hit the outer broker timeout (cancelling its future before CDP's own
+        // timeout fired), probe the domain tab briefly so a genuinely hung renderer is evicted
+        // immediately instead of poisoning subsequent calls.
+        if outcome.is_err() && semantics == CommandSemantics::Read {
+            let needs_browser_reset = tokio::time::timeout(Duration::from_secs(5), async {
+                let mut guard = self.session_for_domain(domain).lock().await;
+                !guard.probe_domain_tab_responsive().await
+                    && matches!(
+                        guard.recover_unhealthy_domain().await,
+                        Ok(DomainRecoveryOutcome::BrowserUnresponsive)
+                    )
+            })
+            .await
+            .unwrap_or(false);
+            if needs_browser_reset {
+                let in_cooldown = !self.fake_browser
+                    && self
+                        .last_browser_recovery_at
+                        .lock()
+                        .expect("browser recovery cooldown mutex poisoned")
+                        .is_some_and(|ts| ts.elapsed() < Duration::from_secs(30));
+                if !in_cooldown {
+                    // Release our domain lock before acquiring ExclusiveAll to prevent self-deadlock.
+                    cmd_guard = None;
+                    if let Ok(_exclusive) = self
+                        .acquire_locks(
+                            CommandLockScope::ExclusiveAll,
+                            Instant::now() + Duration::from_secs(2),
+                        )
+                        .await
+                    {
+                        let mut chat_guard = self.chat_session.lock().await;
+                        let _ = chat_guard.reset_browser().await;
+                        *self
+                            .last_browser_recovery_at
+                            .lock()
+                            .expect("browser recovery cooldown mutex poisoned") =
+                            Some(Instant::now());
+                    }
+                }
+            }
+        }
+
         let response = match outcome {
             Ok(Ok(result)) => {
                 let resp = json!({
@@ -1078,6 +1122,79 @@ impl BrokerState {
         {
             Ok(val) => Ok(val),
             Err(err) => {
+                // Bounded self-healing for idempotent read commands when Chrome/CDP hangs or
+                // crashes (`CDP_COMMAND_TIMEOUT`, `CDP_DISCONNECTED`, `CDP_NAVIGATION_TIMEOUT`,
+                // or unresponsive-page `PROTOCOL_TRANSPORT_TIMEOUT`). Writes are NEVER replayed.
+                if semantics == CommandSemantics::Read && is_cdp_unhealthy_error(&err) {
+                    warn!(
+                        profile = %self.profile_name,
+                        domain = domain.as_str(),
+                        command = command,
+                        error_code = %err.code,
+                        "CDP/tab unresponsive during read command; attempting bounded self-healing"
+                    );
+                    if initial_scope == CommandLockScope::LockFree {
+                        let Ok(domain_lock) = self
+                            .acquire_locks(CommandLockScope::Domain(domain), lock_deadline)
+                            .await
+                        else {
+                            return Err(err);
+                        };
+                        *held_locks = Some(domain_lock);
+                    }
+                    let recovery = {
+                        let mut guard = self.session_for_domain(domain).lock().await;
+                        guard.recover_unhealthy_domain().await
+                    };
+                    let recovered = match recovery {
+                        Ok(DomainRecoveryOutcome::TabReset) => true,
+                        Ok(DomainRecoveryOutcome::BrowserUnresponsive) => {
+                            let in_cooldown = !self.fake_browser
+                                && self
+                                    .last_browser_recovery_at
+                                    .lock()
+                                    .expect("browser recovery cooldown mutex poisoned")
+                                    .is_some_and(|ts| ts.elapsed() < Duration::from_secs(30));
+                            if in_cooldown {
+                                false
+                            } else {
+                                *held_locks = None;
+                                if let Ok(exclusive) = self
+                                    .acquire_locks(CommandLockScope::ExclusiveAll, lock_deadline)
+                                    .await
+                                {
+                                    *held_locks = Some(exclusive);
+                                    let mut guard = self.chat_session.lock().await;
+                                    let _ = guard.reset_browser().await;
+                                    *self
+                                        .last_browser_recovery_at
+                                        .lock()
+                                        .expect("browser recovery cooldown mutex poisoned") =
+                                        Some(Instant::now());
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        }
+                        Err(_) => false,
+                    };
+                    if initial_scope == CommandLockScope::LockFree {
+                        *held_locks = None;
+                    } else if let Some(guards) = held_locks.as_mut() {
+                        guards.downgrade_to(initial_scope);
+                    }
+                    if recovered {
+                        let retry_held_creator = held_locks
+                            .as_ref()
+                            .is_some_and(HeldCommandLocks::holds_creator);
+                        return self
+                            .dispatch(command, params, data_root, domain, retry_held_creator)
+                            .await;
+                    }
+                    return Err(err);
+                }
+
                 if !self.auto_takeover_on_read
                     || semantics != CommandSemantics::Read
                     || !matches!(
@@ -1592,6 +1709,7 @@ impl BrokerServer {
             last_completed_monotonic: Mutex::new(Instant::now()),
             last_completed_at: Mutex::new(started_at),
             last_failed_takeover_at: Mutex::new(None),
+            last_browser_recovery_at: Mutex::new(None),
             write_results: Mutex::new(ResultCache::default()),
             read_results: Mutex::new(ResultCache::default()),
             stopped: std::sync::atomic::AtomicBool::new(false),

@@ -1142,6 +1142,10 @@ pub trait CdpPageOps: Send + Sync {
         false
     }
 
+    /// Mark this page target as closed/unresponsive so `ChromeSession::ensure_page` discards and
+    /// recreates the tab on the next operation.
+    fn mark_closed(&self) {}
+
     /// Close this page target cleanly.
     async fn close(&self) -> Result<()>;
 }
@@ -1352,6 +1356,18 @@ impl CdpConnection {
     /// Return whether the underlying WebSocket transport has closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Probe browser-level CDP responsiveness (`Browser.getVersion` with `session_id = None`).
+    ///
+    /// Returns `false` if the transport is closed or Chrome fails to answer within `timeout`.
+    pub async fn probe_responsive(&self, timeout: Duration) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        self.send_command_with_timeout("Browser.getVersion", json!({}), None, timeout)
+            .await
+            .is_ok()
     }
 
     /// Subscribe to the broadcast stream of CDP events.
@@ -2025,7 +2041,17 @@ impl CdpPage {
                             == Some(watched_target_id.as_str()));
                 let inspector_detached = event.method == "Inspector.detached"
                     && event.session_id.as_deref() == Some(watched_session_id.as_str());
-                if target_destroyed || target_detached || inspector_detached {
+                let inspector_crashed = event.method == "Inspector.targetCrashed"
+                    && event.session_id.as_deref() == Some(watched_session_id.as_str());
+                let target_crashed = event.method == "Target.targetCrashed"
+                    && event.params.get("targetId").and_then(Value::as_str)
+                        == Some(watched_target_id.as_str());
+                if target_destroyed
+                    || target_detached
+                    || inspector_detached
+                    || inspector_crashed
+                    || target_crashed
+                {
                     watched_closed.store(true, Ordering::SeqCst);
                     watched_buffer.wake_waiters();
                     break;
@@ -2114,21 +2140,99 @@ impl CdpPage {
 
     /// Send a raw CDP command scoped to this page's flattened `sessionId`.
     pub async fn send(&self, method: &str, params: Value) -> Result<Value> {
+        self.send_with_timeout(method, params, DEFAULT_COMMAND_TIMEOUT)
+            .await
+    }
+
+    /// Send a raw CDP command scoped to this page's flattened `sessionId` with an explicit timeout.
+    ///
+    /// Marks the page target closed on disconnect, closed-target errors, or command timeout so
+    /// hung renderer tabs never stay pinned indefinitely in `ChromeSession`.
+    pub async fn send_with_timeout(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value> {
         match self
             .conn
-            .send_command(method, params, Some(&self.session_id))
+            .send_command_with_timeout(method, params, Some(&self.session_id), timeout)
             .await
         {
             Ok(val) => Ok(val),
             Err(err) => {
                 if err.code == "CDP_DISCONNECTED"
+                    || err.code == "CDP_COMMAND_TIMEOUT"
                     || (err.code == "CDP_COMMAND_ERROR" && is_closed_target_cdp_error(&err.message))
                 {
                     self.target_closed.store(true, Ordering::SeqCst);
+                    self.capture_buffer.wake_waiters();
                 }
                 Err(err)
             }
         }
+    }
+
+    async fn eval_json_with_timeout(
+        &self,
+        expression: &str,
+        world: EvalWorld,
+        timeout: Duration,
+    ) -> Result<Value> {
+        let mut params = Map::new();
+        params.insert("expression".to_owned(), json!(expression));
+        params.insert("awaitPromise".to_owned(), json!(true));
+        params.insert("returnByValue".to_owned(), json!(true));
+
+        let result = match world {
+            EvalWorld::Main => {
+                self.send_with_timeout("Runtime.evaluate", Value::Object(params), timeout)
+                    .await?
+            }
+            EvalWorld::Isolated => {
+                let ctx = self.ensure_isolated_world().await?;
+                params.insert("contextId".to_owned(), json!(ctx));
+                match self
+                    .send_with_timeout("Runtime.evaluate", Value::Object(params.clone()), timeout)
+                    .await
+                {
+                    Ok(res) => res,
+                    Err(err) => {
+                        // Isolated world contexts reset across navigations; recreate once and retry.
+                        self.invalidate_isolated_world().await;
+                        if err.code == "CDP_COMMAND_ERROR" {
+                            let fresh_ctx = self.ensure_isolated_world().await?;
+                            params.insert("contextId".to_owned(), json!(fresh_ctx));
+                            self.send_with_timeout(
+                                "Runtime.evaluate",
+                                Value::Object(params),
+                                timeout,
+                            )
+                            .await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(exception) = result.get("exceptionDetails") {
+            let text = exception
+                .pointer("/exception/description")
+                .or_else(|| exception.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JavaScript evaluation threw an exception");
+            return Err(
+                DoudouError::new("CDP_EVAL_ERROR", format!("JavaScript error: {text}"))
+                    .with_details(exception.clone()),
+            );
+        }
+
+        Ok(result
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null))
     }
 
     async fn ensure_isolated_world(&self) -> Result<i64> {
@@ -2258,13 +2362,7 @@ impl CdpPageOps for CdpPage {
         self.invalidate_isolated_world().await;
 
         let nav = self
-            .conn
-            .send_command_with_timeout(
-                "Page.navigate",
-                json!({ "url": url }),
-                Some(&self.session_id),
-                timeout,
-            )
+            .send_with_timeout("Page.navigate", json!({ "url": url }), timeout)
             .await?;
         if let Some(error_text) = nav.get("errorText").and_then(Value::as_str)
             && !error_text.is_empty()
@@ -2347,7 +2445,11 @@ impl CdpPageOps for CdpPage {
 
     async fn current_url(&self) -> Result<String> {
         let val = self
-            .eval_json("window.location.href", EvalWorld::Isolated)
+            .eval_json_with_timeout(
+                "window.location.href",
+                EvalWorld::Isolated,
+                Duration::from_secs(10),
+            )
             .await?;
         val.as_str().map(str::to_owned).ok_or_else(|| {
             DoudouError::new("CDP_EVAL_ERROR", "window.location.href was not a string.")
@@ -2356,58 +2458,18 @@ impl CdpPageOps for CdpPage {
 
     async fn title(&self) -> Result<String> {
         let val = self
-            .eval_json("document.title", EvalWorld::Isolated)
+            .eval_json_with_timeout(
+                "document.title",
+                EvalWorld::Isolated,
+                Duration::from_secs(10),
+            )
             .await?;
         Ok(val.as_str().unwrap_or_default().to_owned())
     }
 
     async fn eval_json(&self, expression: &str, world: EvalWorld) -> Result<Value> {
-        let mut params = Map::new();
-        params.insert("expression".to_owned(), json!(expression));
-        params.insert("awaitPromise".to_owned(), json!(true));
-        params.insert("returnByValue".to_owned(), json!(true));
-
-        let result = match world {
-            EvalWorld::Main => self.send("Runtime.evaluate", Value::Object(params)).await?,
-            EvalWorld::Isolated => {
-                let ctx = self.ensure_isolated_world().await?;
-                params.insert("contextId".to_owned(), json!(ctx));
-                match self
-                    .send("Runtime.evaluate", Value::Object(params.clone()))
-                    .await
-                {
-                    Ok(res) => res,
-                    Err(err) => {
-                        // Isolated world contexts reset across navigations; recreate once and retry.
-                        self.invalidate_isolated_world().await;
-                        if err.code == "CDP_COMMAND_ERROR" {
-                            let fresh_ctx = self.ensure_isolated_world().await?;
-                            params.insert("contextId".to_owned(), json!(fresh_ctx));
-                            self.send("Runtime.evaluate", Value::Object(params)).await?
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-        };
-
-        if let Some(exception) = result.get("exceptionDetails") {
-            let text = exception
-                .pointer("/exception/description")
-                .or_else(|| exception.get("text"))
-                .and_then(Value::as_str)
-                .unwrap_or("JavaScript evaluation threw an exception");
-            return Err(
-                DoudouError::new("CDP_EVAL_ERROR", format!("JavaScript error: {text}"))
-                    .with_details(exception.clone()),
-            );
-        }
-
-        Ok(result
-            .pointer("/result/value")
-            .cloned()
-            .unwrap_or(Value::Null))
+        self.eval_json_with_timeout(expression, world, DEFAULT_COMMAND_TIMEOUT)
+            .await
     }
 
     async fn fetch_in_page(&self, request: &FetchRequest) -> Result<FetchResponse> {
@@ -2498,7 +2560,15 @@ impl CdpPageOps for CdpPage {
 }})()"
         );
 
-        let value = self.eval_json(&script, EvalWorld::Main).await?;
+        let cdp_timeout = Duration::from_millis(
+            request
+                .timeout_ms
+                .saturating_add(5_000)
+                .max(DEFAULT_COMMAND_TIMEOUT.as_millis() as u64),
+        );
+        let value = self
+            .eval_json_with_timeout(&script, EvalWorld::Main, cdp_timeout)
+            .await?;
         serde_json::from_value(value).map_err(|err| {
             DoudouError::new(
                 "CDP_EVAL_ERROR",
@@ -3218,6 +3288,11 @@ impl CdpPageOps for CdpPage {
 
     fn is_closed(&self) -> bool {
         self.target_closed.load(Ordering::SeqCst) || self.conn.is_closed()
+    }
+
+    fn mark_closed(&self) {
+        self.target_closed.store(true, Ordering::SeqCst);
+        self.capture_buffer.wake_waiters();
     }
 
     async fn close(&self) -> Result<()> {
@@ -4368,5 +4443,120 @@ mod tests {
         assert!(buf.active_ws_urls().len() <= MAX_ACTIVE_WS_URLS);
         buf.record_ws_closed(&format!("u-{}", MAX_ACTIVE_WS_URLS + 9));
         assert!(buf.active_ws_urls().len() < MAX_ACTIVE_WS_URLS);
+    }
+
+    #[tokio::test]
+    async fn page_marks_closed_on_command_timeout_and_target_crashed_and_probes_browser() {
+        let hang_version = Arc::new(AtomicBool::new(false));
+        let hang_version_srv = Arc::clone(&hang_version);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/hang-test");
+
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept");
+            let ws = tokio_tungstenite::accept_async(stream)
+                .await
+                .expect("handshake");
+            let (mut sink, mut reader) = ws.split();
+            let mut next_sid = 1u64;
+            while let Some(Ok(Message::Text(text))) = reader.next().await {
+                let req: Value = serde_json::from_str(&text).expect("json");
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                if method == "Runtime.evaluate"
+                    && req["params"]["expression"]
+                        .as_str()
+                        .is_some_and(|e| e.contains("__hang__"))
+                {
+                    // Intentionally never reply to trigger CDP_COMMAND_TIMEOUT.
+                    continue;
+                }
+                if method == "Browser.getVersion" && hang_version_srv.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if method == "Page.triggerCrashEvent" {
+                    let sid = req["sessionId"].as_str().unwrap().to_owned();
+                    let ev = json!({
+                        "method": "Inspector.targetCrashed",
+                        "params": {},
+                        "sessionId": sid,
+                    });
+                    let _ = sink.send(Message::text(ev.to_string())).await;
+                    let reply = json!({ "id": id, "result": {} });
+                    let _ = sink.send(Message::text(reply.to_string())).await;
+                    continue;
+                }
+                let result = match method.as_str() {
+                    "Target.attachToTarget" => {
+                        let sid = format!("sid-{next_sid}");
+                        next_sid += 1;
+                        json!({ "sessionId": sid })
+                    }
+                    "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "f1" } } }),
+                    "Browser.getVersion" => json!({
+                        "product": "Chrome/135.0.0.0",
+                        "userAgent": "Mozilla/5.0 Chrome/135.0.0.0 Safari/537.36"
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "id": id, "result": result });
+                let _ = sink.send(Message::text(reply.to_string())).await;
+            }
+        });
+
+        let conn = Arc::new(CdpConnection::connect(&ws_url).await.expect("connect"));
+        assert!(conn.probe_responsive(Duration::from_millis(500)).await);
+
+        // 1. Page command timeout immediately marks that page closed while conn stays healthy.
+        let page1 = CdpPage::attach(Arc::clone(&conn), "t1".into())
+            .await
+            .expect("attach t1");
+        assert!(!page1.is_closed());
+        let err = page1
+            .send_with_timeout(
+                "Runtime.evaluate",
+                json!({ "expression": "__hang__" }),
+                Duration::from_millis(80),
+            )
+            .await
+            .expect_err("hung eval must time out");
+        assert_eq!(err.code, "CDP_COMMAND_TIMEOUT");
+        assert!(
+            page1.is_closed(),
+            "CDP_COMMAND_TIMEOUT must mark hung page closed immediately"
+        );
+        assert!(
+            conn.probe_responsive(Duration::from_millis(500)).await,
+            "browser-level CDP stays responsive when only one tab hung"
+        );
+
+        // 2. Inspector.targetCrashed marks page closed immediately.
+        let page2 = CdpPage::attach(Arc::clone(&conn), "t2".into())
+            .await
+            .expect("attach t2");
+        assert!(!page2.is_closed());
+        page2
+            .send("Page.triggerCrashEvent", json!({}))
+            .await
+            .expect("trigger crash");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !page2.is_closed() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            page2.is_closed(),
+            "Inspector.targetCrashed must mark page closed"
+        );
+
+        // 3. Browser-level hang is detected by probe_responsive().
+        hang_version.store(true, Ordering::SeqCst);
+        assert!(
+            !conn.probe_responsive(Duration::from_millis(80)).await,
+            "probe_responsive must return false when Browser.getVersion hangs"
+        );
+        conn.close();
     }
 }

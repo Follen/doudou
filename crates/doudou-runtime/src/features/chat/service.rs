@@ -577,6 +577,22 @@ pub(super) fn check_write_response(
     Ok(())
 }
 
+fn parse_check_message_meta(check_message: Option<&str>) -> (Option<i64>, Option<i64>) {
+    let Some(raw) = check_message.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None);
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
+        return (None, None);
+    };
+    let status_code = parsed
+        .get("status_code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+    let raw_check_code = parsed
+        .get("raw_check_code")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()));
+    (status_code, raw_check_code)
+}
+
 fn send_receipt(
     plan_id: &str,
     client_id: &str,
@@ -599,13 +615,40 @@ fn send_receipt(
             "The send acknowledgement did not identify the confirmed message.",
         ));
     }
-    Ok(json!({
-        "status": "sent", "plan_id": plan_id, "dom_operations": dom_operations, "protocol_direct": dom_operations == 0,
-        "verification": {
-            "passed": true, "server_message_id": parsed["server_message_id"], "client_message_id": client_id,
-            "protobuf_status": parsed["protobuf_status"], "business_status": parsed["business_status"],
-            "request_sha256": sha256_bytes(req), "response_sha256": sha256_bytes(resp)
+    let check_message = parsed
+        .get("check_message")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let (check_msg_status, check_msg_raw_code) = parse_check_message_meta(check_message);
+    let mut verification = json!({
+        "passed": true,
+        "server_message_id": parsed["server_message_id"],
+        "client_message_id": client_id,
+        "protobuf_status": parsed["protobuf_status"],
+        "business_status": parsed["business_status"],
+        "request_sha256": sha256_bytes(req),
+        "response_sha256": sha256_bytes(resp),
+    });
+    if let Some(obj) = verification.as_object_mut() {
+        if let Some(cc) = parsed.get("check_code").filter(|v| !v.is_null()) {
+            obj.insert("check_code".to_owned(), cc.clone());
         }
+        if let Some(cm) = check_message {
+            obj.insert("check_message".to_owned(), json!(cm));
+        }
+        if let Some(sc) = check_msg_status.filter(|&v| v != 0) {
+            obj.insert("check_message_status_code".to_owned(), json!(sc));
+        }
+        if let Some(rc) = check_msg_raw_code.filter(|&v| v != 0) {
+            obj.insert("check_message_raw_check_code".to_owned(), json!(rc));
+        }
+    }
+    Ok(json!({
+        "status": "sent",
+        "plan_id": plan_id,
+        "dom_operations": dom_operations,
+        "protocol_direct": dom_operations == 0,
+        "verification": verification,
     }))
 }
 
@@ -1285,7 +1328,7 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         value_as_string(msg.get("conversation_id"))
             == value_as_string(payload.pointer("/conversation/conversation_id"))
     });
-    let passed = !server_id.is_empty()
+    let delivery_matched = !server_id.is_empty()
         && matches.len() == 1
         && conv_match
         && msg_type_match
@@ -1294,8 +1337,51 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         && image_oid_match
         && video_tkey_match;
 
+    let im_callback_status_code = message
+        .and_then(|msg| msg.pointer("/ext/im_callback_status_code"))
+        .and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str()?.trim().parse::<i64>().ok())
+        })
+        .or_else(|| {
+            result
+                .pointer("/verification/check_message_status_code")
+                .and_then(Value::as_i64)
+        });
+    let s_visible = message
+        .and_then(|msg| msg.pointer("/ext/s:visible"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let visible_code = message
+        .and_then(|msg| msg.pointer("/ext/visible_code"))
+        .map(|v| value_as_string(Some(v)))
+        .filter(|s| !s.trim().is_empty());
+    let sender_uid = message
+        .map(|msg| value_as_string(msg.pointer("/sender/uid")))
+        .unwrap_or_default();
+    let visible_uids: Vec<&str> = s_visible
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let s_visible_self_only = !visible_uids.is_empty()
+        && visible_uids.len() == 1
+        && (sender_uid.is_empty() || visible_uids[0] == sender_uid);
+    let visible_code_self_only = visible_code.as_deref() == Some("1");
+    let callback_shadow_muted = im_callback_status_code == Some(7523);
+    let self_only = s_visible_self_only || visible_code_self_only || callback_shadow_muted;
+    let callback_status_ok = im_callback_status_code.is_none_or(|code| code == 0);
+    let passed = delivery_matched && !self_only && callback_status_ok;
+
     json!({
         "passed": passed,
+        "delivery_matched": delivery_matched,
         "server_message_id": server_id,
         "matches": matches.len(),
         "message_type_match": msg_type_match,
@@ -1303,6 +1389,12 @@ pub fn verify_send_readback(payload: &Value, result: &Value, messages: &[Value])
         "reference_match": reference_match,
         "image_oid_match": image_oid_match,
         "video_tkey_match": video_tkey_match,
+        "self_only": self_only,
+        "visibility_ok": !self_only,
+        "callback_status_ok": callback_status_ok,
+        "im_callback_status_code": im_callback_status_code,
+        "visible_code": visible_code,
+        "s_visible": s_visible,
     })
 }
 
@@ -2378,14 +2470,73 @@ where
         .get("passed")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let delivery_matched = readback
+        .get("delivery_matched")
+        .and_then(Value::as_bool)
+        .unwrap_or(passed);
+    let self_only = readback
+        .get("self_only")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let callback_status_ok = readback
+        .get("callback_status_ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let im_callback_status_code = readback
+        .get("im_callback_status_code")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let visible_code = readback.get("visible_code").cloned().unwrap_or(Value::Null);
+    let s_visible = readback.get("s_visible").cloned().unwrap_or(Value::Null);
+
     if let Some(obj) = result.as_object_mut() {
         let ver = obj
             .entry("verification".to_owned())
             .or_insert_with(|| json!({}));
         if let Some(ver_obj) = ver.as_object_mut() {
             ver_obj.insert("protocol_recheck".to_owned(), readback.clone());
+            ver_obj.insert("self_only".to_owned(), json!(self_only));
+            if !im_callback_status_code.is_null() {
+                ver_obj.insert(
+                    "im_callback_status_code".to_owned(),
+                    im_callback_status_code.clone(),
+                );
+            }
+            if !visible_code.is_null() {
+                ver_obj.insert("visible_code".to_owned(), visible_code.clone());
+            }
+            if !s_visible.is_null() {
+                ver_obj.insert("s_visible".to_owned(), s_visible.clone());
+            }
         }
     }
+
+    if delivery_matched && (!passed || self_only || !callback_status_ok) {
+        let (status_label, warning_code, warning_message) = if self_only {
+            (
+                "sent_self_only",
+                "MESSAGE_VISIBLE_TO_SELF_ONLY",
+                "Douyin persisted the message but restricted visibility to the sender only (shadow-muted via im_callback_status_code=7523 / s:visible / visible_code=1); other participants cannot see it.",
+            )
+        } else {
+            (
+                "sent_restricted",
+                "MESSAGE_CALLBACK_RESTRICTED",
+                "Douyin persisted the message with a non-zero im_callback_status_code; delivery or visibility may be restricted.",
+            )
+        };
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("status".to_owned(), json!(status_label));
+            obj.insert("warning_code".to_owned(), json!(warning_code));
+            obj.insert("warning_message".to_owned(), json!(warning_message));
+            if let Some(ver_obj) = obj.get_mut("verification").and_then(Value::as_object_mut) {
+                ver_obj.insert("passed".to_owned(), json!(false));
+                ver_obj.insert("warning_code".to_owned(), json!(warning_code));
+            }
+        }
+        return Ok(result);
+    }
+
     if !passed {
         let mut details = serde_json::Map::new();
         if let Some(pid) = plan_id {

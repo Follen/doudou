@@ -1616,3 +1616,145 @@ async fn watch_with_context_enriches_private_and_stranger_push_senders_from_iden
     assert_eq!(ev["sender"]["display_name"], "晚安橙");
     assert_eq!(ev["message"]["sender"]["nickname"], "晚安橙");
 }
+
+#[tokio::test]
+async fn shadow_muted_group_send_surfaces_sent_self_only_and_never_reports_passed_true() {
+    use doudou_protocol::map_entry_field;
+
+    let h = Harness::new();
+    let group = Harness::group_conv();
+    let planned = plan_send_for_conversation(
+        &h.home,
+        &h.root,
+        "work",
+        &group,
+        &json!({ "text": "高级兑换码测试" }),
+    )
+    .unwrap();
+    let plan_id = planned["plan"]["plan_id"].as_str().unwrap();
+
+    // Douyin returns business_status=0, check_code=0, with status_code=7523 inside check_message JSON
+    let check_msg = json!({
+        "status_code": 7523,
+        "raw_check_code": 1,
+        "tips": "",
+    })
+    .to_string();
+    h.respond_proto(
+        SEND_MESSAGE_CMD,
+        &wire_response(
+            SEND_MESSAGE_CMD,
+            &[
+                varint_field(1, 99101),
+                varint_field(3, 0),
+                varint_field(5, 0),
+                string_field(6, &check_msg),
+            ],
+        ),
+    );
+    // Persisted server MessageBody carries im_callback_status_code=7523, s:visible=99, visible_code=1
+    let shadow_msg = encode_fields(&[
+        string_field(1, "group-1"),
+        varint_field(2, 2),
+        varint_field(3, 99101),
+        varint_field(6, 7),
+        varint_field(7, 99),
+        string_field(8, r#"{"text":"高级兑换码测试"}"#),
+        map_entry_field(9, "im_callback_status_code", "7523"),
+        map_entry_field(9, "s:visible", "99"),
+        map_entry_field(9, "visible_code", "1"),
+        varint_field(10, 1_700_002_000_000),
+    ]);
+    h.page.push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(STANDARD.encode(wire_response(301, &[bytes_field(1, shadow_msg)]))),
+        }),
+    );
+
+    let res = execute_send(
+        &h.session,
+        &h.home,
+        &h.root,
+        "work",
+        &json!({ "plan_id": plan_id }),
+    )
+    .await
+    .expect("shadow-muted send returns explicit warning receipt");
+
+    assert_eq!(res["status"], "sent_self_only");
+    assert_eq!(res["warning_code"], "MESSAGE_VISIBLE_TO_SELF_ONLY");
+    assert_eq!(res["verification"]["passed"], false);
+    assert_eq!(res["verification"]["self_only"], true);
+    assert_eq!(res["verification"]["im_callback_status_code"], 7523);
+    assert_eq!(res["verification"]["visible_code"], "1");
+    assert_eq!(res["verification"]["s_visible"], "99");
+    assert_eq!(res["verification"]["protocol_recheck"]["passed"], false);
+    assert_eq!(res["verification"]["protocol_recheck"]["self_only"], true);
+    assert_eq!(
+        res["verification"]["protocol_recheck"]["delivery_matched"],
+        true
+    );
+    // Plan must still finalize as Sent (single-use, never replayable).
+    let stored = load_plan(&h.home, &h.root, "work", plan_id, Some("chat.send")).unwrap();
+    assert_eq!(stored.status, PlanStatus::Sent);
+
+    // Non-7523 non-zero callback status without s:visible reports sent_restricted + passed=false
+    let h2 = Harness::new();
+    let planned2 = plan_send_for_conversation(
+        &h2.home,
+        &h2.root,
+        "work",
+        &group,
+        &json!({ "text": "受限消息测试" }),
+    )
+    .unwrap();
+    let plan_id2 = planned2["plan"]["plan_id"].as_str().unwrap();
+    h2.respond_proto(
+        SEND_MESSAGE_CMD,
+        &wire_response(
+            SEND_MESSAGE_CMD,
+            &[varint_field(1, 99102), varint_field(3, 0)],
+        ),
+    );
+    let restricted_msg = encode_fields(&[
+        string_field(1, "group-1"),
+        varint_field(2, 2),
+        varint_field(3, 99102),
+        varint_field(6, 7),
+        varint_field(7, 99),
+        string_field(8, r#"{"text":"受限消息测试"}"#),
+        map_entry_field(9, "im_callback_status_code", "31005"),
+        varint_field(10, 1_700_002_001_000),
+    ]);
+    h2.page.push_fetch_result(
+        doudou_runtime::reads::chat::GET_MESSAGES_ENDPOINT,
+        Ok(FetchResponse {
+            status: 200,
+            ok: true,
+            headers: BTreeMap::new(),
+            body_text: None,
+            body_base64: Some(
+                STANDARD.encode(wire_response(301, &[bytes_field(1, restricted_msg)])),
+            ),
+        }),
+    );
+    let res2 = execute_send(
+        &h2.session,
+        &h2.home,
+        &h2.root,
+        "work",
+        &json!({ "plan_id": plan_id2 }),
+    )
+    .await
+    .expect("restricted send returns explicit warning receipt");
+    assert_eq!(res2["status"], "sent_restricted");
+    assert_eq!(res2["warning_code"], "MESSAGE_CALLBACK_RESTRICTED");
+    assert_eq!(res2["verification"]["passed"], false);
+    assert_eq!(res2["verification"]["self_only"], false);
+    assert_eq!(res2["verification"]["im_callback_status_code"], 31005);
+}

@@ -21,6 +21,8 @@ use doudou_storage::list_profiles;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
+use crate::broker::client::BrokerClient;
+use crate::broker::protocol::CommandSemantics;
 use crate::broker::registry::list_brokers;
 use crate::lock::lock_is_live;
 
@@ -207,7 +209,7 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
                 })),
             ),
         };
-    let (brokers_ok, brokers, brokers_error) = match list_brokers(&home) {
+    let (mut brokers_ok, mut brokers, brokers_error) = match list_brokers(&home) {
         Ok(items) => (true, items, None),
         Err(err) => (
             false,
@@ -218,6 +220,64 @@ pub async fn doctor(home: &Path, data_root: &Path, options: &DoctorOptions) -> R
             })),
         ),
     };
+
+    // Probe each live broker's TCP status & CDP tab health (bounded, never auto-starts).
+    for item in &mut brokers {
+        let Some(profile_id) = item.get("profile_id").and_then(Value::as_str) else {
+            continue;
+        };
+        let broker_root = item
+            .get("data_root")
+            .and_then(Value::as_str)
+            .map_or_else(|| data_root.clone(), PathBuf::from);
+        let probe = match BrokerClient::from_stored_profile_id(&home, &broker_root, profile_id) {
+            Ok(client) => tokio::time::timeout(
+                Duration::from_secs(4),
+                client.request_async("status", json!({}), CommandSemantics::Read, None, false),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok),
+            Err(_) => None,
+        };
+        let (responsive, browser_healthy, unresponsive_tabs) = match probe {
+            Some(resp) => {
+                let browser = resp.pointer("/result/browser");
+                let b_healthy = browser
+                    .and_then(|b| b.get("healthy"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let bad_tabs: Vec<String> = browser
+                    .and_then(|b| b.get("tabs"))
+                    .and_then(Value::as_object)
+                    .map(|tabs| {
+                        tabs.iter()
+                            .filter(|(_, tab)| {
+                                tab.get("open").and_then(Value::as_bool).unwrap_or(false)
+                                    && !tab
+                                        .get("responsive")
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(true)
+                            })
+                            .map(|(name, _)| name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (true, Some(b_healthy && bad_tabs.is_empty()), bad_tabs)
+            }
+            None => (false, None, Vec::new()),
+        };
+        let healthy = responsive && browser_healthy.unwrap_or(false);
+        if !healthy {
+            brokers_ok = false;
+        }
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("responsive".to_owned(), json!(responsive));
+            obj.insert("browser_healthy".to_owned(), json!(browser_healthy));
+            obj.insert("unresponsive_tabs".to_owned(), json!(unresponsive_tabs));
+            obj.insert("healthy".to_owned(), json!(healthy));
+        }
+    }
 
     let probe_ok = launch_probe
         .as_ref()

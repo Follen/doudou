@@ -94,6 +94,7 @@ struct FakePageState {
     node_file_uploads: Vec<RecordedNodeFileUpload>,
     media_abort_modes: Vec<MediaBlockMode>,
     network_capture_patterns: Vec<Vec<String>>,
+    current_url_error: Option<DoudouError>,
     closed: bool,
 }
 
@@ -122,6 +123,7 @@ impl Default for FakePageState {
             node_file_uploads: Vec::new(),
             media_abort_modes: Vec::new(),
             network_capture_patterns: Vec::new(),
+            current_url_error: None,
             closed: false,
         }
     }
@@ -152,6 +154,14 @@ impl FakeCdpPage {
     /// Set the current URL directly.
     pub fn set_url(&self, url: impl Into<String>) {
         self.state.lock().expect("fake page lock poisoned").url = url.into();
+    }
+
+    /// Force `current_url()` to return an error (e.g. `CDP_COMMAND_TIMEOUT`) to simulate a hung tab.
+    pub fn set_current_url_error(&self, err: Option<DoudouError>) {
+        self.state
+            .lock()
+            .expect("fake page lock poisoned")
+            .current_url_error = err;
     }
 
     /// Set the current document title.
@@ -403,12 +413,11 @@ impl CdpPageOps for FakeCdpPage {
     }
 
     async fn current_url(&self) -> Result<String> {
-        Ok(self
-            .state
-            .lock()
-            .expect("fake page lock poisoned")
-            .url
-            .clone())
+        let guard = self.state.lock().expect("fake page lock poisoned");
+        if let Some(ref err) = guard.current_url_error {
+            return Err(err.clone());
+        }
+        Ok(guard.url.clone())
     }
 
     async fn title(&self) -> Result<String> {
@@ -610,6 +619,11 @@ impl CdpPageOps for FakeCdpPage {
 
     fn is_closed(&self) -> bool {
         self.state.lock().expect("fake page lock poisoned").closed
+    }
+
+    fn mark_closed(&self) {
+        self.state.lock().expect("fake page lock poisoned").closed = true;
+        self.capture_buffer.wake_waiters();
     }
 
     async fn close(&self) -> Result<()> {

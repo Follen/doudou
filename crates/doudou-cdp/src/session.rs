@@ -219,6 +219,35 @@ impl TabDomain {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Outcome of probing and recovering an unresponsive domain tab in [`ChromeSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomainRecoveryOutcome {
+    /// Only the unhealthy domain tab was closed/evicted; browser-level CDP is responsive.
+    TabReset,
+    /// Browser-level CDP itself is unresponsive or Chrome exited; caller should acquire
+    /// `ExclusiveAll` and call [`ChromeSession::reset_browser`].
+    BrowserUnresponsive,
+}
+
+/// Return `true` when `err` represents an unresponsive/disconnected CDP tab or browser transport
+/// eligible for bounded read-only self-healing.
+pub fn is_cdp_unhealthy_error(err: &DoudouError) -> bool {
+    matches!(
+        err.code.as_str(),
+        "CDP_COMMAND_TIMEOUT" | "CDP_DISCONNECTED" | "CDP_NAVIGATION_TIMEOUT"
+    ) || (err.code == "PROTOCOL_TRANSPORT_TIMEOUT"
+        && err
+            .details
+            .as_ref()
+            .and_then(|d| d.get("page_unresponsive"))
+            .and_then(Value::as_bool)
+            == Some(true))
+}
+
 /// Snapshot of one domain tab's runtime telemetry inside [`SessionStatus`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TabStatus {
@@ -226,6 +255,9 @@ pub struct TabStatus {
     pub domain: TabDomain,
     /// Whether this domain tab is currently attached and alive.
     pub open: bool,
+    /// Whether this open tab answered its bounded CDP liveness probe.
+    #[serde(default = "default_true")]
+    pub responsive: bool,
     /// Current URL of this tab, if responsive within the status probe timeout.
     pub page_url: Option<String>,
     /// CDP target identifier when backed by live Chrome.
@@ -244,6 +276,9 @@ pub struct TabStatus {
 pub struct SessionStatus {
     /// Whether at least one browser/page tab handle is currently active.
     pub running: bool,
+    /// Whether all open tabs responded to bounded CDP liveness probes (`true` when idle/no open tabs).
+    #[serde(default = "default_true")]
+    pub healthy: bool,
     /// Active session mode.
     pub mode: SessionMode,
     /// Timestamp when the session started.
@@ -896,7 +931,11 @@ impl ChromeSession {
     /// Returns `Ok(true)` when a navigation occurred and `Ok(false)` when the current origin was reused.
     pub async fn ensure_origin(&mut self, origin_prefix: &str, fallback_url: &str) -> Result<bool> {
         let page = self.ensure_page().await?;
-        let current = page.current_url().await.unwrap_or_default();
+        let current = match page.current_url().await {
+            Ok(url) => url,
+            Err(err) if is_cdp_unhealthy_error(&err) => return Err(err),
+            Err(_) => String::new(),
+        };
         if current.starts_with(origin_prefix) {
             return Ok(false);
         }
@@ -1001,7 +1040,11 @@ impl ChromeSession {
     /// Classify the current page's login state using cookies, IM capture, chat DOM, and modal checks.
     pub async fn classify_login(&mut self) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
-        let current_url = page.current_url().await.unwrap_or_default();
+        let current_url = match page.current_url().await {
+            Ok(url) => url,
+            Err(err) if is_cdp_unhealthy_error(&err) => return Err(err),
+            Err(_) => String::new(),
+        };
         let cookies = page
             .cookies(&["https://www.douyin.com/", "https://imapi.douyin.com/"])
             .await
@@ -1103,7 +1146,11 @@ impl ChromeSession {
         policy: AuthPolicy,
     ) -> Result<LoginClassification> {
         let page = self.ensure_page().await?;
-        let mut current = page.current_url().await.unwrap_or_default();
+        let mut current = match page.current_url().await {
+            Ok(url) => url,
+            Err(err) if is_cdp_unhealthy_error(&err) => return Err(err),
+            Err(_) => String::new(),
+        };
         match self.domain {
             TabDomain::Chat => {
                 if !current.starts_with(DOUYIN_WEB_ORIGIN) {
@@ -1277,14 +1324,26 @@ impl ChromeSession {
         match tokio::time::timeout(outer_timeout, page.fetch_in_page(request)).await {
             Ok(Ok(response)) => Ok(response),
             Ok(Err(err)) => Err(err),
-            Err(_) => Err(DoudouError::new(
-                "PROTOCOL_TRANSPORT_TIMEOUT",
-                "The page-context protocol request exceeded its bounded timeout.",
-            )
-            .with_details(json!({
-                "url": request.url,
-                "timeout_ms": request.timeout_ms,
-            }))),
+            Err(_) => {
+                let responsive = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    page.eval_json("1", EvalWorld::Isolated),
+                )
+                .await
+                .is_ok_and(|res| res.is_ok());
+                if !responsive {
+                    page.mark_closed();
+                }
+                Err(DoudouError::new(
+                    "PROTOCOL_TRANSPORT_TIMEOUT",
+                    "The page-context protocol request exceeded its bounded timeout.",
+                )
+                .with_details(json!({
+                    "url": request.url,
+                    "timeout_ms": request.timeout_ms,
+                    "page_unresponsive": !responsive,
+                })))
+            }
         }
     }
 
@@ -1725,10 +1784,12 @@ impl ChromeSession {
                 } else {
                     None
                 };
+                let responsive = open && url.is_some();
                 let page_ptr = Arc::as_ptr(&entry.page).cast::<()>() as usize;
                 let status = TabStatus {
                     domain,
                     open,
+                    responsive,
                     page_url: url,
                     target_id: entry.target_id.clone(),
                     blocked_media_requests: entry.page.blocked_media_requests(),
@@ -1753,6 +1814,7 @@ impl ChromeSession {
         }
 
         let running = tabs.values().any(|t| t.open);
+        let healthy = tabs.values().filter(|t| t.open).all(|t| t.responsive);
         let page_url = tabs
             .get(&self.domain)
             .and_then(|t| t.page_url.clone())
@@ -1764,6 +1826,7 @@ impl ChromeSession {
 
         SessionStatus {
             running,
+            healthy,
             mode,
             started_at,
             page_url,
@@ -1800,6 +1863,78 @@ impl ChromeSession {
             .expect("session meta lock poisoned")
             .takeover = TakeoverState::default();
         Ok(())
+    }
+
+    /// Tear down the current browser instance and clear all tab handles so the next operation
+    /// relaunches a fresh headless Chrome reusing the persisted profile directory.
+    pub async fn reset_browser(&mut self) -> Result<()> {
+        self.close().await
+    }
+
+    /// Probe whether this domain's tab can be recovered locally (keeping sibling tabs alive)
+    /// or whether the entire browser-level CDP transport has stalled.
+    pub async fn recover_unhealthy_domain(&mut self) -> Result<DomainRecoveryOutcome> {
+        if self.core.fake_backend {
+            let stale = {
+                let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+                if self.core.single_fake_page {
+                    None
+                } else {
+                    meta.tabs.remove(&self.domain)
+                }
+            };
+            if let Some(entry) = stale {
+                entry.page.mark_closed();
+                let _ = entry.page.close().await;
+                self.pointer_primed_generation = None;
+                self.web_write_ready_generation = None;
+                return Ok(DomainRecoveryOutcome::TabReset);
+            }
+            return Ok(DomainRecoveryOutcome::BrowserUnresponsive);
+        }
+
+        let core = Arc::clone(&self.core);
+        let mut browser_guard = core.browser.lock().await;
+        let Some(browser) = browser_guard.as_mut() else {
+            return Ok(DomainRecoveryOutcome::TabReset);
+        };
+        let browser_responsive = browser.process_mut().is_running()
+            && browser
+                .connection()
+                .probe_responsive(Duration::from_secs(3))
+                .await;
+        if !browser_responsive {
+            return Ok(DomainRecoveryOutcome::BrowserUnresponsive);
+        }
+
+        let stale = {
+            let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
+            meta.tabs.remove(&self.domain)
+        };
+        if let Some(entry) = stale {
+            if let Some(tid) = entry.target_id.as_deref() {
+                browser.release_target(tid);
+            }
+            entry.page.mark_closed();
+            let _ = tokio::time::timeout(Duration::from_secs(3), entry.page.close()).await;
+        }
+        self.pointer_primed_generation = None;
+        self.web_write_ready_generation = None;
+        Ok(DomainRecoveryOutcome::TabReset)
+    }
+
+    /// Run a bounded 2-second CDP liveness probe on this domain's currently attached tab.
+    /// Returns `true` if no tab is open yet or the open tab answers within 2 seconds.
+    pub async fn probe_domain_tab_responsive(&self) -> bool {
+        let Some(page) = self.current_domain_page() else {
+            return true;
+        };
+        if page.is_closed() {
+            return false;
+        }
+        tokio::time::timeout(Duration::from_secs(2), page.current_url())
+            .await
+            .is_ok_and(|res| res.is_ok())
     }
 
     async fn teardown_locked_browser(

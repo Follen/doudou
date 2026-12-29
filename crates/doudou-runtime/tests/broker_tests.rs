@@ -1963,3 +1963,221 @@ async fn video_interaction_never_bypasses_creator_lock_when_creator_tab_opens_co
         "creator_page must receive zero fetches when creator_lock was not acquired"
     );
 }
+
+#[tokio::test]
+async fn hung_chat_tab_cdp_timeout_self_heals_read_watch_without_disturbing_web_tab() {
+    use doudou_cdp::{
+        CdpPageOps as _, ChromeSession, Cookie, DomainPageFactory, SessionMode, TabDomain,
+    };
+    use doudou_core::DoudouError;
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let make_auth_page = |url: &str| {
+        let p = Arc::new(FakeCdpPage::new());
+        p.set_url(url);
+        p.set_cookies(vec![Cookie {
+            name: "sessionid".into(),
+            value: "valid".into(),
+            domain: ".douyin.com".into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: true,
+            secure: true,
+            same_site: None,
+        }]);
+        p.push_eval_result("chat", json!(true));
+        p.push_eval_result("verify", json!(false));
+        p
+    };
+
+    let hung_chat = make_auth_page("https://www.douyin.com/chat");
+    hung_chat.set_current_url_error(Some(DoudouError::new(
+        "CDP_COMMAND_TIMEOUT",
+        "Timed out waiting for CDP command Runtime.evaluate.",
+    )));
+    let fresh_chat = make_auth_page("https://www.douyin.com/chat");
+    fresh_chat
+        .capture_buffer()
+        .record_ws_created("ws-fresh", "wss://frontier-im.douyin.com/ws/v2");
+    let healthy_web = make_auth_page("https://www.douyin.com/");
+
+    let chat_created = Arc::new(AtomicUsize::new(0));
+    let chat_created_f = Arc::clone(&chat_created);
+    let hung_chat_f = Arc::clone(&hung_chat);
+    let fresh_chat_f = Arc::clone(&fresh_chat);
+    let healthy_web_f = Arc::clone(&healthy_web);
+
+    let factory: DomainPageFactory = Arc::new(move |domain| match domain {
+        TabDomain::Chat => {
+            let n = chat_created_f.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                Arc::clone(&hung_chat_f) as Arc<dyn doudou_cdp::CdpPageOps>
+            } else {
+                Arc::clone(&fresh_chat_f) as Arc<dyn doudou_cdp::CdpPageOps>
+            }
+        }
+        TabDomain::Web | TabDomain::Creator => {
+            Arc::clone(&healthy_web_f) as Arc<dyn doudou_cdp::CdpPageOps>
+        }
+    });
+
+    let mut session = ChromeSession::with_domain_page_factory(paths, factory, SessionMode::Fake);
+    // Open sibling Web tab beforehand to prove Chat tab reset leaves Web untouched.
+    let mut web_handle = session.for_domain(TabDomain::Web);
+    let _ = web_handle.ensure_page().await.expect("open web tab");
+    let _ = session.ensure_page().await.expect("open hung chat tab");
+
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server =
+        BrokerServer::start_with_session(config, session, Some(Arc::new(DefaultBrokerHandler)))
+            .await
+            .expect("start broker");
+
+    let watch_resp = server
+        .execute(&json!({
+            "request_id": "watch-heal-1",
+            "command": "chat.watch",
+            "semantics": "read",
+            "params": { "timeout_seconds": 0.15, "limit": 5 },
+        }))
+        .await;
+    assert_eq!(
+        watch_resp["ok"], true,
+        "chat.watch must self-heal hung Chat tab on first call: {watch_resp}"
+    );
+    assert_eq!(watch_resp["result"]["frontier_connected"], true);
+    assert_eq!(
+        chat_created.load(Ordering::SeqCst),
+        2,
+        "broker must recreate hung Chat tab once"
+    );
+    assert!(
+        hung_chat.navigations().is_empty(),
+        "ensure_origin must NOT swallow CDP_COMMAND_TIMEOUT and call goto() on the hung page"
+    );
+    assert!(
+        hung_chat.is_closed(),
+        "evicted hung Chat tab must be closed"
+    );
+    assert!(
+        !healthy_web.is_closed(),
+        "healthy sibling Web tab must remain untouched during Chat tab recovery"
+    );
+
+    server.close().await;
+}
+
+#[tokio::test]
+async fn write_command_never_replays_on_cdp_timeout_and_doctor_flags_unresponsive_tab() {
+    use std::path::Path;
+
+    use async_trait::async_trait;
+    use doudou_core::{DoudouError, Result};
+    use doudou_runtime::{BrokerHandler, DoctorOptions, doctor};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    struct WriteTimeoutHandler {
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl BrokerHandler for WriteTimeoutHandler {
+        async fn handle(
+            &self,
+            command: &str,
+            _params: &Value,
+            _session: &Arc<AsyncMutex<doudou_cdp::ChromeSession>>,
+            _home: &Path,
+            _data_root: &Path,
+            _profile_name: &str,
+        ) -> Result<Option<Value>> {
+            if command == "chat.send.execute" {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                return Err(DoudouError::new(
+                    "CDP_COMMAND_TIMEOUT",
+                    "Timed out waiting for CDP command Runtime.evaluate.",
+                )
+                .mark_write_started());
+            }
+            Ok(None)
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let fake = FakeBrowserSession::authenticated(paths);
+    let page = Arc::clone(fake.fake_page());
+    page.set_url("https://www.douyin.com/chat");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = BrokerServer::start_with_session(
+        config,
+        fake.into_chrome_session(),
+        Some(Arc::new(WriteTimeoutHandler {
+            calls: Arc::clone(&calls),
+        })),
+    )
+    .await
+    .expect("start broker");
+
+    // 1. Write command failing with CDP_COMMAND_TIMEOUT must NEVER replay and must return WRITE_RESULT_UNKNOWN.
+    let resp = server
+        .execute(&json!({
+            "request_id": "write-no-replay-1",
+            "command": "chat.send.execute",
+            "semantics": "write",
+            "params": { "plan_id": "p1" },
+        }))
+        .await;
+    assert_eq!(resp["ok"], false);
+    assert_eq!(resp["error"]["code"], "WRITE_RESULT_UNKNOWN");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "write command MUST NOT auto-retry on CDP_COMMAND_TIMEOUT"
+    );
+
+    // 2. When an open tab stops responding to current_url(), doctor must report degraded + unhealthy broker.
+    page.set_current_url_error(Some(DoudouError::new(
+        "CDP_COMMAND_TIMEOUT",
+        "Timed out waiting for CDP command Runtime.evaluate.",
+    )));
+    let degraded = doctor(&home, &root, &DoctorOptions::new())
+        .await
+        .expect("doctor degraded");
+    assert_eq!(degraded["brokers"]["ok"], false);
+    assert_eq!(degraded["status"], "degraded");
+    assert_eq!(degraded["brokers"]["items"][0]["responsive"], true);
+    assert_eq!(degraded["brokers"]["items"][0]["browser_healthy"], false);
+    assert_eq!(degraded["brokers"]["items"][0]["healthy"], false);
+    assert_eq!(
+        degraded["brokers"]["items"][0]["unresponsive_tabs"],
+        json!(["chat"])
+    );
+
+    // 3. Once the tab responds again, broker health returns to true.
+    page.set_current_url_error(None);
+    let recovered = doctor(&home, &root, &DoctorOptions::new())
+        .await
+        .expect("doctor recovered");
+    assert_eq!(recovered["brokers"]["ok"], true);
+    assert_eq!(recovered["brokers"]["items"][0]["browser_healthy"], true);
+    assert_eq!(recovered["brokers"]["items"][0]["healthy"], true);
+
+    server.close().await;
+}

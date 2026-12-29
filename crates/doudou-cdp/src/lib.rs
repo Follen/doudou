@@ -27,10 +27,11 @@ pub use fake::{
 };
 pub use session::{
     AuthPolicy, ChromeSession, DOUYIN_COOKIE_URLS, DOUYIN_IM_ORIGIN, DOUYIN_WEB_ORIGIN,
-    DomainPageFactory, IM_INIT_PATH_MARKER, IM_INIT_V2_PATH_MARKER, IM_USER_INFO_PATH_MARKER,
-    IM_USER_MESSAGE_PATH_MARKER, LoginClassification, LoginStatus, ModeTransition,
-    NavigationResult, PreserveUrl, SessionConfig, SessionMode, SessionStatus, TabDomain, TabStatus,
-    TakeoverState, VerificationKind, contains_douyin_auth_cookie, is_allowed_douyin_cookie_domain,
+    DomainPageFactory, DomainRecoveryOutcome, IM_INIT_PATH_MARKER, IM_INIT_V2_PATH_MARKER,
+    IM_USER_INFO_PATH_MARKER, IM_USER_MESSAGE_PATH_MARKER, LoginClassification, LoginStatus,
+    ModeTransition, NavigationResult, PreserveUrl, SessionConfig, SessionMode, SessionStatus,
+    TabDomain, TabStatus, TakeoverState, VerificationKind, contains_douyin_auth_cookie,
+    is_allowed_douyin_cookie_domain, is_cdp_unhealthy_error,
 };
 
 const _: () = {

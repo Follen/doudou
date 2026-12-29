@@ -218,7 +218,8 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
         "video.mix.create.execute"
         | "video.mix.update.execute"
         | "video.interaction.execute"
-        | "video.comments.list" => 180.0,
+        | "video.comments.list"
+        | "live.status" => 180.0,
         "videos.collect" | "video.collect" => MAX_COMMAND_TIMEOUT_SECONDS,
         "chat.send.batch.execute" => {
             let tasks = params
@@ -238,7 +239,7 @@ pub fn command_timeout_seconds(command: &str, params: &Value) -> f64 {
                 600.0
             }
         }
-        "chat.watch" => {
+        "chat.watch" | "live.watch" => {
             let requested = params
                 .get("timeout_seconds")
                 .and_then(Value::as_f64)

@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 pub use args::{
     BrokerCommand, ChatCommand, Cli, CliMetaCommand, CliTreeFilter, Commands,
     ConversationKindFilter, ConversationsCommand, CreatorMixVisibilityArg, DoctorArgs,
-    IdentityCommand, InboxFilter, MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand,
-    ReplyArgs, SendArgs, SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand,
-    VideoVisibility, VideosCommand,
+    IdentityCommand, InboxFilter, LiveCommand, LiveStatusArgs, LiveWatchArgs, MessagesCommand,
+    PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs, SendBatchArgs,
+    SessionAuthCommand, SessionCommand, VideoCommand, VideoVisibility, VideosCommand,
 };
 pub use dispatch::{
     command_name, dispatch, dispatch_with_options, dispatch_with_roots, resolve_roots,

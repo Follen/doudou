@@ -420,6 +420,10 @@ impl BrokerState {
             "chat.watch" if semantics == CommandSemantics::Read => {
                 (CommandLockScope::LockFree, TabDomain::Chat)
             }
+            "live.watch" if semantics == CommandSemantics::Read => {
+                (CommandLockScope::LockFree, TabDomain::Web)
+            }
+            "live.status" => (CommandLockScope::Domain(TabDomain::Web), TabDomain::Web),
             "browser.visible" | "login.wait" | "protocol.capture" => {
                 (CommandLockScope::ExclusiveAll, TabDomain::Chat)
             }
@@ -766,7 +770,8 @@ impl BrokerState {
         ) {
             self.auth_cancel_notify.notify_waiters();
         }
-        let is_concurrent_watch = command == "chat.watch" && semantics == CommandSemantics::Read;
+        let is_concurrent_watch = matches!(command.as_str(), "chat.watch" | "live.watch")
+            && semantics == CommandSemantics::Read;
         let _watch_guard = if is_concurrent_watch {
             self.active_watchers.fetch_add(1, Ordering::SeqCst);
             Some(QueueDecrementGuard(&self.active_watchers))
@@ -1354,6 +1359,15 @@ impl BrokerState {
                 crate::features::chat::watch_with_context(
                     &self.chat_session,
                     Some(&self.chat_lock),
+                    Some((&self.home, data_root, &self.profile_name)),
+                    params,
+                )
+                .await
+            }
+            "live.watch" => {
+                crate::features::live::watch_with_context(
+                    &self.web_session,
+                    Some(&self.web_lock),
                     Some((&self.home, data_root, &self.profile_name)),
                     params,
                 )

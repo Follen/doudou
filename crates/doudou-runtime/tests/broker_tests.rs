@@ -2181,3 +2181,128 @@ async fn write_command_never_replays_on_cdp_timeout_and_doctor_flags_unresponsiv
 
     server.close().await;
 }
+
+#[tokio::test]
+async fn live_watch_runs_concurrently_on_web_tab_without_blocking_chat() {
+    use doudou_cdp::{
+        CdpPageOps as _, ChromeSession, Cookie, DomainPageFactory, FakeCdpPage, SessionMode,
+        TabDomain,
+    };
+    use doudou_runtime::DefaultBrokerHandler;
+
+    let dir = TempDir::new().expect("tempdir");
+    let home = dir.path().join("home");
+    let root = dir.path().join("project");
+    create_profile(&home, &root, "work", None).expect("profile");
+    let paths = profile_paths(&home, &root, "work").expect("paths");
+
+    let make_auth_page = |url: &str| {
+        let p = Arc::new(FakeCdpPage::new());
+        p.set_url(url);
+        p.set_cookies(vec![Cookie {
+            name: "sessionid".into(),
+            value: "valid".into(),
+            domain: ".douyin.com".into(),
+            path: "/".into(),
+            expires: -1.0,
+            http_only: true,
+            secure: true,
+            same_site: None,
+        }]);
+        p.push_eval_result("chat", json!(true));
+        p.push_eval_result("verify", json!(false));
+        p
+    };
+
+    let chat_page = make_auth_page("https://www.douyin.com/chat");
+    chat_page
+        .capture_buffer()
+        .record_ws_created("ws-im", "wss://frontier-im.douyin.com/ws/v2");
+    let web_page = make_auth_page("https://www.douyin.com/jingxuan");
+    web_page
+        .capture_buffer()
+        .record_ws_created("ws-fpc", "wss://frontier-pc.douyin.com/ws/v2");
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("content-type".to_owned(), "application/json".to_owned());
+    web_page.push_fetch_result(
+        "/webcast/web/feed/follow/",
+        Ok(doudou_cdp::FetchResponse {
+            status: 200,
+            ok: true,
+            headers,
+            body_text: Some(json!({ "status_code": 0, "data": { "data": [] } }).to_string()),
+            body_base64: None,
+        }),
+    );
+
+    let chat_f = Arc::clone(&chat_page);
+    let web_f = Arc::clone(&web_page);
+    let factory: DomainPageFactory = Arc::new(move |domain| match domain {
+        TabDomain::Chat => Arc::clone(&chat_f) as Arc<dyn doudou_cdp::CdpPageOps>,
+        TabDomain::Web | TabDomain::Creator => {
+            Arc::clone(&web_f) as Arc<dyn doudou_cdp::CdpPageOps>
+        }
+    });
+
+    let session = ChromeSession::with_domain_page_factory(paths, factory, SessionMode::Fake);
+    let config = BrokerServerConfig::new(home.clone(), root.clone(), "work")
+        .with_fake_browser(true)
+        .with_idle_timeout(Duration::from_secs(60));
+    let server = Arc::new(
+        BrokerServer::start_with_session(config, session, Some(Arc::new(DefaultBrokerHandler)))
+            .await
+            .expect("start broker"),
+    );
+
+    let srv1 = Arc::clone(&server);
+    let live_task = tokio::spawn(async move {
+        srv1.execute(&json!({
+            "request_id": "live-watch-concurrent-1",
+            "command": "live.watch",
+            "semantics": "read",
+            "params": { "timeout_seconds": 0.4, "poll_interval_seconds": 5.0 }
+        }))
+        .await
+    });
+
+    // While live.watch is running on TabDomain::Web, chat.watch on TabDomain::Chat must complete quickly.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let status = server
+        .execute(&json!({
+            "request_id": "status-while-live-watch",
+            "command": "status",
+            "semantics": "control",
+            "params": {}
+        }))
+        .await;
+    assert!(
+        status["result"]["active_watchers"].as_u64().unwrap_or(0) >= 1,
+        "live.watch should register in active_watchers: {status}"
+    );
+
+    let chat_resp = server
+        .execute(&json!({
+            "request_id": "chat-watch-concurrent-1",
+            "command": "chat.watch",
+            "semantics": "read",
+            "params": { "timeout_seconds": 0.1, "limit": 5 }
+        }))
+        .await;
+    assert_eq!(
+        chat_resp["ok"], true,
+        "chat.watch should not be blocked: {chat_resp}"
+    );
+    assert_eq!(chat_resp["result"]["frontier_connected"], true);
+
+    let live_resp = live_task.await.expect("live task join");
+    assert_eq!(
+        live_resp["ok"], true,
+        "live.watch must succeed: {live_resp}"
+    );
+    assert_eq!(
+        live_resp["result"]["channels"]["frontier_pc_connected"],
+        true
+    );
+
+    server.close().await;
+}

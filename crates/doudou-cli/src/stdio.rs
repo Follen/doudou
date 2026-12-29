@@ -12,8 +12,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::args::{
-    BrokerCommand, ChatCommand, Cli, CliMetaCommand, Commands, ProfileCommand, SessionAuthCommand,
-    SessionCommand, VideoCommand,
+    BrokerCommand, ChatCommand, Cli, CliMetaCommand, Commands, LiveCommand, ProfileCommand,
+    SessionAuthCommand, SessionCommand, VideoCommand,
 };
 use crate::dispatch::{command_name, dispatch_with_options};
 use crate::introspect::{build_schema, build_tree, query_errors, search_cli};
@@ -84,6 +84,10 @@ pub const fn is_stdio_read_only(command: &Commands) -> bool {
             }
             ChatCommand::Watch(args) => !args.follow,
             _ => false,
+        },
+        Commands::Live { command } => match command {
+            LiveCommand::Status(_) => true,
+            LiveCommand::Watch(args) => !args.follow,
         },
         Commands::Protocol { .. } | Commands::Stdio => false,
     }

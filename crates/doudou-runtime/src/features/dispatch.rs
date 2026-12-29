@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 
 use crate::broker::server::{BrokerDispatchContext, BrokerHandler};
-use crate::features::{auth, auth_transfer, chat, diagnostics, video};
+use crate::features::{auth, auth_transfer, chat, diagnostics, live, video};
 use crate::reads::chat::refresh_session_index;
 
 /// Production broker command router matching Python's `features/broker.py::dispatch`.
@@ -194,6 +194,16 @@ impl BrokerHandler for DefaultBrokerHandler {
             }
             "chat.watch" => {
                 chat::watch_with_context(
+                    session,
+                    None,
+                    Some((home, data_root, profile_name)),
+                    params,
+                )
+                .await?
+            }
+            "live.status" => live::status(session, home, data_root, profile_name, params).await?,
+            "live.watch" => {
+                live::watch_with_context(
                     session,
                     None,
                     Some((home, data_root, profile_name)),

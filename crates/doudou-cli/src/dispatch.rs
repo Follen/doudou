@@ -23,8 +23,8 @@ use serde_json::{Map, Value, json};
 
 use crate::args::{
     BrokerCommand, ChatCommand, Cli, Commands, ConversationsCommand, DoctorArgs, IdentityCommand,
-    MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs, SendArgs,
-    SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand, VideosCommand,
+    LiveCommand, MessagesCommand, PageDoctorArgs, ProfileCommand, ProtocolCommand, ReplyArgs,
+    SendArgs, SendBatchArgs, SessionAuthCommand, SessionCommand, VideoCommand, VideosCommand,
 };
 
 tokio::task_local! {
@@ -118,6 +118,7 @@ pub const fn command_name(command: &Commands) -> &'static str {
         Commands::Messages { .. } => "messages",
         Commands::Protocol { .. } => "protocol",
         Commands::Chat { .. } => "chat",
+        Commands::Live { .. } => "live",
         Commands::Identity { .. } => "identity",
         Commands::Videos { .. } => "videos",
         Commands::Video { .. } => "video",
@@ -191,6 +192,10 @@ pub async fn dispatch_with_roots(
         Commands::Chat { command } => {
             initialize_roots(home, data_root)?;
             Box::pin(handle_chat(home, data_root, command)).await
+        }
+        Commands::Live { command } => {
+            initialize_roots(home, data_root)?;
+            Box::pin(handle_live(home, data_root, command)).await
         }
         Commands::Videos { command } => {
             initialize_roots(home, data_root)?;
@@ -1722,6 +1727,157 @@ async fn handle_chat(home: &Path, data_root: &Path, command: &ChatCommand) -> Re
         .request_async(rpc_cmd, params, semantics, None, true)
         .await?;
     Ok(broker_result(&resp))
+}
+
+async fn handle_live(home: &Path, data_root: &Path, command: &LiveCommand) -> Result<Value> {
+    match command {
+        LiveCommand::Status(args) => {
+            let client = build_broker_client(home, data_root, &args.profile, false)?;
+            let params = json!({
+                "uids": args.uids,
+                "sec_uids": args.sec_uids,
+                "targets": args.targets,
+                "distribution_scene": args.distribution_scene,
+            });
+            let resp = client
+                .request_async("live.status", params, CommandSemantics::Read, None, true)
+                .await?;
+            Ok(broker_result(&resp))
+        }
+        LiveCommand::Watch(args) => {
+            if !args.timeout.is_finite() || args.timeout <= 0.0 {
+                return Err(DoudouError::new(
+                    "INVALID_PARAMS",
+                    "--timeout must be a positive number of seconds.",
+                ));
+            }
+            if !args.poll_interval.is_finite() || args.poll_interval <= 0.0 {
+                return Err(DoudouError::new(
+                    "INVALID_PARAMS",
+                    "--poll-interval must be a positive number of seconds.",
+                ));
+            }
+            let client = build_broker_client(home, data_root, &args.profile, false)?;
+            if args.follow {
+                let poll_timeout = args.timeout.clamp(1.0, 300.0);
+                let rpc_timeout =
+                    (poll_timeout + 45.0).clamp(15.0, doudou_runtime::MAX_COMMAND_TIMEOUT_SECONDS);
+                let mut cursor = args.since_cursor;
+                let mut include_buffered = args.include_buffered;
+                let mut known_live_rooms = Value::Null;
+                let mut resolved_targets = Value::Null;
+                let mut skip_follow_check = false;
+                let mut emit_initial = args.emit_initial;
+                let mut total_events: usize = 0;
+                loop {
+                    let params = json!({
+                        "uids": args.uids,
+                        "sec_uids": args.sec_uids,
+                        "targets": args.targets,
+                        "timeout_seconds": poll_timeout,
+                        "poll_interval_seconds": args.poll_interval,
+                        "limit": args.limit.clamp(1, 500),
+                        "emit_initial": emit_initial,
+                        "include_im_cards": !args.no_im_cards,
+                        "include_buffered": include_buffered,
+                        "since_cursor": cursor,
+                        "distribution_scene": args.distribution_scene,
+                        "eager": true,
+                        "skip_follow_check": skip_follow_check,
+                        "resolved_targets": resolved_targets,
+                        "known_live_rooms": known_live_rooms,
+                    });
+                    include_buffered = false;
+                    emit_initial = false;
+                    let resp = tokio::select! {
+                        res = client.request_async_with_timeout(
+                            "live.watch",
+                            params,
+                            CommandSemantics::Read,
+                            None,
+                            true,
+                            Some(rpc_timeout),
+                        ) => res?,
+                        _ = tokio::signal::ctrl_c() => {
+                            return Ok(json!({
+                                "status": "stopped",
+                                "follow": true,
+                                "total_events": total_events,
+                                "next_cursor": cursor,
+                                "known_live_rooms": known_live_rooms,
+                            }));
+                        }
+                    };
+                    let batch = broker_result(&resp);
+                    if !skip_follow_check {
+                        emit(&json!({
+                            "event": "live_watch_preflight",
+                            "scope": batch["scope"],
+                            "target_checks": batch["target_checks"],
+                            "known_live_rooms": batch["known_live_rooms"],
+                            "channels": batch["channels"],
+                        }));
+                        if batch
+                            .get("target_checks")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty())
+                        {
+                            resolved_targets = batch["target_checks"].clone();
+                        }
+                        skip_follow_check = true;
+                    }
+                    if let Some(next) = batch.get("next_cursor").and_then(Value::as_u64) {
+                        cursor = Some(next);
+                    }
+                    if let Some(known) = batch.get("known_live_rooms").filter(|v| !v.is_null()) {
+                        known_live_rooms = known.clone();
+                    }
+                    if batch.get("gap_detected").and_then(Value::as_bool) == Some(true) {
+                        emit(&json!({
+                            "event": "cursor_gap",
+                            "oldest_cursor": batch["oldest_cursor"],
+                            "next_cursor": batch["next_cursor"],
+                            "dropped_frames": batch["dropped_frames"],
+                        }));
+                    }
+                    if let Some(items) = batch.get("events").and_then(Value::as_array) {
+                        for item in items {
+                            emit(item);
+                            total_events += 1;
+                        }
+                    }
+                }
+            }
+            let watch_timeout = args.timeout.clamp(0.1, 300.0);
+            let rpc_timeout =
+                (watch_timeout + 45.0).clamp(15.0, doudou_runtime::MAX_COMMAND_TIMEOUT_SECONDS);
+            let params = json!({
+                "uids": args.uids,
+                "sec_uids": args.sec_uids,
+                "targets": args.targets,
+                "timeout_seconds": watch_timeout,
+                "poll_interval_seconds": args.poll_interval,
+                "limit": args.limit.clamp(1, 500),
+                "emit_initial": args.emit_initial,
+                "include_im_cards": !args.no_im_cards,
+                "include_buffered": args.include_buffered,
+                "since_cursor": args.since_cursor,
+                "distribution_scene": args.distribution_scene,
+                "eager": true,
+            });
+            let resp = client
+                .request_async_with_timeout(
+                    "live.watch",
+                    params,
+                    CommandSemantics::Read,
+                    None,
+                    true,
+                    Some(rpc_timeout),
+                )
+                .await?;
+            Ok(broker_result(&resp))
+        }
+    }
 }
 
 async fn handle_identity(

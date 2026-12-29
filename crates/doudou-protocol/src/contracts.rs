@@ -53,6 +53,14 @@ pub fn web_path(key: &str) -> Option<&'static str> {
         "im_upload_config" => Some("/aweme/v1/web/im/upload/config/v2"),
         "im_audio_recognition" => Some("/aweme/v1/web/im/message/audio/recognition/"),
         "user_info" => Some("/aweme/v1/web/im/user/info/"),
+        "user_profile_other" => Some("/aweme/v1/web/user/profile/other/"),
+        "user_profile_self" => Some("/aweme/v1/web/user/profile/self/"),
+        "user_following_list" => Some("/aweme/v1/web/user/following/list/"),
+        "user_appointment_list" => Some("/aweme/v1/web/user/appointment/list/"),
+        "webcast_feed_follow" => Some("/webcast/web/feed/follow/"),
+        "webcast_room_info_by_user" => Some("/webcast/room/info_by_user/"),
+        "webcast_check_user_live_status" => Some("/webcast/distribution/check_user_live_status/"),
+        "webcast_user" => Some("/webcast/user/"),
         _ => None,
     }
 }

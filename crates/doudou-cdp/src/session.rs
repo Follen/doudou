@@ -416,6 +416,7 @@ struct SharedSessionCore {
     single_fake_page: bool,
     fake_page_factory: Option<DomainPageFactory>,
     ws_sequence_counter: Arc<AtomicU64>,
+    web_ws_sequence_counter: Arc<AtomicU64>,
     browser: AsyncMutex<Option<CdpBrowser>>,
     meta: Mutex<SharedSessionMeta>,
 }
@@ -467,6 +468,7 @@ impl ChromeSession {
             single_fake_page: false,
             fake_page_factory: None,
             ws_sequence_counter: Arc::new(AtomicU64::new(0)),
+            web_ws_sequence_counter: Arc::new(AtomicU64::new(0)),
             browser: AsyncMutex::new(None),
             meta: Mutex::new(SharedSessionMeta {
                 mode,
@@ -514,6 +516,7 @@ impl ChromeSession {
             single_fake_page: true,
             fake_page_factory: Some(factory),
             ws_sequence_counter,
+            web_ws_sequence_counter: Arc::new(AtomicU64::new(0)),
             browser: AsyncMutex::new(None),
             meta: Mutex::new(SharedSessionMeta {
                 mode,
@@ -550,6 +553,7 @@ impl ChromeSession {
             single_fake_page: false,
             fake_page_factory: Some(factory),
             ws_sequence_counter: Arc::new(AtomicU64::new(0)),
+            web_ws_sequence_counter: Arc::new(AtomicU64::new(0)),
             browser: AsyncMutex::new(None),
             meta: Mutex::new(SharedSessionMeta {
                 mode,
@@ -687,6 +691,9 @@ impl ChromeSession {
             let capture_buffer = page.capture_buffer();
             if self.domain == TabDomain::Chat {
                 capture_buffer.bind_ws_sequence_counter(Arc::clone(&self.core.ws_sequence_counter));
+            } else if self.domain == TabDomain::Web {
+                capture_buffer
+                    .bind_ws_sequence_counter(Arc::clone(&self.core.web_ws_sequence_counter));
             }
             let ctx_gen = {
                 let mut meta = self.core.meta.lock().expect("session meta lock poisoned");
@@ -807,6 +814,8 @@ impl ChromeSession {
         let buffer = page.enable_network_capture(patterns).await?;
         if self.domain == TabDomain::Chat {
             buffer.bind_ws_sequence_counter(Arc::clone(&core.ws_sequence_counter));
+        } else if self.domain == TabDomain::Web {
+            buffer.bind_ws_sequence_counter(Arc::clone(&core.web_ws_sequence_counter));
         }
         let page_arc: Arc<dyn CdpPageOps> = Arc::new(page);
 
@@ -2100,7 +2109,7 @@ fn validate_douyin_fetch_url(raw_url: &str) -> Result<()> {
     if parsed.scheme() != "https"
         || !matches!(
             host,
-            "www.douyin.com" | "imapi.douyin.com" | "creator.douyin.com"
+            "www.douyin.com" | "imapi.douyin.com" | "creator.douyin.com" | "live.douyin.com"
         )
     {
         return Err(DoudouError::new(

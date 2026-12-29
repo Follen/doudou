@@ -142,6 +142,17 @@ pub enum Commands {
         command: ChatCommand,
     },
 
+    /// Monitor Douyin live broadcasts (special-follow / live-push readiness check, dual-channel WS + fallback watch).
+    #[command(
+        long_about = "Check anchor special-follow / live-push notification readiness and monitor live-stream start/end events via dual-channel delivery: fast-path WebSocket pushes (`frontier-pc`, `bytelink100-ws`, and optional `frontier-im` live share cards) combined with chunked fallback HTTP polling (`check_user_live_status` / `webcast/web/feed/follow`).",
+        after_help = "EXAMPLES:\n  doudou live status --profile work --uid 77559066785\n  doudou live status --profile work\n  doudou live watch --profile work --uid 77559066785 --follow\n  doudou live watch --profile work --target Rurutia.wow --poll-interval 20 --follow\n\nERROR CODES: INVALID_PARAMS, LIVE_STATUS_CHECK_FAILED, LIVE_FEED_FOLLOW_FAILED, LIVE_PROFILE_FAILED, AUTH_LOGIN_REQUIRED, VERIFICATION_REQUIRED"
+    )]
+    Live {
+        /// Live monitoring operation to execute.
+        #[command(subcommand)]
+        command: LiveCommand,
+    },
+
     /// Resolve a Douyin ID (`unique_id`) into structured identity metadata (uid, `sec_uid`, nickname).
     #[command(
         long_about = "Resolve a Douyin ID (`unique_id`) to its canonical `sec_uid`, `uid`, and profile metadata. Fails closed with LEGACY_UNSUPPORTED if unversioned legacy identity records exist under the profile.",
@@ -1300,6 +1311,102 @@ pub enum IdentityCommand {
         #[arg(long = "douyin-id", value_name = "DOUYIN_ID")]
         douyin_id: String,
     },
+}
+
+/// Arguments for `doudou live status`.
+#[derive(Debug, Args)]
+pub struct LiveStatusArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// One or more target anchor numeric UIDs (repeatable or comma-separated).
+    #[arg(long = "uid", value_delimiter = ',', value_name = "UID")]
+    pub uids: Vec<String>,
+
+    /// One or more target anchor `sec_uid`s (repeatable or comma-separated).
+    #[arg(long = "sec-uid", value_delimiter = ',', value_name = "SEC_UID")]
+    pub sec_uids: Vec<String>,
+
+    /// One or more targets auto-detected as UID, `sec_uid`, or Douyin ID handle (repeatable or comma-separated).
+    #[arg(long = "target", value_delimiter = ',', value_name = "TARGET")]
+    pub targets: Vec<String>,
+
+    /// Distribution scene ID for `check_user_live_status` (default `254`).
+    #[arg(long = "scene", default_value_t = 254, value_name = "ID")]
+    pub distribution_scene: u32,
+}
+
+/// Arguments for `doudou live watch`.
+#[derive(Debug, Args)]
+pub struct LiveWatchArgs {
+    /// Profile name.
+    #[arg(long, value_name = "NAME")]
+    pub profile: String,
+
+    /// Optional target anchor numeric UIDs to watch (repeatable or comma-separated). Omit to watch all followed anchors.
+    #[arg(long = "uid", value_delimiter = ',', value_name = "UID")]
+    pub uids: Vec<String>,
+
+    /// Optional target anchor `sec_uid`s to watch (repeatable or comma-separated).
+    #[arg(long = "sec-uid", value_delimiter = ',', value_name = "SEC_UID")]
+    pub sec_uids: Vec<String>,
+
+    /// Optional targets auto-detected as UID, `sec_uid`, or Douyin ID handle (repeatable or comma-separated).
+    #[arg(long = "target", value_delimiter = ',', value_name = "TARGET")]
+    pub targets: Vec<String>,
+
+    /// Maximum wait duration per watch window in seconds (default 30, max 300).
+    #[arg(long, default_value_t = 30.0, value_name = "SECONDS")]
+    pub timeout: f64,
+
+    /// Fallback HTTP poll interval in seconds (default 20, range 5..120).
+    #[arg(long = "poll-interval", default_value_t = 20.0, value_name = "SECONDS")]
+    pub poll_interval: f64,
+
+    /// Maximum number of live events to collect per window before returning.
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    pub limit: u64,
+
+    /// Emit `live_started` immediately for targets already live at startup instead of seeding them as baseline.
+    #[arg(long = "emit-initial")]
+    pub emit_initial: bool,
+
+    /// Disable cross-verified IM live-share card detection (`frontier-im` message types 21/76/84/1013/1021).
+    #[arg(long = "no-im-cards")]
+    pub no_im_cards: bool,
+
+    /// Include already-buffered WebSocket frames from the active `web` tab session.
+    #[arg(long = "include-buffered")]
+    pub include_buffered: bool,
+
+    /// Resume reading `web` tab WebSocket frames from a previously returned `next_cursor`.
+    #[arg(long = "since-cursor", value_name = "CURSOR")]
+    pub since_cursor: Option<u64>,
+
+    /// Distribution scene ID for `check_user_live_status` (default `254`).
+    #[arg(long = "scene", default_value_t = 254, value_name = "ID")]
+    pub distribution_scene: u32,
+
+    /// Stream live-start and live-end events continuously as NDJSON until Ctrl-C.
+    #[arg(long)]
+    pub follow: bool,
+}
+
+/// Subcommands under `doudou live`.
+#[derive(Debug, Subcommand)]
+pub enum LiveCommand {
+    /// Check anchor special-follow / live-push notification readiness and current live status.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou live status --profile work --uid 77559066785\n  doudou live status --profile work --target Rurutia.wow\n  doudou live status --profile work"
+    )]
+    Status(Box<LiveStatusArgs>),
+
+    /// Watch live-start and live-end events via dual-channel WebSocket (`frontier-pc` + `bytelink` + IM cards) with fallback polling.
+    #[command(
+        after_help = "EXAMPLES:\n  doudou live watch --profile work --uid 77559066785 --timeout 30\n  doudou live watch --profile work --uid 77559066785 --poll-interval 20 --follow\n  doudou live watch --profile work --follow"
+    )]
+    Watch(Box<LiveWatchArgs>),
 }
 
 /// Subcommands under `doudou videos`.
